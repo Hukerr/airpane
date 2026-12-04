@@ -274,3 +274,27 @@ func TestGetCurrentCursorCSS(t *testing.T) {
 		t.Fatal("expected non-empty cursor CSS")
 	}
 }
+
+func TestPrivacyScreenAndUserFolders(t *testing.T) {
+	kf := GetKnownUserFolders()
+	if kf.Home == "" || kf.Desktop == "" {
+		t.Fatalf("expected valid known folders, got %+v", kf)
+	}
+	st := GetAppInstallStatus()
+	if st.CurrentExePath == "" {
+		t.Fatalf("expected non-empty CurrentExePath, got %+v", st)
+	}
+
+	ps := NewPrivacyScreen()
+	if err := ps.SetEnabled(true); err != nil {
+		t.Fatalf("PrivacyScreen SetEnabled(true) failed: %v", err)
+	}
+	if !ps.Enabled() {
+		t.Fatal("PrivacyScreen should report Enabled() == true")
+	}
+	time.Sleep(120 * time.Millisecond)
+	ps.Close()
+	if ps.Enabled() {
+		t.Fatal("PrivacyScreen should report Enabled() == false after Close")
+	}
+}

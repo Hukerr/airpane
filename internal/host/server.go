@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,28 +36,33 @@ type DashboardSnapshot struct {
 	Port         int                    `json:"port"`
 	PIN          string                 `json:"pin"`
 	ReceiveDir   string                 `json:"receive_dir"`
-	AllowControl bool                   `json:"allow_control"`
-	AudioEnabled bool                   `json:"audio_enabled"`
-	PreventSleep bool                   `json:"prevent_sleep"`
-	FFmpegPath   string                    `json:"ffmpeg_path"`
-	Encoders     []string                  `json:"encoders"`
-	Caps         protocol.HostCapabilities `json:"caps"`
-	HasNVENC     bool                      `json:"has_nvenc"`
-	HasHEVC      bool                      `json:"has_hevc"`
-	HasOpus      bool                      `json:"has_opus"`
-	Autostart    bool                   `json:"autostart"`
-	ElevatedTask bool                   `json:"elevated_task"`
-	HostMemMB    float64                `json:"host_mem_mb"`
-	Displays     []protocol.DisplayInfo `json:"displays"`
-	Sessions     []SessionSnapshot      `json:"sessions"`
+	AllowControl      bool                      `json:"allow_control"`
+	AllowPreview      bool                      `json:"allow_preview"`
+	AutoPrivacyScreen bool                      `json:"auto_privacy_screen"`
+	PrivacyScreen     bool                      `json:"privacy_screen"`
+	AudioEnabled      bool                      `json:"audio_enabled"`
+	PreventSleep      bool                      `json:"prevent_sleep"`
+	FFmpegPath        string                    `json:"ffmpeg_path"`
+	Encoders          []string                  `json:"encoders"`
+	Caps              protocol.HostCapabilities `json:"caps"`
+	HasNVENC          bool                      `json:"has_nvenc"`
+	HasHEVC           bool                      `json:"has_hevc"`
+	HasOpus           bool                      `json:"has_opus"`
+	Autostart         bool                      `json:"autostart"`
+	ElevatedTask      bool                      `json:"elevated_task"`
+	AppInstall        winapi.AppInstallStatus   `json:"app_install"`
+	HostMemMB         float64                   `json:"host_mem_mb"`
+	Displays          []protocol.DisplayInfo    `json:"displays"`
+	Sessions          []SessionSnapshot         `json:"sessions"`
 }
 
-// Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, and WebRTC sessions.
+// Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, privacy screen, and WebRTC sessions.
 type Server struct {
 	cfgStore *ConfigStore
 	transfer *transfer.Manager
 	audio    *capture.AudioBroadcaster
 	clipSync *winapi.ClipboardSync
+	privacy  *winapi.PrivacyScreen
 
 	mu          sync.RWMutex
 	sessions    map[string]*Session
@@ -78,6 +84,12 @@ type Server struct {
 	clipImgID  string
 	clipImgPNG []byte
 
+	// On-demand desktop preview thumbnail cache (3s TTL)
+	thumbMu     sync.Mutex
+	thumbDispID int
+	thumbBytes  []byte
+	thumbAt     time.Time
+
 	httpServer *http.Server
 	listener   net.Listener
 	boundPort  int
@@ -91,6 +103,7 @@ func NewServer(cfgStore *ConfigStore) *Server {
 		transfer: transfer.NewManager(cfg.ReceiveDir),
 		audio:    capture.NewAudioBroadcaster(),
 		clipSync: winapi.NewClipboardSync(),
+		privacy:  winapi.NewPrivacyScreen(),
 		sessions: make(map[string]*Session),
 	}
 }
@@ -235,10 +248,13 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.handlePing)))
 	mux.HandleFunc("/api/local/show-panel", s.withRecovery(s.handleLocalShowPanel))
 	mux.HandleFunc("/api/info", s.withRecovery(s.withCORS(s.withPIN(s.handleInfo))))
+	mux.HandleFunc("/api/thumbnail", s.withRecovery(s.withCORS(s.withPIN(s.handleThumbnail))))
+	mux.HandleFunc("/api/privacy", s.withRecovery(s.withCORS(s.withPIN(s.handlePrivacy))))
 	mux.HandleFunc("/api/signal/offer", s.withRecovery(s.withCORS(s.withPIN(s.handleOffer))))
 	mux.HandleFunc("/api/clipboard/image", s.withRecovery(s.withCORS(s.withPIN(s.handleClipboardImage))))
 	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleUpload))))
 	mux.HandleFunc("/api/files/list", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleList))))
+	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleMkdir))))
 	mux.HandleFunc("/api/files/download", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleDownload))))
 	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleOpenFolder))))
 
@@ -311,8 +327,39 @@ func (s *Server) broadcastControl(msg protocol.ControlMessage) {
 	s.mu.RUnlock()
 }
 
+func (s *Server) SetPrivacyScreen(enable bool) error {
+	if s.privacy == nil {
+		return nil
+	}
+	if err := s.privacy.SetEnabled(enable); err != nil {
+		return err
+	}
+	// Broadcast updated privacy status to all connected remote controllers
+	s.mu.RLock()
+	active := make([]*Session, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		active = append(active, sess)
+	}
+	s.mu.RUnlock()
+	for _, sess := range active {
+		sess.pushStatus()
+	}
+	s.notifyStateChanged()
+	return nil
+}
+
+func (s *Server) PrivacyScreenEnabled() bool {
+	if s.privacy == nil {
+		return false
+	}
+	return s.privacy.Enabled()
+}
+
 func (s *Server) Stop() {
 	winapi.SetPreventSystemSleep(false)
+	if s.privacy != nil {
+		s.privacy.Close()
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -343,6 +390,10 @@ func (s *Server) removeSession(id string) {
 	idle := len(s.sessions) == 0
 	s.mu.Unlock()
 	if idle {
+		// Safety guarantee: ALWAYS turn off physical privacy screen when the last remote session ends!
+		if s.privacy != nil && s.privacy.Enabled() {
+			_ = s.privacy.SetEnabled(false)
+		}
 		go func() {
 			runtime.GC()
 			debug.FreeOSMemory()
@@ -437,11 +488,90 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		Displays:    displays,
 		Encoders:    caps.Encoders,
 		Caps:        caps.ToProtocol(),
-		AudioReady:  caps.HasOpus && cfg.AudioEnabled,
-		FFmpegFound: caps.FFmpegPath != "",
+		AudioReady:    caps.HasOpus && cfg.AudioEnabled,
+		FFmpegFound:   caps.FFmpegPath != "",
+		AllowPreview:  cfg.AllowPreview,
+		PrivacyActive: s.PrivacyScreenEnabled(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(info)
+}
+
+func (s *Server) handleThumbnail(w http.ResponseWriter, r *http.Request) {
+	if !s.cfgStore.Get().AllowPreview {
+		http.Error(w, "被控端已关闭桌面缩略图预览", http.StatusForbidden)
+		return
+	}
+	displays, err := s.getDisplaysCached(false)
+	if err != nil || len(displays) == 0 {
+		http.Error(w, "未检测到可用显示器", http.StatusServiceUnavailable)
+		return
+	}
+	dispID := displays[0].ID
+	if q := r.URL.Query().Get("display"); q != "" {
+		if id, err := strconv.Atoi(q); err == nil && id > 0 {
+			dispID = id
+		}
+	}
+	chosen := displays[0]
+	for _, d := range displays {
+		if d.ID == dispID {
+			chosen = d
+			break
+		}
+	}
+	force := r.URL.Query().Get("force") == "1"
+
+	s.thumbMu.Lock()
+	if !force && s.thumbDispID == chosen.ID && len(s.thumbBytes) > 0 && time.Since(s.thumbAt) < 3*time.Second {
+		cached := s.thumbBytes
+		s.thumbMu.Unlock()
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(cached)
+		return
+	}
+	s.thumbMu.Unlock()
+
+	data, err := capture.CaptureThumbnailJPEG(r.Context(), chosen, 760)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.thumbMu.Lock()
+	s.thumbDispID = chosen.ID
+	s.thumbBytes = data
+	s.thumbAt = time.Now()
+	s.thumbMu.Unlock()
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handlePrivacy(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"enabled": s.PrivacyScreenEnabled()})
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := s.SetPrivacyScreen(req.Enabled); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "enabled": s.PrivacyScreenEnabled()})
 }
 
 func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
@@ -461,8 +591,13 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	wasEmpty := len(s.sessions) == 0
 	s.sessions[sess.ID] = sess
 	s.mu.Unlock()
+	if wasEmpty && s.cfgStore.Get().AutoPrivacyScreen {
+		_ = s.SetPrivacyScreen(true)
+		resp.Active.PrivacyScreen = s.PrivacyScreenEnabled()
+	}
 	s.notifyStateChanged()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -521,30 +656,41 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		LANMAC:       mac,
 		Port:         s.activePort(),
 		PIN:          cfg.PIN,
-		ReceiveDir:   cfg.ReceiveDir,
-		AllowControl: cfg.AllowControl,
-		AudioEnabled: cfg.AudioEnabled,
-		PreventSleep: cfg.PreventSleep,
-		FFmpegPath:   caps.FFmpegPath,
-		Encoders:     caps.Encoders,
-		Caps:         caps.ToProtocol(),
-		HasNVENC:     caps.HasNVENC,
-		HasHEVC:      caps.HasHEVC,
-		HasOpus:      caps.HasOpus,
-		Autostart:    winapi.IsAutostartEnabled(),
-		ElevatedTask: s.getElevatedTaskCached(forceRefresh),
-		HostMemMB:    winapi.CurrentWorkingSetMB(),
-		Displays:     displays,
-		Sessions:     sessions,
+		ReceiveDir:        cfg.ReceiveDir,
+		AllowControl:      cfg.AllowControl,
+		AllowPreview:      cfg.AllowPreview,
+		AutoPrivacyScreen: cfg.AutoPrivacyScreen,
+		PrivacyScreen:     s.PrivacyScreenEnabled(),
+		AudioEnabled:      cfg.AudioEnabled,
+		PreventSleep:      cfg.PreventSleep,
+		FFmpegPath:        caps.FFmpegPath,
+		Encoders:          caps.Encoders,
+		Caps:              caps.ToProtocol(),
+		HasNVENC:          caps.HasNVENC,
+		HasHEVC:           caps.HasHEVC,
+		HasOpus:           caps.HasOpus,
+		Autostart:         winapi.IsAutostartEnabled(),
+		ElevatedTask:      s.getElevatedTaskCached(forceRefresh),
+		AppInstall:        winapi.GetAppInstallStatus(),
+		HostMemMB:         winapi.CurrentWorkingSetMB(),
+		Displays:          displays,
+		Sessions:          sessions,
 	}
 }
 
 func (s *Server) UpdateConfig(pin string, allowControl, audioEnabled, preventSleep bool, receiveDir string) error {
+	cur := s.cfgStore.Get()
+	return s.UpdateConfigEx(pin, allowControl, cur.AllowPreview, cur.AutoPrivacyScreen, audioEnabled, preventSleep, receiveDir)
+}
+
+func (s *Server) UpdateConfigEx(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep bool, receiveDir string) error {
 	err := s.cfgStore.Update(func(c *Config) {
 		if pin != "" {
 			c.PIN = pin
 		}
 		c.AllowControl = allowControl
+		c.AllowPreview = allowPreview
+		c.AutoPrivacyScreen = autoPrivacy
 		c.AudioEnabled = audioEnabled
 		c.PreventSleep = preventSleep
 		if receiveDir != "" {

@@ -1,4 +1,4 @@
-name: Build & Verify Windows Binaries
+name: Build & Verify Windows App
 
 on:
   push:
@@ -31,17 +31,15 @@ jobs:
           go vet -unsafeptr=false ./...
           go test -run=^$ ./...
 
-      - name: Build AirPane Host & Client
+      - name: Build AirPane.exe
         shell: pwsh
         run: .\build.ps1
 
-      - name: Upload Build Artifacts
+      - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: airpane-windows-amd64
-          path: |
-            dist/airpane-host.exe
-            dist/airpane-client.exe
+          name: AirPane-windows-amd64
+          path: dist/AirPane.exe
 
       - name: Publish GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -49,5 +47,4 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/airpane-host.exe
-            dist/airpane-client.exe
+            dist/AirPane.exe

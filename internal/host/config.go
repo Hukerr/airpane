@@ -18,19 +18,23 @@ type Config struct {
 	DiscoverPort int    `json:"discover_port"`
 	PIN          string `json:"pin"`
 	ReceiveDir   string `json:"receive_dir"`
-	AllowControl bool   `json:"allow_control"`
-	AudioEnabled bool   `json:"audio_enabled"`
-	PreventSleep bool   `json:"prevent_sleep"`
+	AllowControl      bool   `json:"allow_control"`
+	AllowPreview      bool   `json:"allow_preview"`
+	AutoPrivacyScreen bool   `json:"auto_privacy_screen"`
+	AudioEnabled      bool   `json:"audio_enabled"`
+	PreventSleep      bool   `json:"prevent_sleep"`
 }
 
 type rawConfigJSON struct {
-	Port         int    `json:"port"`
-	DiscoverPort int    `json:"discover_port"`
-	PIN          string `json:"pin"`
-	ReceiveDir   string `json:"receive_dir"`
-	AllowControl *bool  `json:"allow_control"`
-	AudioEnabled *bool  `json:"audio_enabled"`
-	PreventSleep *bool  `json:"prevent_sleep"`
+	Port              int    `json:"port"`
+	DiscoverPort      int    `json:"discover_port"`
+	PIN               string `json:"pin"`
+	ReceiveDir        string `json:"receive_dir"`
+	AllowControl      *bool  `json:"allow_control"`
+	AllowPreview      *bool  `json:"allow_preview"`
+	AutoPrivacyScreen *bool  `json:"auto_privacy_screen"`
+	AudioEnabled      *bool  `json:"audio_enabled"`
+	PreventSleep      *bool  `json:"prevent_sleep"`
 }
 
 type ConfigStore struct {
@@ -66,9 +70,11 @@ func LoadConfigStore(customPath string) *ConfigStore {
 		DiscoverPort: protocol.DefaultDiscoverPort,
 		PIN:          generatePIN(),
 		ReceiveDir:   filepath.Join(home, "Desktop", "AirPane_Received"),
-		AllowControl: true,
-		AudioEnabled: true,
-		PreventSleep: true,
+		AllowControl:      true,
+		AllowPreview:      true,
+		AutoPrivacyScreen: false,
+		AudioEnabled:      true,
+		PreventSleep:      true,
 	}
 
 	if data, err := os.ReadFile(p); err == nil {
@@ -88,6 +94,12 @@ func LoadConfigStore(customPath string) *ConfigStore {
 			}
 			if loaded.AllowControl != nil {
 				cfg.AllowControl = *loaded.AllowControl
+			}
+			if loaded.AllowPreview != nil {
+				cfg.AllowPreview = *loaded.AllowPreview
+			}
+			if loaded.AutoPrivacyScreen != nil {
+				cfg.AutoPrivacyScreen = *loaded.AutoPrivacyScreen
 			}
 			if loaded.AudioEnabled != nil {
 				cfg.AudioEnabled = *loaded.AudioEnabled

@@ -45,9 +45,14 @@ let uiPrefs = loadUIPrefs();
 
 const state = {
   hostAddr: '',
+  hostAlias: '',
   hostMAC: '',
   pin: '',
   autoConnect: false,
+  fromHub: false,
+  viewOnly: false,
+  privacyScreen: false,
+  wantPrivacyOnConnect: false,
   popout: false,
   muted: false,
   displayId: 1,
@@ -194,6 +199,7 @@ function applyUIPrefs() {
     positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
   }
 
+  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
@@ -233,6 +239,7 @@ function snapStatsCorner(corner) {
   else if (corner === 'bl') { x = pad; y = window.innerHeight - h - pad; }
   else if (corner === 'br') { x = window.innerWidth - w - pad; y = window.innerHeight - h - pad; }
   positionStatsOverlay(x, y, true);
+  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
@@ -477,6 +484,7 @@ function updateProfileBtn() {
   btn.classList.toggle('active', isOffice);
   btn.classList.toggle('game-on', !isOffice);
   $('selProfile').value = state.profile;
+  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
@@ -659,6 +667,10 @@ async function connect(isReconnect = false) {
       state.reconnectTimer = null;
       state.reconnectAttempt = 0;
       $('reconnectBanner').classList.add('hidden');
+      if (state.wantPrivacyOnConnect) {
+        state.wantPrivacyOnConnect = false;
+        sendCtrl({ t: 'privacy_screen', priv: true });
+      }
       clearInterval(state.pingTimer);
       state.pingTimer = setInterval(() => {
         if (!document.hidden) sendCtrl({ t: 'ping', ts: Date.now() });
@@ -786,6 +798,7 @@ async function connect(isReconnect = false) {
     if (ans.active) {
       state.displayId = ans.active.display_id;
       state.encoderText = ans.active.encoder;
+      state.privacyScreen = !!ans.active.privacy_screen;
       if (ans.active.fps > 0) state.fps = ans.active.fps;
       if (ans.active.bitrate_kbps > 0) state.bitrateKbps = ans.active.bitrate_kbps;
       if (ans.active.profile) state.profile = ans.active.profile;
@@ -802,6 +815,8 @@ async function connect(isReconnect = false) {
     updateProfileBtn();
     updateAudioBtn();
     updateHotkeyBtn();
+    updateViewOnlyBtn();
+    updatePrivacyBtn();
     syncStreamSelects();
     applyViewportStyle();
     applyUIPrefs();
@@ -813,10 +828,11 @@ async function connect(isReconnect = false) {
       scheduleCloseHud(2000);
     }
 
-    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys);
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     if (window.clientSetTitle) {
-      const prefix = state.popout ? '独立副屏' : '已连接';
-      window.clientSetTitle(`AirPane 控制端 · ${prefix} #${state.displayId} (${state.hostAddr})`);
+      const prefix = state.popout ? '独立副屏' : (state.viewOnly ? '观看模式' : '控制中');
+      const label = state.hostAlias || state.hostAddr;
+      window.clientSetTitle(`AirPane · ${label} · ${prefix} #${state.displayId}`);
     }
     $('viewport').focus();
   } catch (e) {
@@ -984,6 +1000,7 @@ function handleHostControl(raw) {
       if (msg.status) {
         state.displayId = msg.status.display_id;
         state.encoderText = msg.status.encoder || '--';
+        state.privacyScreen = !!msg.status.privacy_screen;
         if (msg.status.fps > 0) state.fps = msg.status.fps;
         if (msg.status.bitrate_kbps > 0) state.bitrateKbps = msg.status.bitrate_kbps;
         if (msg.status.profile) state.profile = msg.status.profile;
@@ -998,9 +1015,13 @@ function handleHostControl(raw) {
       }
       renderMonitorBar();
       updateProfileBtn();
+      updatePrivacyBtn();
       if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
       if (!$('minimapModal').classList.contains('hidden')) renderMinimap();
       updateStatsHUD();
+      break;
+    case 'error':
+      if (msg.err) showToast(msg.err);
       break;
     case 'cursor':
       if (msg.txt) {
@@ -1160,6 +1181,7 @@ function setStatsOverlayVisible(on) {
   if (state.showStats) {
     positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
   }
+  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
@@ -1290,6 +1312,7 @@ function syncStreamSelects() {
   $('chkStageHardwareCursor').checked = state.hardwareCursor;
   $('chkStageHookHotkeys').checked = state.hookHotkeys;
   $('chkStageAudio').checked = !state.muted;
+  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
@@ -1337,9 +1360,26 @@ document.addEventListener('pointerlockchange', () => {
   }
 });
 
+function updateViewOnlyBtn() {
+  const btn = $('btnViewOnly');
+  const txt = $('viewOnlyText');
+  if (btn) btn.classList.toggle('active', state.viewOnly);
+  if (txt) txt.textContent = state.viewOnly ? '仅观看' : '操控中';
+  if ($('handleLabel')) {
+    $('handleLabel').textContent = (state.viewOnly ? '观看 · 屏 ' : '屏 ') + state.displayId;
+  }
+}
+
+function updatePrivacyBtn() {
+  const btn = $('btnPrivacyScreen');
+  const txt = $('privacyText');
+  if (btn) btn.classList.toggle('active', state.privacyScreen);
+  if (txt) txt.textContent = state.privacyScreen ? '隐私中' : '隐私屏';
+}
+
 // Native Go callbacks
 window.__onNativeKey = (vk, scan, down, ext) => {
-  if (!state.pc) return;
+  if (!state.pc || state.viewOnly) return;
   sendCtrl({ t: 'key', vk, sc: scan, dn: down, ext });
 };
 window.__onToggleGameMode = () => {
@@ -1370,7 +1410,7 @@ function bindStageInput() {
   vp.addEventListener('contextmenu', (e) => e.preventDefault());
 
   vp.addEventListener('mousemove', (e) => {
-    if (!state.pc) return;
+    if (!state.pc || state.viewOnly) return;
     if (state.gameMode && document.pointerLockElement) {
       if (e.movementX || e.movementY) queueRelativeMouse(e.movementX, e.movementY);
       return;
@@ -1380,7 +1420,7 @@ function bindStageInput() {
   });
 
   vp.addEventListener('mousedown', (e) => {
-    if (!state.pc) return;
+    if (!state.pc || state.viewOnly) return;
     e.preventDefault();
     vp.focus();
     state.pressedButtons.add(e.button);
@@ -1393,7 +1433,7 @@ function bindStageInput() {
   });
 
   window.addEventListener('mouseup', (e) => {
-    if (!state.pc || !state.pressedButtons.has(e.button)) return;
+    if (!state.pc || state.viewOnly || !state.pressedButtons.has(e.button)) return;
     state.pressedButtons.delete(e.button);
     if (state.gameMode && document.pointerLockElement) {
       sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: false });
@@ -1404,7 +1444,7 @@ function bindStageInput() {
   });
 
   vp.addEventListener('wheel', (e) => {
-    if (!state.pc) return;
+    if (!state.pc || state.viewOnly) return;
     e.preventDefault();
     let dy = 0, dx = 0;
     if (e.deltaMode === 1) {
@@ -1442,6 +1482,7 @@ function bindStageInput() {
       if (window.clientToggleFullscreen) window.clientToggleFullscreen();
       return;
     }
+    if (state.viewOnly) return;
     const mapped = CODE_TO_VK[e.code];
     if (!mapped) return;
     e.preventDefault();
@@ -1449,7 +1490,7 @@ function bindStageInput() {
   });
 
   window.addEventListener('keyup', (e) => {
-    if (!state.pc) return;
+    if (!state.pc || state.viewOnly) return;
     if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
     if (e.code === 'F11' && !state.gameMode) {
       e.preventDefault();
@@ -1806,7 +1847,28 @@ async function init() {
     sendCtrl({ t: 'set_stream', pr: state.profile });
     showToast(state.profile === 'office' ? '已切换：办公省电模式（静止零占用）' : '已切换：游戏极速模式（稳定高帧）');
   });
-  $('btnGameMode').addEventListener('click', () => setGameMode(!state.gameMode));
+  $('btnGameMode').addEventListener('click', () => {
+    if (state.viewOnly) {
+      showToast('当前为仅观看模式，请先切换为操控中');
+      return;
+    }
+    setGameMode(!state.gameMode);
+  });
+  $('btnViewOnly').addEventListener('click', () => {
+    state.viewOnly = !state.viewOnly;
+    if (state.viewOnly) {
+      setGameMode(false);
+      sendCtrl({ t: 'release_all_keys' });
+    }
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
+    updateViewOnlyBtn();
+    showToast(state.viewOnly ? '已切换：仅观看模式（防误触键鼠）' : '已切换：完全操控模式');
+  });
+  $('btnPrivacyScreen').addEventListener('click', () => {
+    const next = !state.privacyScreen;
+    sendCtrl({ t: 'privacy_screen', priv: next });
+    showToast(next ? '正在开启被控端隐私屏（黑屏防窥）...' : '正在恢复被控端屏幕显示...');
+  });
   $('btnHotkeyHook').addEventListener('click', () => {
     state.hookHotkeys = !state.hookHotkeys;
     updateHotkeyBtn();
@@ -1838,7 +1900,14 @@ async function init() {
     saveUIPrefs();
     showToast(state.hudPinned ? '已固定控制栏常驻显示' : '已恢复悬停自动收起');
   });
-  $('btnDisconnect').addEventListener('click', () => disconnect(true));
+  $('btnDisconnect').addEventListener('click', () => {
+    if (state.fromHub && window.clientCloseWindow) {
+      disconnect(false);
+      window.clientCloseWindow();
+      return;
+    }
+    disconnect(true);
+  });
 
   $('btnCombos').addEventListener('click', () => {
     const open = $('comboModal').classList.contains('hidden');
@@ -1888,7 +1957,13 @@ async function init() {
     showToast('画面与流畅度设置已生效');
   });
 
-  $('btnFiles').addEventListener('click', () => {
+  $('btnFiles').addEventListener('click', async () => {
+    if (window.clientOpenDualFiles) {
+      closePopovers();
+      await window.clientOpenDualFiles(state.hostAddr, state.pin, state.hostAlias || state.hostAddr);
+      showToast('已打开双栏高速文件传输窗口');
+      return;
+    }
     const open = $('fileDrawer').classList.contains('hidden');
     closePopovers();
     if (open) {
@@ -1956,6 +2031,11 @@ async function init() {
       const o = boot.options;
       state.popout = !!o.Popout;
       state.muted = !!o.Muted;
+      state.fromHub = !!o.AutoConn;
+      state.viewOnly = !!o.ViewOnly;
+      state.wantPrivacyOnConnect = !!o.PrivacyScreen;
+      if (o.Alias) state.hostAlias = o.Alias;
+      if (o.Profile) state.profile = o.Profile;
       if (o.DisplayID > 0) state.displayId = o.DisplayID;
       if (o.HostAddr) $('inputHost').value = o.HostAddr;
       if (o.PIN) $('inputPin').value = o.PIN;

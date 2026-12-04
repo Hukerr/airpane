@@ -3,11 +3,17 @@
 package winapi
 
 import (
+	"math"
 	"sync"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
+	modDwmapi               = windows.NewLazySystemDLL("dwmapi.dll")
+	procDwmSetWindowAttr    = modDwmapi.NewProc("DwmSetWindowAttribute")
+	procSendMessageW        = modUser32.NewProc("SendMessageW")
 	procGetForegroundWindow = modUser32.NewProc("GetForegroundWindow")
 	procGetAncestor         = modUser32.NewProc("GetAncestor")
 	procGetWindowLongPtrW   = modUser32.NewProc("GetWindowLongPtrW")
@@ -19,13 +25,17 @@ var (
 )
 
 const (
-	gaRoot               = 2
-	gwlStyle             = ^uintptr(15) // -16
-	wsOverlappedWindow   = 0x00CF0000
-	monitorDefaultToNear = 2
-	swpNoOwnerZOrder     = 0x0200
-	swpFrameChanged      = 0x0020
-	hwndTop              = 0
+	gaRoot                    = 2
+	gwlStyle                  = ^uintptr(15) // -16
+	wsOverlappedWindow        = 0x00CF0000
+	monitorDefaultToNear      = 2
+	swpNoOwnerZOrder          = 0x0200
+	swpFrameChanged           = 0x0020
+	hwndTop                   = 0
+	wmSetIcon                 = 0x0080
+	iconSmall                 = 0
+	iconBig                   = 1
+	dwmwaUseImmersiveDarkMode = 20
 )
 
 type point struct {
@@ -108,4 +118,106 @@ func (f *FullscreenController) Toggle(hwnd uintptr) bool {
 		f.isFullscreen = false
 	}
 	return f.isFullscreen
+}
+
+var (
+	appIconOnce  sync.Once
+	appIconBig   uintptr
+	appIconSmall uintptr
+)
+
+// createRoundedAirPaneIcon generates a crisp Apple-style blue gradient icon with layered panes glyph in memory.
+func createRoundedAirPaneIcon(size int) uintptr {
+	rowBytes := ((size + 15) / 16) * 2 // WORD-aligned 1bpp AND mask
+	andMask := make([]byte, size*rowBytes)
+	xorMask := make([]byte, size*size*4)
+
+	radius := float64(size) * 0.24
+	half := float64(size-1) / 2.0
+	inner := half - radius
+
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			dx := math.Abs(float64(x)-half) - inner
+			dy := math.Abs(float64(y)-half) - inner
+			if dx > 0 && dy > 0 && math.Hypot(dx, dy) > radius+0.35 {
+				andMask[y*rowBytes+(x/8)] |= byte(1 << (7 - (x % 8)))
+				continue
+			}
+
+			// Normalized coordinates in [0,1]
+			nx := float64(x) / float64(size-1)
+			ny := float64(y) / float64(size-1)
+
+			// Apple blue-indigo liquid glass gradient (#0A84FF -> #5E5CE6)
+			r := uint8(10 + (94-10)*ny)
+			g := uint8(148 + (92-148)*ny)
+			b := uint8(255 + (235-255)*ny)
+
+			// Draw clean minimalist dual-pane / display glyph in pure white
+			inOuterFrame := (ny >= 0.22 && ny <= 0.66 && nx >= 0.18 && nx <= 0.82) &&
+				(ny <= 0.29 || ny >= 0.59 || nx <= 0.25 || nx >= 0.75)
+			inStand := (ny >= 0.66 && ny <= 0.74 && nx >= 0.44 && nx <= 0.56) ||
+				(ny >= 0.74 && ny <= 0.80 && nx >= 0.32 && nx <= 0.68)
+			// Inner subtle glass sheen pane
+			inInnerPane := ny >= 0.34 && ny <= 0.53 && nx >= 0.31 && nx <= 0.69
+
+			off := (y*size + x) * 4
+			if inOuterFrame || inStand {
+				xorMask[off+0] = 0xFF
+				xorMask[off+1] = 0xFF
+				xorMask[off+2] = 0xFF
+				xorMask[off+3] = 0xFF
+			} else if inInnerPane {
+				xorMask[off+0] = uint8(min(255, int(b)+30))
+				xorMask[off+1] = uint8(min(255, int(g)+55))
+				xorMask[off+2] = uint8(min(255, int(r)+65))
+				xorMask[off+3] = 0xFF
+			} else {
+				xorMask[off+0] = b
+				xorMask[off+1] = g
+				xorMask[off+2] = r
+				xorMask[off+3] = 0xFF
+			}
+		}
+	}
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	icon, _, _ := procCreateIcon.Call(
+		hInst,
+		uintptr(size), uintptr(size),
+		1, 32,
+		uintptr(unsafe.Pointer(&andMask[0])),
+		uintptr(unsafe.Pointer(&xorMask[0])),
+	)
+	return icon
+}
+
+// SetWindowAppIcon assigns the crisp AirPane icon to a native Win32 window's taskbar & titlebar.
+func SetWindowAppIcon(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	appIconOnce.Do(func() {
+		appIconBig = createRoundedAirPaneIcon(32)
+		appIconSmall = createRoundedAirPaneIcon(16)
+	})
+	if appIconBig != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, appIconBig)
+	}
+	if appIconSmall != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, appIconSmall)
+	}
+}
+
+// SetWindowDarkTitleBar toggles native Windows 10/11 dark titlebar chrome via DWM.
+func SetWindowDarkTitleBar(hwnd uintptr, dark bool) {
+	if hwnd == 0 || procDwmSetWindowAttr.Find() != nil {
+		return
+	}
+	var val int32
+	if dark {
+		val = 1
+	}
+	procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
 }

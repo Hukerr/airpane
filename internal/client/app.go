@@ -59,13 +59,22 @@ func Run(opts LaunchOptions) error {
 	go func() { _ = uiSrv.Serve(uiLn) }()
 	defer uiSrv.Close()
 
+	label := opts.Alias
+	if label == "" {
+		label = opts.HostAddr
+	}
 	title := "AirPane 控制端 · 局域网极速远控"
+	if label != "" {
+		title = fmt.Sprintf("AirPane · %s (屏 #%d)", label, max(1, opts.DisplayID))
+	}
 	winW, winH := uint(1280), uint(800)
 	dataPath := filepath.Join(os.TempDir(), "AirPane", "wv2-client-main")
-	if opts.Popout {
-		title = fmt.Sprintf("AirPane · 独立副屏 #%d", opts.DisplayID)
-		winW, winH = 1120, 680
-		dataPath = filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-client-pop-%d", os.Getpid()))
+	if opts.Popout || opts.AutoConn {
+		if opts.Popout {
+			title = fmt.Sprintf("AirPane · %s 独立副屏 #%d", label, max(1, opts.DisplayID))
+			winW, winH = 1120, 680
+		}
+		dataPath = filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-sess-%d", os.Getpid()))
 		defer os.RemoveAll(dataPath)
 	}
 
@@ -99,6 +108,8 @@ func Run(opts LaunchOptions) error {
 	}
 
 	hwnd := uintptr(w.Window())
+	winapi.SetWindowAppIcon(hwnd)
+	winapi.SetWindowDarkTitleBar(hwnd, true)
 	fsCtrl := &winapi.FullscreenController{}
 	clipSync := winapi.NewClipboardSync()
 
@@ -226,6 +237,29 @@ func Run(opts LaunchOptions) error {
 	_ = w.Bind("clientSetTitle", func(t string) {
 		w.SetTitle(t)
 	})
+	_ = w.Bind("clientSetDarkChrome", func(dark bool) {
+		winapi.SetWindowDarkTitleBar(hwnd, dark)
+	})
+	_ = w.Bind("clientCloseWindow", func() {
+		w.Terminate()
+	})
+	_ = w.Bind("clientOpenDualFiles", func(hostAddr, pin, alias string) error {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command(exe,
+			"--files",
+			"--host", hostAddr,
+			"--pin", pin,
+			"--name", alias,
+		)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
+	})
 	_ = w.Bind("clientApplyClipboard", func(text string) error {
 		return clipSync.ApplyRemote(text)
 	})
@@ -283,6 +317,7 @@ func Run(opts LaunchOptions) error {
 			return err
 		}
 		cmd := exec.Command(exe,
+			"--session",
 			"--host", hostAddr,
 			"--pin", pin,
 			"--display", strconv.Itoa(displayID),

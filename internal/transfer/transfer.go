@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // Manager handles high-speed LAN file upload/download between client and host.
@@ -24,8 +25,8 @@ type Manager struct {
 
 func NewManager(receiveDir string) *Manager {
 	if receiveDir == "" {
-		home, _ := os.UserHomeDir()
-		receiveDir = filepath.Join(home, "Desktop", "AirPane_Received")
+		kf := winapi.GetKnownUserFolders()
+		receiveDir = filepath.Join(kf.Desktop, "AirPane_Received")
 	}
 	_ = os.MkdirAll(receiveDir, 0o755)
 	return &Manager{receiveDir: receiveDir}
@@ -68,14 +69,82 @@ func uniquePath(dir, filename string) string {
 	return target
 }
 
+func (m *Manager) resolveDirAlias(dir string) string {
+	kf := winapi.GetKnownUserFolders()
+	switch dir {
+	case "", "received":
+		return m.GetReceiveDir()
+	case "desktop":
+		return kf.Desktop
+	case "downloads":
+		return kf.Downloads
+	case "documents":
+		return kf.Documents
+	case "home":
+		return kf.Home
+	default:
+		return dir
+	}
+}
+
+func (m *Manager) quickPlaces() map[string]string {
+	kf := winapi.GetKnownUserFolders()
+	return map[string]string{
+		"home":      kf.Home,
+		"desktop":   kf.Desktop,
+		"downloads": kf.Downloads,
+		"documents": kf.Documents,
+		"received":  m.GetReceiveDir(),
+	}
+}
+
+// sanitizeRelSubdir safely resolves a relative folder path (e.g. "proj/sub") inside baseDir without traversal.
+func sanitizeRelSubdir(baseDir, rel string) (string, error) {
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	rel = strings.TrimSpace(rel)
+	if rel == "" || rel == "." {
+		return baseDir, nil
+	}
+	parts := strings.Split(rel, "/")
+	cleanParts := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." || strings.ContainsAny(p, ":*?\"<>|") {
+			return "", fmt.Errorf("invalid relative path segment: %q", p)
+		}
+		cleanParts = append(cleanParts, p)
+	}
+	if len(cleanParts) == 0 {
+		return baseDir, nil
+	}
+	return filepath.Join(append([]string{baseDir}, cleanParts...)...), nil
+}
+
 // HandleUpload streams an uploaded file straight to disk without buffering the whole file in RAM.
+// Supports optional ?dir=<targetDir> and ?rel=<relativeSubdir> for dual-pane directory & folder uploads.
 func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	recvDir := m.GetReceiveDir()
-	_ = os.MkdirAll(recvDir, 0o755)
+	targetBase := m.resolveDirAlias(r.URL.Query().Get("dir"))
+	absTarget, err := filepath.Abs(targetBase)
+	if err != nil {
+		http.Error(w, "invalid target dir", http.StatusBadRequest)
+		return
+	}
+	recvDir, err := sanitizeRelSubdir(absTarget, r.URL.Query().Get("rel"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := os.MkdirAll(recvDir, 0o755); err != nil {
+		http.Error(w, "create target dir failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	// Support raw body streaming (X-Filename header or ?name=) for ultra-fast big file transfers,
 	// as well as standard multipart/form-data.
@@ -178,22 +247,13 @@ func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"dir":     "此电脑 (全部磁盘)",
 			"parent":  "",
+			"places":  m.quickPlaces(),
 			"entries": out,
 		})
 		return
 	}
 
-	home, _ := os.UserHomeDir()
-	switch dir {
-	case "", "received":
-		dir = m.GetReceiveDir()
-	case "desktop":
-		dir = filepath.Join(home, "Desktop")
-	case "downloads":
-		dir = filepath.Join(home, "Downloads")
-	case "documents":
-		dir = filepath.Join(home, "Documents")
-	}
+	dir = m.resolveDirAlias(dir)
 
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -236,8 +296,43 @@ func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"dir":     absDir,
 		"parent":  parent,
+		"places":  m.quickPlaces(),
 		"entries": out,
 	})
+}
+
+// HandleMkdir creates a new subfolder inside the requested host directory.
+func (m *Manager) HandleMkdir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Dir  string `json:"dir"`
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	base := m.resolveDirAlias(req.Dir)
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		http.Error(w, "invalid dir", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:*?"<>|`) {
+		http.Error(w, "文件夹名称不合法", http.StatusBadRequest)
+		return
+	}
+	newPath := filepath.Join(absBase, name)
+	if err := os.MkdirAll(newPath, 0o755); err != nil {
+		http.Error(w, "创建文件夹失败: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "path": newPath})
 }
 
 // HandleDownload serves a file from the host for full-speed LAN download with RFC 5987 UTF-8 filename support.
@@ -271,9 +366,9 @@ func (m *Manager) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, absPath)
 }
 
-// HandleOpenFolder opens ReceiveDir in downstairs Windows Explorer.
+// HandleOpenFolder opens ReceiveDir (or requested ?dir=) in host Windows Explorer.
 func (m *Manager) HandleOpenFolder(w http.ResponseWriter, r *http.Request) {
-	dir := m.GetReceiveDir()
+	dir := m.resolveDirAlias(r.URL.Query().Get("dir"))
 	_ = os.MkdirAll(dir, 0o755)
 	cmd := exec.Command("explorer.exe", dir)
 	if cmd.Start() == nil {

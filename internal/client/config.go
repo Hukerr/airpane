@@ -7,7 +7,7 @@ import (
 	"sync"
 )
 
-// ClientConfig stores last-used connection settings on the upstairs client PC.
+// ClientConfig stores last-used connection settings on the controller PC.
 type ClientConfig struct {
 	HostAddr       string `json:"host_addr"`
 	HostMAC        string `json:"host_mac"`
@@ -36,14 +36,18 @@ type rawClientConfigJSON struct {
 	AutoConnect    *bool  `json:"auto_connect"`
 }
 
-// LaunchOptions represents CLI parameters used when launching or spawning pop-out windows.
+// LaunchOptions represents CLI parameters used when launching session or pop-out windows.
 type LaunchOptions struct {
-	HostAddr  string
-	PIN       string
-	DisplayID int
-	Popout    bool
-	Muted     bool
-	AutoConn  bool
+	HostAddr      string
+	PIN           string
+	Alias         string
+	Profile       string
+	DisplayID     int
+	ViewOnly      bool
+	PrivacyScreen bool
+	Popout        bool
+	Muted         bool
+	AutoConn      bool
 }
 
 type ConfigStore struct {

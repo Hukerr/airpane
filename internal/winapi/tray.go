@@ -309,7 +309,7 @@ func StartSystemTray(cbs TrayCallbacks) *SystemTray {
 		nid.HIcon = icon
 		tip := cbs.Tooltip
 		if tip == "" {
-			tip = "AirPane Host · 局域网远控运行中"
+			tip = "AirPane · 局域网远控后台运行中"
 		}
 		tipU16, _ := windows.UTF16FromString(tip)
 		copy(nid.SzTip[:len(nid.SzTip)-1], tipU16)
@@ -408,7 +408,7 @@ func showTrayMenu(hwnd uintptr, t *SystemTray) {
 	}
 	defer procDestroyMenu.Call(menu)
 
-	openLbl, _ := windows.UTF16PtrFromString("打开 AirPane 主控面板")
+	openLbl, _ := windows.UTF16PtrFromString("打开 AirPane 主窗口")
 	copyLbl, _ := windows.UTF16PtrFromString("复制局域网连接地址")
 	quitLbl, _ := windows.UTF16PtrFromString("彻底退出后台服务")
 

@@ -1,69 +1,54 @@
 # AirPane
 
 <p align="center">
-  <strong>局域网超低延迟 Windows 多屏远程桌面 · 纯 Go 零依赖 · Apple 液态玻璃美学</strong>
+  <strong>单文件一体化局域网超低延迟远程桌面 · Apple 液态玻璃桌面应用 · 纯 Go 零依赖</strong>
 </p>
 
 <p align="center">
-  <img alt="Status" src="https://img.shields.io/badge/status-Active%20WIP%20(Beta)-0A84FF?style=flat-square" />
+  <img alt="Status" src="https://img.shields.io/badge/status-Active%20WIP%20(v0.2--beta)-0A84FF?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" />
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26%20(Pure%20Go%20%2F%20CGO__ENABLED%3D0)-00ADD8?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" />
 </p>
 
-> **开发状态说明（Active WIP）**：AirPane 目前处于早期积极迭代阶段（`v0.1-beta`），核心推流、硬件自检、多屏办公/游戏与液态玻璃客制化界面已可用，仍在持续完善手感、稳定性与跨设备体验。欢迎提 Issue 与 PR 一起打磨。
+> **开发状态说明（Active WIP）**：AirPane 目前处于积极开源迭代阶段（`v0.2-beta`）。现已从早期的双 exe 全面演进为 **单一融合应用 `AirPane.exe`**，集设备工作台、24/7 轻量化被控常驻、被控端硬件级免采集隐私屏、多屏直达、双栏全速文件传输与 Apple 液态玻璃客制化体验于一体。
 
 ---
 
-## 为什么做 AirPane？
+## 核心设计理念与亮点
 
-AirPane 专为**家庭 / 工作室局域网（有线 ↔ Wi-Fi）**的高频远程办公与低延迟串流打造，围绕四个第一性原理设计：
-
-1. **极致轻量化 24/7 常驻**：被控端（`airpane-host.exe`）采用纯 Go 系统托盘守护，**零 WebView2 后台常驻**，待机仅占数 MB 内存；打开控制面板时按需拉起临时子进程，关窗即 100% 回收浏览器内存。
-2. **真硬件自检 + 物理限幅**：启动时并发 1 帧实测本机硬件编码能力（`NVIDIA NVENC → Intel QuickSync → AMD AMF → MediaFoundation → libx264`），结合被控端显示器真实物理刷新率自动限制并推荐安全帧率与码率，杜绝超限灰屏或误退软编。
-3. **端到端超低延迟链路**：
-   - 音视频独立 `MediaStream`（`airpane-video` / `airpane-audio`）解耦 + WebRTC `playout-delay (0, 0)` 扩展头，消除 Chromium 强制唇音同步缓冲。
-   - NVENC / QSV 强制 `DPB = 1` 零重排、零前瞻推流；办公模式按需帧采集，静态桌面几乎零 GPU 占用。
-   - 默认启用 **本地 0ms 硬件光标 + Win32 远端指针形态同步**，鼠标丝滑跟手、无拖影重影。
-4. **Apple macOS / VisionOS 液态玻璃与全客制化界面**：
-   - 顶部/底部灵动胶囊边缘控制栏（18px 热区 + 可见触发把手 + 延迟防误收）。
-   - 性能监控悬浮窗支持**自由拖拽任意位置、四角快贴、0%–100% 透明度（含 0% 纯透明无底文字）、毛玻璃开关、卡片/极简胶囊样式、字号、指标勾选与点击穿透锁定**。
-   - 深色液态玻璃 / 浅色纯净磨砂 / OLED 纯黑 3 套主题 + 5 套苹果强调色，偏好自动持久化。
-
----
-
-## 核心特性
-
-- **多屏 & 跨显卡零拷贝采集**：原生 DXGI COM 枚举多显卡与多显示器，支持跨独显/核显（如 NVIDIA + Intel 混合 5 屏）零拷贝抓屏、`Ctrl+Alt+1~5` 秒切、2D 物理排布小地图与独立副屏弹窗（最小化自动休眠 0% GPU）。
-- **办公 & 游戏双场景切换**：
-  - **办公模式**：按需增量抓帧、高清晰度 BT.709 色彩、双向文字 + 原图剪贴板同步、`Ctrl+Alt+T` 中文防冲突直打、一键原图截图、拖拽文件流式上传与跨盘符远程浏览下载。
-  - **游戏模式**：`Ctrl+Alt+G` 锁鼠原始相对视角 + `WH_KEYBOARD_LL` 系统热键拦截（`Win` / `Alt+Tab` / `Alt+F4`）、WASAPI Loopback 20ms Opus 立体声自动热愈。
-- **24/7 无值守常驻能力**：一键配置 Windows 防火墙、高权限计划任务自启（免 UAC 控制管理员窗口 + 崩溃自动拉起）、防系统休眠、单实例前置、Win32 Job Object 零僵尸子进程、局域网 WOL 唤醒。
-- **零 CGo 纯 Go 编译**：无需安装 GCC / MinGW / MSVC，一条命令直接产出两个独立绿色 `.exe`。
+1. **单一融合应用 `AirPane.exe`（控/被控合一，零付费墙）**
+   - 每台 Windows 电脑只需运行同一个 **`AirPane.exe`**，既是**控制端**也是**被控端**。
+   - **极致轻量化 24/7 常驻**：关闭主窗口后自动销毁 WebView2 界面子进程，100% 归还浏览器内存，仅留纯 Go 系统托盘常驻（待机仅数 MB），随时可被远控或秒开主界面。
+   - 支持应用内 **一键安装到本机**（复制到 `%LOCALAPPDATA%\AirPane` 并自动创建桌面与开始菜单快捷方式，免 UAC）以及 **应用内一键检查更新与自动更新**（直连 GitHub Releases + SHA-256 校验 + 原地无缝重启）。
+2. **Apple macOS Sequoia 风格一体化主工作台**
+   - **左侧毛玻璃边栏**：自动发现局域网在线设备 + 自动记忆收藏/常用设备（自定义别名、星标置顶、显示屏幕数胶囊与离线 WOL 状态），以及「快速直连」「本机被控状态」「设置与安装」。
+   - **实景桌面缩略图预览**：选中在线设备即可预览低占用桌面缩略图（可在被控端一键关闭保隐私）。
+   - **多屏物理阵直达**：详情页直接列出对方 1~5 块物理屏幕的分辨率、刷新率与所属显卡，点哪块屏直接进入哪块屏，也支持一键弹出独立副屏窗口。
+3. **被控端隐私屏（黑屏防窥，零驱动侵入）**
+   - 基于 Windows 10 2004+ / Win11 原生 `WDA_EXCLUDEFROMCAPTURE`（`SetWindowDisplayAffinity`）实现：开启后被控端所有物理屏幕瞬间变为纯黑隐私保护幕，**DXGI 硬件抓屏与键鼠注入完全穿透不受影响**，控制端依然满帧清晰可见。
+   - 支持在远控顶部灵动岛一键开关、或在被控端开启「被远控时自动启用隐私屏」；**断开最后一个远控会话或进程退出时 100% 自动恢复显示**。
+4. **纯 Go 流式双栏高速文件传输**
+   - 左栏 **本机** ↔ 右栏 **远端被控**（Apple Finder 风格双栏布局），支持此电脑磁盘/桌面/下载/文档快跳、新建文件夹、实时筛选、多选文件与**整个文件夹递归传输**。
+   - 传输完全由 Go 后端直接磁盘 ↔ HTTP 512KB 流式读写，不经过浏览器内存，**多 GB 大文件也能跑满 2.5G 局域网带宽，零中转、零会员限速**。
+5. **超低延迟端到端串流架构**
+   - **全显卡真实硬件自检 + 物理限幅**：启动并发实测 `NVIDIA NVENC → Intel QuickSync → AMD AMF → MediaFoundation → libx264`，按屏幕物理刷新率与编码器能力动态限幅，杜绝超限灰屏。
+   - 音视频独立 `MediaStream` 解耦 + WebRTC `playout-delay (0,0)` + `DPB = 1` 零重排 + 默认 **0ms 本地硬件光标与指针形态同步**。
+   - 支持 **观看模式**（只看不控防误触，灵动岛随时切换操控）、**自由拖拽透明自定义性能悬浮窗**、3 套主题与 5 套苹果强调色。
 
 ---
 
 ## 快速开始
 
-### 环境要求
-
-- **操作系统**：Windows 10 / 11 (x64)
-- **被控端依赖**：本机安装 [FFmpeg](https://ffmpeg.org/)（确保 `ffmpeg.exe` 位于系统 `PATH`、`C:\ffmpeg\bin\` 或与 `airpane-host.exe` 同目录）
-- **控制端依赖**：免安装，仅依赖 Windows 10/11 自带的 WebView2 Runtime
-
-### 运行步骤
-
-1. **被控端（需要被远程控制的电脑）**
-   - 启动 `dist/airpane-host.exe`。
-   - 点击 **「一键配置防火墙」** 与 **「高权限常驻守护」**（可选）。
-   - 记下局域网地址与 PIN 码，点击 **「关窗回托盘」** 即可 24 小时低占用待命。
-2. **控制端（发起远程控制的电脑）**
-   - 直接双击 `dist/airpane-client.exe`，自动扫描并列出同一局域网内的在线被控端。
-   - 选中目标主机，填入 PIN 码并按需勾选 **「启动时自动连接上次被控端」** 即可直连。
+1. **下载运行**：在 [Releases](https://github.com/Hukerr/airpane/releases) 下载单文件 **`AirPane.exe`**，在局域网内的两台或多台 Windows 10/11 电脑上直接双击运行。
+   - *作为被控端使用时，请确保本机已安装 [FFmpeg](https://ffmpeg.org/)（`ffmpeg.exe` 位于系统 `PATH`、`C:\ffmpeg\bin\` 或与 `AirPane.exe` 同目录）。*
+2. **被控端一键就绪**：在左侧切到 **「本机被控状态」**，点击 **「一键配置防火墙」**，按需开启 **「高权限开机常驻守护」** 或 **「被远控时自动开启隐私屏」**，记下 6 位 PIN 码即可关窗回托盘。
+3. **控制端一键直连**：另一台电脑打开 `AirPane.exe`，左侧 **「我的设备」** 会自动发现同局域网在线电脑——选中设备、首次输入 PIN 码记住后，即可一键 **进入桌面 / 双栏文件传输 / 观看模式 / 隐私屏远控 / 多屏直达**。
+4. **一键安家**：在 **「设置与安装」** 中点击 **「一键安装并创建桌面 / 开始菜单快捷方式」**，即可像标准桌面应用一样随时从桌面或开始菜单启动。
 
 ---
 
-## 常用快捷键
+## 远控常用快捷键
 
 | 快捷键 | 功能说明 |
 | :--- | :--- |
@@ -72,53 +57,35 @@ AirPane 专为**家庭 / 工作室局域网（有线 ↔ Wi-Fi）**的高频远�
 | `Ctrl + Alt + T` | 唤出中文防冲突直打输入框 |
 | `Ctrl + Alt + S` | 显示 / 隐藏可拖拽自定义性能监控浮窗 |
 | `F11` | 切换原生无边框全屏 |
-| 拖拽文件到画面 | 局域网满速流式上传至被控端 `桌面\AirPane_Received` |
+| 拖拽文件到远控画面 | 快速流式上传到被控端接收目录（或点击顶栏打开双栏文件管理器） |
 
 ---
 
-## 从源码编译
-
-需要 Go 1.24+（推荐 Go 1.26），纯 Go 编译无需任何 C 编译器：
+## 从源码编译（纯 Go，无需 C 编译器）
 
 ```powershell
 .\build.ps1
 ```
 
-编译产物输出至：
-- `dist\airpane-host.exe`（被控端）
-- `dist\airpane-client.exe`（控制端）
+产物输出至 `dist\AirPane.exe`（支持 `--tray` / `--headless` / `--session` / `--files` 等多角色参数）。
 
 ---
 
 ## 项目结构
 
 ```text
-cmd/
-  airpane-host/        # 被控端入口（单实例托盘守护 / 临时面板子进程 / headless）
-  airpane-client/      # 控制端入口（支持命令行直连与独立副屏弹窗）
+cmd/airpane/           # 单一融合应用入口（守护进程 / Hub 主界面 / 远控会话 / 双栏文件传输 / headless）
 internal/
-  capture/             # 硬件编码真实探测、多显卡 DXGI/NVENC/QSV/AMF/MF/x264 与 WASAPI Opus 推流
-  client/              # WebView2 控制端宿主与 Apple 液态玻璃前端资源 (HTML/CSS/JS)
+  hub/                 # 统一纯 Go 守护调度器、设备收藏存储与 Apple macOS 风格主工作台 UI
+  filesui/             # 纯 Go 流式双栏文件传输引擎（支持多 GB 与文件夹递归）与 Finder 风格 UI
+  client/              # 超低延迟 WebRTC 远控会话窗口（观看模式 / 隐私屏开关 / 灵动岛 / 悬浮性能窗）
+  host/                # 被控端 WebRTC 会话、桌面缩略图、隐私屏联动与局域网 HTTP/信令服务
+  capture/             # 硬件编码真实探测、多显卡 DXGI/NVENC/QSV/AMF/MF/x264、缩略图与 WASAPI Opus
+  transfer/            # 被控端指定目录流式上传、跨盘符浏览、新建文件夹与 RFC 5987 中文下载
   discovery/           # 局域网 UDP 自动发现、虚拟网卡过滤与 WOL 魔术包
-  host/                # WebRTC 信令/媒体会话、RTP 序列号桥接、剪贴板/光标/文件服务与托盘守护
-  protocol/            # 控制端与被控端共享 DTO 与控制消息协议
-  transfer/            # 流式文件上传、跨盘符目录浏览与 RFC 5987 中文下载
-  winapi/              # 纯 Go Win32 / DXGI COM / WASAPI / 低级键盘钩子 / 剪贴板 / 托盘 / 常驻守护
+  protocol/            # 共享 DTO 与控制消息协议
+  winapi/              # 纯 Go Win32：免采集隐私屏 / DXGI COM / WASAPI / 快捷键钩子 / 剪贴板 / 托盘 / 快捷方式
 ```
-
----
-
-## Roadmap（开发路线图）
-
-- [x] NVIDIA NVENC / Intel QuickSync / AMD AMF / MediaFoundation 真实硬件探测与限幅
-- [x] 音视频解耦 WebRTC + `playout-delay(0,0)` + 0ms 本地硬件光标与形态同步
-- [x] 零 WebView2 常驻被控端守护 + 高权限计划任务自启
-- [x] Apple 液态玻璃 UI、灵动胶囊控制栏、全客制化可拖拽透明性能悬浮窗
-- [ ] 多主机收藏列表与一键快速切换
-- [ ] 自定义快捷键映射与预设导入/导出
-- [ ] 虚拟音频静音（远控时自动静音被控端本地扬声器）
-- [ ] Windows 服务模式（支持锁屏界面 `Win+L` 远程解锁）
-- [ ] 手柄透传（ViGEmBus）与跨平台控制端（macOS / Linux）探索
 
 ---
 

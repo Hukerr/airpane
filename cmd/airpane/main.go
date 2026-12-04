@@ -1,0 +1,150 @@
+//go:build windows
+
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"airpane/internal/client"
+	"airpane/internal/discovery"
+	"airpane/internal/filesui"
+	"airpane/internal/host"
+	"airpane/internal/hub"
+	"airpane/internal/updater"
+	"airpane/internal/winapi"
+)
+
+func main() {
+	winapi.EnablePerMonitorDPI()
+	updater.CleanupOldBinary()
+
+	// Unified multi-role flags (single AirPane.exe powers daemon, Hub UI, remote session, and dual-pane files!)
+	hubURL := flag.String("hub", "", "内部参数：启动一体化主工作台子窗口")
+	sessionMode := flag.Bool("session", false, "以独立远程桌面会话窗口启动")
+	filesMode := flag.Bool("files", false, "以双栏高速文件传输窗口启动")
+	headless := flag.Bool("headless", false, "无界面纯命令行被控常驻模式")
+	tray := flag.Bool("tray", false, "开机静默隐入系统托盘（0 WebView2 内存常驻）")
+
+	// Host daemon overrides
+	port := flag.Int("port", 0, "覆盖本机被控监听端口 (默认 9477)")
+	pin := flag.String("pin", "", "覆盖本机或目标连接的 PIN 码")
+	configPath := flag.String("config", "", "自定义本机配置文件路径")
+
+	// Session / Files launch parameters
+	hostAddr := flag.String("host", "", "远端被控端地址，如 192.168.1.100:9477")
+	alias := flag.String("name", "", "远端设备显示名称")
+	profile := flag.String("profile", "", "初始画面模式 (office / game)")
+	displayID := flag.Int("display", 1, "初始连接的显示器编号 (1..N)")
+	viewOnly := flag.Bool("view-only", false, "以仅观看模式启动（只看屏幕不发送键鼠）")
+	privacy := flag.Bool("privacy", false, "连接后自动开启被控端隐私屏（黑屏防窥）")
+	popout := flag.Bool("popout", false, "以独立副屏窗口模式启动")
+	muted := flag.Bool("muted", false, "初始静音启动")
+	remoteDir := flag.String("dir", "", "双栏文件传输的远端初始目录")
+
+	flag.Parse()
+
+	// Role 1: Ephemeral Unified Hub Window (exits completely on close -> 100% WebView2 RAM reclaimed!)
+	if *hubURL != "" {
+		if err := hub.RunHubWindow(*hubURL); err != nil {
+			log.Fatalf("AirPane 主界面启动失败: %v", err)
+		}
+		return
+	}
+
+	// Role 2: Dedicated Remote Desktop Session Window
+	if *sessionMode {
+		opts := client.LaunchOptions{
+			HostAddr:      *hostAddr,
+			PIN:           *pin,
+			Alias:         *alias,
+			Profile:       *profile,
+			DisplayID:     *displayID,
+			ViewOnly:      *viewOnly,
+			PrivacyScreen: *privacy,
+			Popout:        *popout,
+			Muted:         *muted,
+			AutoConn:      *hostAddr != "",
+		}
+		if err := client.Run(opts); err != nil {
+			log.Fatalf("AirPane 远控会话启动失败: %v", err)
+		}
+		return
+	}
+
+	// Role 3: Dedicated Dual-Pane Full-Speed LAN File Manager Window
+	if *filesMode {
+		opts := filesui.Options{
+			HostAddr:         *hostAddr,
+			PIN:              *pin,
+			RemoteName:       *alias,
+			InitialRemoteDir: *remoteDir,
+		}
+		if err := filesui.Run(opts); err != nil {
+			log.Fatalf("AirPane 文件传输窗口启动失败: %v", err)
+		}
+		return
+	}
+
+	// Role 4 (Default): Single-instance lightweight pure-Go daemon + Tray + On-demand Unified Hub
+	cfgStore := host.LoadConfigStore(*configPath)
+
+	if *configPath == "" {
+		guard, acquired, _ := winapi.AcquireSingleInstance("Local\\AirPaneAppSingleton")
+		if !acquired {
+			// Another AirPane daemon is already running! Focus or reopen its Hub window immediately.
+			if !*tray && !*headless {
+				winapi.AllowAnyForegroundWindow()
+				p := cfgStore.Get().Port
+				c := &http.Client{Timeout: 800 * time.Millisecond}
+				resp, err := c.Post(fmt.Sprintf("http://127.0.0.1:%d/api/local/show-panel", p), "application/json", nil)
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+			}
+			return
+		}
+		defer guard.Release()
+	}
+
+	if *port > 0 || *pin != "" {
+		_ = cfgStore.Update(func(c *host.Config) {
+			if *port > 0 {
+				c.Port = *port
+			}
+			if *pin != "" {
+				c.PIN = *pin
+			}
+		})
+	}
+
+	srv := host.NewServer(cfgStore)
+
+	if *headless {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		addr, err := srv.Start(ctx)
+		if err != nil {
+			log.Fatalf("启动 AirPane 无界面模式失败: %v", err)
+		}
+		cfg := cfgStore.Get()
+		fmt.Printf("AirPane 已启动 (无界面轻量化模式 · %.1f MB)\n", winapi.CurrentWorkingSetMB())
+		fmt.Printf("监听地址: %s (局域网 IP: %s:%d)\n", addr, discovery.GetBestLANIP(), cfg.Port)
+		fmt.Printf("访问 PIN: %s\n", cfg.PIN)
+		fmt.Printf("文件接收目录: %s\n", cfg.ReceiveDir)
+		<-ctx.Done()
+		srv.Stop()
+		return
+	}
+
+	if err := hub.RunDaemon(srv, *tray); err != nil {
+		log.Fatalf("AirPane 启动失败: %v", err)
+	}
+}

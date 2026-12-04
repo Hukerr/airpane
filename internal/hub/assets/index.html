@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-accent="blue">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AirPane</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="ambient-bg">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+  </div>
+
+  <div class="app-layout">
+    <!-- LEFT MACOS VIBRANCY SIDEBAR -->
+    <aside class="sidebar">
+      <div class="sb-brand">
+        <div class="brand-left">
+          <div class="app-glyph">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="4" width="19" height="13" rx="2.8" />
+              <path d="M8.5 20.5h7M12 17v3.5" />
+            </svg>
+          </div>
+          <div>
+            <div class="brand-name">AirPane <span class="beta-tag">v0.2</span></div>
+            <div class="brand-sub" id="sbLocalIp">局域网就绪</div>
+          </div>
+        </div>
+        <button id="btnRescan" class="icon-btn" title="重新扫描局域网设备">
+          <svg id="scanIcon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="sb-scroll">
+        <div class="sb-section-head">
+          <span>我的设备</span>
+          <span class="sb-count" id="sbDevCount">0</span>
+        </div>
+        <div id="deviceList" class="device-list">
+          <div class="sb-empty">正在发现局域网设备...</div>
+        </div>
+
+        <div class="sb-section-head" style="margin-top: 18px;">
+          <span>工作台</span>
+        </div>
+        <button class="nav-item" id="navQuickConnect" data-view="quick">
+          <span class="nav-ic">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 8v8M8 12h8" />
+            </svg>
+          </span>
+          <span class="nav-label">快速直连 / 添加设备</span>
+        </button>
+
+        <button class="nav-item" id="navThisPC" data-view="thispc">
+          <span class="nav-ic">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="12" rx="2.5" />
+              <path d="M8 20h8M12 16v4" />
+            </svg>
+          </span>
+          <span class="nav-label">本机被控状态</span>
+          <span class="nav-pill" id="sbIncomingBadge">待命</span>
+        </button>
+      </div>
+
+      <div class="sb-footer">
+        <button class="nav-item" id="navSettings" data-view="settings">
+          <span class="nav-ic">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </span>
+          <span class="nav-label">设置与安装</span>
+          <span class="nav-pill update-pill hidden" id="sbUpdateBadge">有新版</span>
+        </button>
+        <div class="sb-foot-actions">
+          <button id="btnThemeQuick" class="icon-btn sm" title="切换深色 / 浅色外观">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4.2" />
+              <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+            </svg>
+          </button>
+          <button id="btnHideTray" class="icon-btn sm" title="关闭界面回托盘（0 浏览器内存）">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 15l-6 6-6-6" />
+              <path d="M12 3v18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- RIGHT MAIN STAGE -->
+    <main class="stage">
+      <!-- VIEW 1: DEVICE DETAIL STAGE -->
+      <section id="viewDevice" class="stage-view">
+        <div id="deviceEmptyState" class="empty-stage hidden">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="4" width="19" height="13" rx="3" />
+              <path d="M8.5 20.5h7M12 17v3.5" />
+            </svg>
+          </div>
+          <h2>暂未发现其他在线电脑</h2>
+          <p>在另一台需要被控制的电脑上同样打开 <strong>AirPane.exe</strong>，几秒内就会自动出现在左侧「我的设备」中；或者使用快速直连手动输入 IP 地址。</p>
+          <div class="empty-btns">
+            <button id="btnEmptyRescan" class="btn btn-primary">重新扫描局域网</button>
+            <button id="btnEmptyQuick" class="btn btn-glass">手动输入 IP 连接</button>
+            <button id="btnEmptyThisPC" class="btn btn-glass">查看本机被控信息</button>
+          </div>
+        </div>
+
+        <div id="deviceDetailWrap" class="device-detail hidden">
+          <!-- Device Header -->
+          <div class="dev-header">
+            <div class="dev-head-main">
+              <span id="devStatusPill" class="status-pill online"><span class="dot"></span><span id="devStatusText">在线</span></span>
+              <h1 id="devTitle">DESKTOP</h1>
+              <button id="btnFavDevice" class="icon-btn sm" title="收藏 / 置顶此设备">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                </svg>
+              </button>
+              <button id="btnEditDevice" class="icon-btn sm" title="修改别名与 PIN 码">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                  <path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                </svg>
+              </button>
+              <button id="btnDelDevice" class="icon-btn sm danger" title="从我的设备移除">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6" />
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                </svg>
+              </button>
+            </div>
+            <div class="dev-meta-row" id="devMetaRow"></div>
+          </div>
+
+          <!-- Active Outgoing Control Banner -->
+          <div id="activeCtrlBanner" class="active-banner hidden">
+            <div class="active-banner-left">
+              <span class="pulse-dot"></span>
+              <span id="activeCtrlText">本机正在控制此电脑</span>
+            </div>
+            <div class="active-banner-right">
+              <button id="btnFocusSession" class="btn btn-glass sm">切回远程窗口</button>
+              <button id="btnStopAllSessions" class="btn btn-danger sm">断开远控</button>
+            </div>
+          </div>
+
+          <!-- Hero Preview Card -->
+          <div class="hero-card" id="heroCard">
+            <div class="hero-mesh"></div>
+            <img id="heroThumbImg" class="hero-thumb hidden" alt="桌面预览" />
+            <div class="hero-vignette"></div>
+
+            <div class="hero-top-bar">
+              <span id="heroTopBadge" class="hero-chip">实时预览就绪</span>
+              <button id="btnRefreshThumb" class="hero-chip clickable" title="刷新实时桌面预览图">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" />
+                </svg>
+                <span>刷新预览</span>
+              </button>
+            </div>
+
+            <div class="hero-center">
+              <button id="btnHeroEnter" class="hero-cta">
+                <span id="heroCtaLabel">进入桌面</span>
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 12h14m-6-6 6 6-6 6" />
+                </svg>
+              </button>
+              <div id="heroSubHint" class="hero-sub-hint">办公省电超清 · 0ms 本地硬件光标</div>
+            </div>
+          </div>
+
+          <!-- Zero-Paywall Action Dock -->
+          <div class="action-dock glass-card">
+            <button id="btnActFiles" class="dock-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7a2 2 0 0 1 2-2h4.2l2 2H18a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z" />
+              </svg>
+              <span>双栏文件传输</span>
+            </button>
+            <button id="btnActViewOnly" class="dock-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <span>观看模式</span>
+            </button>
+            <button id="btnActGame" class="dock-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="6" width="20" height="12" rx="4" />
+                <path d="M6 12h4M8 10v4" />
+                <circle cx="16.5" cy="10.5" r="0.8" fill="currentColor" />
+                <circle cx="18.5" cy="12.5" r="0.8" fill="currentColor" />
+              </svg>
+              <span>游戏高刷模式</span>
+            </button>
+            <button id="btnActPrivacy" class="dock-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                <line x1="1" y1="1" x2="23" y2="23" />
+              </svg>
+              <span>隐私屏远控</span>
+            </button>
+            <button id="btnActWOL" class="dock-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+                <line x1="12" y1="2" x2="12" y2="12" />
+              </svg>
+              <span>局域网唤醒</span>
+            </button>
+          </div>
+
+          <!-- Multi-Monitor Direct Jump Stage -->
+          <div class="sub-block" id="monitorsBlock">
+            <div class="sub-block-head">
+              <h3>多屏直达</h3>
+              <span class="sub-hint" id="monitorsHint">点击任意屏幕直接进入该画面</span>
+            </div>
+            <div id="monitorsGrid" class="monitors-grid"></div>
+          </div>
+
+          <!-- Quick Remote Folders -->
+          <div class="sub-block">
+            <div class="sub-block-head">
+              <h3>快速文件直达</h3>
+              <span class="sub-hint">免进桌面，直接定位到被控端常用目录收发文件</span>
+            </div>
+            <div class="quick-folders">
+              <button class="qf-pill" data-dir="desktop">桌面</button>
+              <button class="qf-pill" data-dir="downloads">下载</button>
+              <button class="qf-pill" data-dir="documents">文档</button>
+              <button class="qf-pill" data-dir="received">AirPane 接收目录</button>
+              <button class="qf-pill" data-dir="__drives__">全部磁盘 (C:/D:...)</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: QUICK CONNECT -->
+      <section id="viewQuick" class="stage-view hidden">
+        <div class="stage-title-bar">
+          <h1>快速直连 / 添加设备</h1>
+          <p>跨网段或未触发局域网广播时，直接输入被控端 IP 与 PIN 码即可连接并自动保存到左侧列表。</p>
+        </div>
+        <div class="glass-card form-card">
+          <div class="form-row-2">
+            <div class="field">
+              <label>被控端地址（IP:端口）</label>
+              <input id="qcAddr" type="text" placeholder="例如 192.168.1.100:9477" />
+            </div>
+            <div class="field">
+              <label>连接 PIN 码</label>
+              <input id="qcPin" type="password" placeholder="输入 6 位连接密码" />
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="field">
+              <label>设备备注名称（可选）</label>
+              <input id="qcAlias" type="text" placeholder="例如 5060 主机 / 客厅工作站" />
+            </div>
+            <div class="field">
+              <label>默认画面模式</label>
+              <select id="qcProfile">
+                <option value="office">办公省电超清（按需抓帧 · 文字锐利）</option>
+                <option value="game">游戏超低延迟（高帧满速 · 锁鼠视角）</option>
+                <option value="view">仅观看模式（只看不控 · 防误操作）</option>
+              </select>
+            </div>
+          </div>
+          <label class="chk-line">
+            <input type="checkbox" id="qcSave" checked />
+            <span>连接成功后自动保存到左侧「我的设备」并记住 PIN 码</span>
+          </label>
+          <div class="form-actions">
+            <button id="btnQcConnect" class="btn btn-primary">立即进入桌面</button>
+            <button id="btnQcFiles" class="btn btn-glass">直接打开双栏文件传输</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: THIS PC AS HOST -->
+      <section id="viewThisPC" class="stage-view hidden">
+        <div class="stage-title-bar">
+          <div>
+            <h1>本机被控状态 <span class="title-sub" id="tpHostname"></span></h1>
+            <p>本机已作为被控端在后台低占用待命，关闭窗口后仅留纯 Go 托盘守护（0 WebView2 内存）。</p>
+          </div>
+          <div class="title-actions">
+            <button id="btnTpFirewall" class="btn btn-glass sm">一键配置防火墙</button>
+            <button id="btnTpPrivacyTest" class="btn btn-glass sm">测试开启隐私屏</button>
+          </div>
+        </div>
+
+        <div class="cards-2">
+          <!-- Connection Info -->
+          <div class="glass-card pad">
+            <div class="card-head">
+              <span>本机局域网连接信息</span>
+              <span class="chip blue" id="tpMemChip">守护内存 -- MB</span>
+            </div>
+            <div class="big-ip" id="tpAddr">--</div>
+            <div class="inline-row">
+              <button id="btnTpCopyAddr" class="btn btn-glass sm">复制地址</button>
+              <button id="btnTpCopyBoth" class="btn btn-glass sm">复制地址与 PIN</button>
+            </div>
+            <div class="inline-row" style="margin-top: 14px;">
+              <span class="muted">连接 PIN：</span>
+              <input id="tpPinInput" class="pin-box" maxlength="12" />
+              <button id="btnTpSavePin" class="btn btn-primary sm">保存 PIN</button>
+            </div>
+            <div class="recv-bar">
+              <span id="tpRecvDir" class="mono-ellipsis">接收目录</span>
+              <button id="btnTpOpenRecv" class="btn btn-glass sm">打开目录</button>
+            </div>
+          </div>
+
+          <!-- Hardware & Incoming -->
+          <div class="glass-card pad">
+            <div class="card-head">
+              <span>本机硬件探测 & 连入会话</span>
+              <button id="btnTpDisconnectAll" class="btn btn-danger sm hidden">断开全部远控</button>
+            </div>
+            <div id="tpCapsBadges" class="chips-wrap"></div>
+            <div id="tpDisplaysList" class="mini-list" style="margin-top: 10px;"></div>
+            <div class="card-subcap" style="margin-top: 12px;">当前正在控制本机的设备</div>
+            <div id="tpSessionsList" class="mini-list"></div>
+          </div>
+        </div>
+
+        <!-- Privacy & Resident Switches -->
+        <div class="glass-card pad" style="margin-top: 14px;">
+          <div class="card-head">
+            <span>安全、隐私与 24/7 常驻设置</span>
+            <span class="chip green" id="tpPrivacyStatus">隐私屏未开启</span>
+          </div>
+          <div class="switches-grid">
+            <div class="sw-row">
+              <div>
+                <div class="sw-title">允许远端操控键鼠</div>
+                <div class="sw-desc">关闭后对方仅可观看画面与传文件，无法移动本机鼠标或敲击键盘</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swAllowControl" /><span class="slider"></span></label>
+            </div>
+
+            <div class="sw-row">
+              <div>
+                <div class="sw-title">允许连接前预览桌面缩略图</div>
+                <div class="sw-desc">控制端在设备列表中选中本机时可展示低占用桌面预览图</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swAllowPreview" /><span class="slider"></span></label>
+            </div>
+
+            <div class="sw-row">
+              <div>
+                <div class="sw-title">被远程控制时自动开启隐私屏</div>
+                <div class="sw-desc">远控接入瞬间自动黑屏防窥（控制端正常清晰可见，断开远控自动瞬间恢复）</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swAutoPrivacy" /><span class="slider"></span></label>
+            </div>
+
+            <div class="sw-row">
+              <div>
+                <div class="sw-title">传输本机系统声音</div>
+                <div class="sw-desc">通过 WASAPI + 20ms Opus 立体声实时推送系统音频</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swAudio" /><span class="slider"></span></label>
+            </div>
+
+            <div class="sw-row">
+              <div>
+                <div class="sw-title">高权限开机常驻守护（推荐）</div>
+                <div class="sw-desc">以最高权限计划任务静默自启，远控管理员窗口免卡死且异常自动拉起</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swElevatedTask" /><span class="slider"></span></label>
+            </div>
+
+            <div class="sw-row">
+              <div>
+                <div class="sw-title">防止系统自动休眠</div>
+                <div class="sw-desc">保持 24 小时局域网在线随时可连（不影响显示器自动息屏节能）</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swPreventSleep" /><span class="slider"></span></label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: SETTINGS & INSTALL -->
+      <section id="viewSettings" class="stage-view hidden">
+        <div class="stage-title-bar">
+          <h1>设置与安装</h1>
+          <p>自定义外观风格、默认远控偏好，或一键将 AirPane 安装到桌面与开始菜单。</p>
+        </div>
+
+        <!-- Software Auto-Update Card (GitHub Releases + SHA-256) -->
+        <div class="glass-card pad">
+          <div class="card-head">
+            <span>软件更新（应用内一键自动更新）</span>
+            <span class="chip blue" id="updStatusBadge">当前 v0.2.0-beta</span>
+          </div>
+          <p class="card-p" id="updSummaryText">直连 GitHub Releases 检查最新版，支持下载进度条、SHA-256 完整性校验与原地无缝重启更新。</p>
+          <div id="updNotesBox" class="upd-notes hidden"></div>
+          <div id="updProgWrap" class="upd-prog-wrap hidden">
+            <div class="upd-prog-bar"><div id="updProgFill" class="upd-prog-fill" style="width:0%"></div></div>
+            <div class="upd-prog-meta">
+              <span id="updProgMsg">准备中...</span>
+              <span id="updProgSpeed">0%</span>
+            </div>
+          </div>
+          <div class="inline-row" style="margin-top: 12px;">
+            <button id="btnCheckUpdate" class="btn btn-glass">检查更新</button>
+            <button id="btnApplyUpdate" class="btn btn-primary hidden">立即下载并自动更新</button>
+            <button id="btnOpenReleases" class="btn btn-glass">查看 GitHub Releases</button>
+          </div>
+        </div>
+
+        <!-- One-Click App Install Card -->
+        <div class="glass-card pad" style="margin-top: 14px;">
+          <div class="card-head">
+            <span>一键安装到本机（桌面 / 开始菜单应用）</span>
+            <span class="chip blue" id="installStateBadge">绿色运行中</span>
+          </div>
+          <p class="card-p">将 <code>AirPane.exe</code> 安装到本机应用目录 <code>%LOCALAPPDATA%\AirPane</code> 并自动创建桌面与开始菜单快捷方式，无需 UAC 管理员弹窗。</p>
+          <div class="install-status-row" id="installStatusPills"></div>
+          <div class="inline-row" style="margin-top: 12px;">
+            <button id="btnInstallFull" class="btn btn-primary">一键安装并创建桌面 / 开始菜单快捷方式</button>
+            <button id="btnInstallShortcutOnly" class="btn btn-glass">仅在当前位置创建快捷方式</button>
+            <button id="btnUninstallShortcuts" class="btn btn-glass">移除快捷方式</button>
+          </div>
+        </div>
+
+        <!-- Appearance -->
+        <div class="glass-card pad" style="margin-top: 14px;">
+          <div class="card-head"><span>Apple 外观主题与强调色</span></div>
+          <div class="theme-grid">
+            <button class="theme-card" data-theme="dark">
+              <span class="theme-swatch dark"></span>
+              <span>深色液态玻璃</span>
+            </button>
+            <button class="theme-card" data-theme="light">
+              <span class="theme-swatch light"></span>
+              <span>浅色纯净磨砂</span>
+            </button>
+            <button class="theme-card" data-theme="oled">
+              <span class="theme-swatch oled"></span>
+              <span>OLED 纯黑</span>
+            </button>
+          </div>
+          <div class="accent-row">
+            <span class="muted">系统强调色：</span>
+            <button class="accent-dot" data-accent="blue" style="--c:#0A84FF" title="苹果蓝"></button>
+            <button class="accent-dot" data-accent="purple" style="--c:#BF5AF2" title="极光紫"></button>
+            <button class="accent-dot" data-accent="pink" style="--c:#FF375F" title="玫瑰红"></button>
+            <button class="accent-dot" data-accent="orange" style="--c:#FF9F0A" title="琥珀橙"></button>
+            <button class="accent-dot" data-accent="green" style="--c:#30D158" title="翡翠绿"></button>
+          </div>
+        </div>
+
+        <!-- Default Profile & Daemon Controls -->
+        <div class="glass-card pad" style="margin-top: 14px;">
+          <div class="card-head"><span>默认远控模式与后台进程</span></div>
+          <div class="sw-row">
+            <div>
+              <div class="sw-title">点击「进入桌面」时的默认模式</div>
+              <div class="sw-desc">连上后仍可在顶部灵动岛控制栏随时秒切</div>
+            </div>
+            <select id="selDefaultProfile" class="compact-select">
+              <option value="office">办公省电超清</option>
+              <option value="game">游戏超低延迟</option>
+            </select>
+          </div>
+          <div class="inline-row" style="margin-top: 14px; justify-content: space-between;">
+            <span class="muted">AirPane v0.2.0-beta · 纯 Go 零依赖开源项目 (MIT · github.com/Hukerr/airpane)</span>
+            <div class="inline-row">
+              <button id="btnSetHideTray" class="btn btn-glass sm">关窗回托盘</button>
+              <button id="btnQuitDaemon" class="btn btn-danger sm">彻底退出后台守护</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Apple Glass Modal: Edit Device Alias & PIN -->
+  <div id="editModal" class="modal-backdrop hidden">
+    <div class="modal-card glass-card">
+      <h3 id="editModalTitle">配置设备连接信息</h3>
+      <p id="editModalSub" class="modal-sub">输入被控端的连接 PIN 码，验证通过后将自动记住以便下次一键直连。</p>
+      <div class="field" style="margin-top: 12px;">
+        <label>设备备注名称</label>
+        <input id="editAlias" type="text" placeholder="例如 5060 主机" />
+      </div>
+      <div class="field" style="margin-top: 10px;">
+        <label>连接 PIN 码</label>
+        <input id="editPin" type="password" placeholder="输入 6 位连接 PIN" />
+      </div>
+      <div class="field" style="margin-top: 10px;">
+        <label>局域网地址</label>
+        <input id="editAddr" type="text" placeholder="192.168.1.100:9477" />
+      </div>
+      <div id="editErr" class="err-hint hidden"></div>
+      <div class="modal-actions">
+        <button id="btnEditCancel" class="btn btn-glass">取消</button>
+        <button id="btnEditSave" class="btn btn-primary">确认保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

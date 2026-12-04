@@ -1,7 +1,7 @@
 package protocol
 
 const (
-	Version             = "0.1.0-beta"
+	Version             = "0.2.0-beta"
 	DefaultHTTPPort     = 9477
 	DefaultDiscoverPort = 9478
 )
@@ -45,8 +45,10 @@ type HostInfo struct {
 	Displays    []DisplayInfo    `json:"displays"`
 	Encoders    []string         `json:"encoders"`
 	Caps        HostCapabilities `json:"caps"`
-	AudioReady  bool             `json:"audio_ready"`
-	FFmpegFound bool             `json:"ffmpeg_found"`
+	AudioReady    bool             `json:"audio_ready"`
+	FFmpegFound   bool             `json:"ffmpeg_found"`
+	AllowPreview  bool             `json:"allow_preview"`
+	PrivacyActive bool             `json:"privacy_active"`
 }
 
 // StreamConfig defines video/audio streaming parameters negotiated per client session.
@@ -89,10 +91,11 @@ type StreamStatus struct {
 	BitrateKbps int     `json:"bitrate_kbps"`
 	Profile     string  `json:"profile"`
 	Encoder     string  `json:"encoder"` // e.g. "办公节能 · DXGI 按需 · hevc_nvenc VBR"
-	AudioActive bool    `json:"audio_active"`
-	Paused      bool    `json:"paused"`
-	HostMemMB   float64 `json:"host_mem_mb"`
-	Warning     string  `json:"warning,omitempty"`
+	AudioActive   bool    `json:"audio_active"`
+	Paused        bool    `json:"paused"`
+	PrivacyScreen bool    `json:"privacy_screen"`
+	HostMemMB     float64 `json:"host_mem_mb"`
+	Warning       string  `json:"warning,omitempty"`
 }
 
 // ControlMessage is exchanged over WebRTC DataChannels ("input-fast" and "control").
@@ -124,9 +127,10 @@ type ControlMessage struct {
 	Profile     string `json:"pr,omitempty"`
 	MaxHeight   *int   `json:"mh,omitempty"`
 	Audio       *bool  `json:"aud,omitempty"`
-	DrawMouse   *bool  `json:"dm,omitempty"`
-	Paused      *bool  `json:"pause,omitempty"`
-	CaptureMode string `json:"cm,omitempty"`
+	DrawMouse     *bool  `json:"dm,omitempty"`
+	Paused        *bool  `json:"pause,omitempty"`
+	PrivacyScreen *bool  `json:"priv,omitempty"`
+	CaptureMode   string `json:"cm,omitempty"`
 
 	// Clipboard & Unicode direct text
 	Text    string `json:"txt,omitempty"`

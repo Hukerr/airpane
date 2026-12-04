@@ -888,6 +888,12 @@ func (s *Session) handleDataMessage(raw []byte) {
 		}
 	case "ping":
 		s.SendControl(protocol.ControlMessage{Type: "pong", TS: msg.TS})
+	case "privacy_screen":
+		if msg.PrivacyScreen != nil {
+			if err := s.server.SetPrivacyScreen(*msg.PrivacyScreen); err != nil {
+				s.SendControl(protocol.ControlMessage{Type: "error", Error: err.Error()})
+			}
+		}
 	case "switch_display":
 		displays, err := s.server.getDisplaysCached(false)
 		if err != nil {
@@ -949,6 +955,11 @@ func (s *Session) handleDataMessage(raw []byte) {
 		if msg.Audio != nil {
 			s.setAudio(*msg.Audio)
 		}
+		if msg.PrivacyScreen != nil {
+			if err := s.server.SetPrivacyScreen(*msg.PrivacyScreen); err != nil {
+				s.SendControl(protocol.ControlMessage{Type: "error", Error: err.Error()})
+			}
+		}
 		if videoChanged {
 			clampStreamConfig(disp, &cfg, capture.DetectCapabilities())
 			s.restartVideo(disp, cfg)
@@ -1009,8 +1020,12 @@ func (s *Session) pushStatus() {
 
 func (s *Session) getStatus() protocol.StreamStatus {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.status
+	st := s.status
+	s.mu.Unlock()
+	if s.server != nil {
+		st.PrivacyScreen = s.server.PrivacyScreenEnabled()
+	}
+	return st
 }
 
 func (s *Session) Snapshot() SessionSnapshot {
