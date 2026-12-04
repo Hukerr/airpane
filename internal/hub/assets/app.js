@@ -100,6 +100,9 @@ function applyTheme(theme, persist = true) {
   document.documentElement.dataset.theme = theme;
   if (window.hubSetDarkChrome) window.hubSetDarkChrome(theme !== 'light');
   document.querySelectorAll('#themeSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.theme === theme));
+  const isLight = theme === 'light';
+  $('btnThemeDark')?.classList.toggle('active', !isLight);
+  $('btnThemeLight')?.classList.toggle('active', isLight);
   if (persist) savePrefs({ theme });
 }
 
@@ -235,6 +238,8 @@ function renderSidebarDevices(force = false) {
   if (!force && sig === app.lastSidebarSig) return;
   app.lastSidebarSig = sig;
 
+  if ($('sbDevCount')) $('sbDevCount').textContent = String(app.mergedDevices.length);
+
   if (!app.mergedDevices.length) {
     list.innerHTML = `<div class="sb-empty">暂未发现其他电脑</div>`;
     return;
@@ -250,11 +255,11 @@ function renderSidebarDevices(force = false) {
     const sub = ctrl ? '正在控制' : (d.online ? `在线${rtt}${multi}` : (d.mac ? '离线 · 可唤醒' : '离线'));
     const star = d.favorite ? '★ ' : '';
     return `<button class="dev-item ${active ? 'active' : ''}" data-id="${escHtml(d.id)}">
-      <span class="dev-dot ${dotCls}"></span>
-      <span class="dev-ic">
-        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <span class="dev-avatar">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 20.5h7M12 17v3.5"/>
         </svg>
+        <span class="dev-avatar-dot ${dotCls}"></span>
       </span>
       <span class="dev-item-txt">
         <div class="dev-item-name">${star}${escHtml(d.alias)}</div>
@@ -271,6 +276,7 @@ function renderSidebarDevices(force = false) {
           img.classList.add('hidden');
           img.removeAttribute('src');
         }
+        $('heroCard')?.classList.remove('has-thumb');
       }
       app.selectedId = btn.dataset.id;
       app.lastMonitorsSig = '';
@@ -294,24 +300,57 @@ function renderDeviceStage() {
   const isOnline = probe ? probe.online : dev.online;
   const outgoing = getOutgoingForDevice(dev);
   const info = probe && probe.info;
+  const stateKey = outgoing.length ? 'controlling' : (isOnline ? 'online' : 'offline');
 
-  // Minimalist Header
+  // Crafted Header with crisp status pill & zero redundant IP duplication
   $('devTitle').textContent = dev.alias;
-  $('devStatusDot').className = 'status-dot ' + (outgoing.length ? 'controlling' : (isOnline ? 'online' : ''));
+  const pill = $('devStatusPill');
+  if (pill) pill.className = 'status-pill ' + stateKey;
+  if ($('devStatusText')) {
+    $('devStatusText').textContent = outgoing.length ? '控制中' : (isOnline ? '在线' : '离线');
+  }
 
   const subParts = [];
-  subParts.push(outgoing.length ? '正在控制' : (isOnline ? '在线' : '离线'));
-  subParts.push(dev.addr);
-  if (probe && isOnline && typeof probe.rtt_ms === 'number') subParts.push(`${probe.rtt_ms} ms`);
+  const sameAsAddr = normAddr(dev.alias) === normAddr(dev.addr);
+  if (!sameAsAddr && dev.addr) subParts.push(dev.addr);
+  if (probe && isOnline && typeof probe.rtt_ms === 'number') subParts.push(`延迟 ${probe.rtt_ms} ms`);
   const backend = (info && info.caps && info.caps.backend_label) || dev.backendLabel;
   if (backend) subParts.push(backend);
+  if (info && info.displays && info.displays.length > 0) {
+    const primary = info.displays.find((x) => x.primary) || info.displays[0];
+    if (primary && primary.width > 0) subParts.push(`${primary.width}×${primary.height}`);
+  }
   if (info && info.privacy_active) subParts.push('隐私屏保护中');
+  if (!subParts.length) {
+    subParts.push(isOnline ? '局域网直连已就绪' : (dev.mac ? `已记录网卡 ${dev.mac} · 支持局域网唤醒` : '未配置备注名称 · 可点右上角编辑'));
+  }
   $('devSubtitle').textContent = subParts.join(' · ');
 
   // Overflow menu states
   $('menuFav').textContent = dev.favorite ? '取消置顶收藏' : '置顶收藏';
   $('menuWOL').disabled = !dev.mac;
   $('menuDel').classList.toggle('hidden', !dev.saved);
+
+  // Hero Display Chassis State & HUD Chips
+  const heroCard = $('heroCard');
+  if (heroCard) {
+    heroCard.classList.toggle('is-controlling', stateKey === 'controlling');
+    heroCard.classList.toggle('is-online', stateKey === 'online');
+    heroCard.classList.toggle('is-offline', stateKey === 'offline');
+  }
+  if ($('heroAddrChip')) $('heroAddrChip').textContent = dev.addr || '--';
+  if ($('heroSpecText')) {
+    if (outgoing.length > 0) {
+      $('heroSpecText').textContent = outgoing.length > 1 ? `已连接 · ${outgoing.length} 个窗口` : `正在控制 · 屏 #${outgoing[0].display_id}`;
+    } else if (isOnline) {
+      const rttTxt = probe && typeof probe.rtt_ms === 'number' ? ` · ${probe.rtt_ms}ms` : '';
+      $('heroSpecText').textContent = (info && info.allow_preview && heroCard && heroCard.classList.contains('has-thumb'))
+        ? `实时预览${rttTxt}`
+        : `局域网在线${rttTxt}`;
+    } else {
+      $('heroSpecText').textContent = dev.mac ? '离线 · 支持唤醒' : '离线待机';
+    }
+  }
 
   // Hero Primary CTA (adapts cleanly to controlling / online / offline states)
   const img = $('heroThumbImg');
@@ -322,14 +361,16 @@ function renderDeviceStage() {
     btnDisconnect.classList.remove('hidden');
   } else if (!isOnline) {
     img.classList.add('hidden');
+    heroCard?.classList.remove('has-thumb');
     btnDisconnect.classList.add('hidden');
-    $('heroCtaLabel').textContent = dev.mac ? '局域网唤醒' : '尝试连接';
-    $('heroSubHint').textContent = dev.mac ? `向 ${dev.mac} 发送魔术包开机` : '点击重新探测并连接';
+    $('heroCtaLabel').textContent = dev.mac ? '局域网唤醒' : '重新探测并连接';
+    $('heroSubHint').textContent = dev.mac ? `向 ${dev.mac} 发送魔术包开机` : '目标设备当前离线，点击立即重新探测';
   } else {
     btnDisconnect.classList.add('hidden');
     $('heroCtaLabel').textContent = '进入桌面';
     if (probe && probe.auth_ok && info && !info.allow_preview) {
       img.classList.add('hidden');
+      heroCard?.classList.remove('has-thumb');
       $('heroSubHint').textContent = '被控端已关闭桌面预览 · 可直接连入';
     } else {
       $('heroSubHint').textContent = app.defaultProfile === 'game' ? '游戏高刷模式 · 0ms 本地光标' : '办公超清模式 · 0ms 本地光标';
@@ -341,6 +382,7 @@ function renderDeviceStage() {
   if (needPin || !isOnline || !(probe && probe.auth_ok)) {
     img.classList.add('hidden');
     img.removeAttribute('src');
+    heroCard?.classList.remove('has-thumb');
   }
   const pinBar = $('inlinePinBar');
   pinBar.classList.toggle('hidden', !needPin);
@@ -399,10 +441,17 @@ function loadHeroThumbnail(dev, force = false) {
     if (!cur || cur.id !== dev.id) return;
     img.src = url;
     img.classList.remove('hidden');
+    $('heroCard')?.classList.add('has-thumb');
+    const probe = app.probeCache.get(dev.id);
+    const rttTxt = probe && typeof probe.rtt_ms === 'number' ? ` · ${probe.rtt_ms}ms` : '';
+    if ($('heroSpecText') && !getOutgoingForDevice(dev).length) {
+      $('heroSpecText').textContent = `实时预览${rttTxt}`;
+    }
   };
   loader.onerror = () => {
     img.classList.add('hidden');
     img.removeAttribute('src');
+    $('heroCard')?.classList.remove('has-thumb');
   };
   loader.src = url;
 }
@@ -421,6 +470,7 @@ async function probeSelectedDevice(forceThumb = false) {
       if (img && getSelectedDevice() && getSelectedDevice().id === dev.id) {
         img.classList.add('hidden');
         img.removeAttribute('src');
+        $('heroCard')?.classList.remove('has-thumb');
       }
     }
     if (app.view === 'device' && getSelectedDevice() && getSelectedDevice().id === dev.id) {
@@ -1000,6 +1050,7 @@ async function refreshState(force = false) {
     if (data.current_version && !app.currentVersion) {
       app.currentVersion = data.current_version;
       if (!app.updateInfo) $('updStatusTitle').textContent = `AirPane v${data.current_version}`;
+      if ($('sbVersionBtn')) $('sbVersionBtn').textContent = `v${data.current_version}`;
     }
     rebuildMergedDevices(null);
     renderSidebarDevices();
@@ -1042,12 +1093,15 @@ function bindEvents() {
 
   $('navThisPC').addEventListener('click', () => { switchView('thispc'); refreshState(true); });
   $('navSettings').addEventListener('click', () => { switchView('settings'); refreshState(true); });
-
-  $('btnThemeQuick').addEventListener('click', () => {
-    const cur = document.documentElement.dataset.theme || 'dark';
-    applyTheme(cur === 'light' ? 'dark' : 'light');
+  $('sbVersionBtn')?.addEventListener('click', () => { switchView('settings'); refreshState(true); });
+  $('sbBrandBox')?.addEventListener('click', () => {
+    if (!app.hostSnap) return;
+    window.hubCopyText && window.hubCopyText(`${app.hostSnap.lan_ip}:${app.hostSnap.port}`);
+    showToast(`已复制本机地址 ${app.hostSnap.lan_ip}:${app.hostSnap.port}`);
   });
-  $('btnHideTray').addEventListener('click', () => window.hubCloseToTray && window.hubCloseToTray());
+
+  $('btnThemeDark')?.addEventListener('click', () => applyTheme('dark'));
+  $('btnThemeLight')?.addEventListener('click', () => applyTheme('light'));
   $('btnSetHideTray').addEventListener('click', () => window.hubCloseToTray && window.hubCloseToTray());
 
   // Overflow menu
