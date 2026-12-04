@@ -80,8 +80,8 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
 			Title:  "AirPane · 局域网超低延迟远程桌面",
-			Width:  1160,
-			Height: 760,
+			Width:  980,
+			Height: 640,
 			Center: true,
 		},
 	})
@@ -93,6 +93,14 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 	hwnd := uintptr(w.Window())
 	winapi.SetWindowAppIcon(hwnd)
 	winapi.SetWindowDarkTitleBar(hwnd, true)
+
+	// Constrain Hub to a refined compact desktop utility range (DPI-aware, no fullscreen/maximize void!)
+	defW, defH, minW, minH, maxW, maxH := winapi.ComputeWindowBounds(hwnd, 980, 640, 800, 540, 1180, 760)
+	w.SetSize(minW, minH, webview2.HintMin)
+	w.SetSize(maxW, maxH, webview2.HintMax)
+	// Strip WS_MAXIMIZEBOX AFTER SetSize (go-webview2 SetSize re-enables WS_MAXIMIZEBOX)
+	winapi.SetWindowMaximizable(hwnd, false)
+	winapi.CenterAndResizeWindow(hwnd, defW, defH)
 
 	_ = w.Bind("hubSetDarkChrome", func(dark bool) {
 		winapi.SetWindowDarkTitleBar(hwnd, dark)

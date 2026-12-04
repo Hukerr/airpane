@@ -138,6 +138,8 @@ func Run(opts LaunchOptions) error {
 	hwnd := uintptr(w.Window())
 	winapi.SetWindowAppIcon(hwnd)
 	winapi.SetWindowDarkTitleBar(hwnd, true)
+	_, _, minW, minH, _, _ := winapi.ComputeWindowBounds(hwnd, int(winW), int(winH), 720, 480, 0, 0)
+	w.SetSize(minW, minH, webview2.HintMin)
 	fsCtrl := &winapi.FullscreenController{}
 	clipSync := winapi.NewClipboardSync()
 

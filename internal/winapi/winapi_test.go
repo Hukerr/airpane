@@ -330,3 +330,23 @@ func TestPrivacyScreenAndUserFolders(t *testing.T) {
 		t.Fatal("PrivacyScreen should report Enabled() == false after Close")
 	}
 }
+
+func TestComputeWindowBoundsDPIAndClamp(t *testing.T) {
+	// 100% DPI on 1920x1040 work area -> exact logical dimensions
+	w, h, minW, minH, maxW, maxH := computeScaledBounds(96, 1920, 1040, 980, 640, 800, 540, 1180, 760)
+	if w != 980 || h != 640 || minW != 800 || minH != 540 || maxW != 1180 || maxH != 760 {
+		t.Fatalf("96 DPI mismatch: got (%d,%d) min=(%d,%d) max=(%d,%d)", w, h, minW, minH, maxW, maxH)
+	}
+
+	// 150% DPI on 3840x2100 4K work area -> cleanly scaled 1.5x, capped well below full 4K void
+	w, h, minW, minH, maxW, maxH = computeScaledBounds(144, 3840, 2100, 980, 640, 800, 540, 1180, 760)
+	if w != 1470 || h != 960 || minW != 1200 || minH != 810 || maxW != 1770 || maxH != 1140 {
+		t.Fatalf("144 DPI mismatch: got (%d,%d) min=(%d,%d) max=(%d,%d)", w, h, minW, minH, maxW, maxH)
+	}
+
+	// Small 1024x600 display -> safely clamped inside monitor work area minus margin
+	w, h, minW, minH, maxW, maxH = computeScaledBounds(96, 1024, 600, 980, 640, 800, 540, 1180, 760)
+	if maxW > 1024 || maxH > 600 || w > maxW || h > maxH || minW > maxW || minH > maxH {
+		t.Fatalf("small screen clamp violated: got (%d,%d) min=(%d,%d) max=(%d,%d)", w, h, minW, minH, maxW, maxH)
+	}
+}

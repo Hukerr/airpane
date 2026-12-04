@@ -82,8 +82,8 @@ func Run(opts Options) error {
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
 			Title:  fmt.Sprintf("AirPane 文件传输 · %s ↔ %s", localName, remoteName),
-			Width:  1100,
-			Height: 720,
+			Width:  1040,
+			Height: 680,
 			Center: true,
 		},
 	})
@@ -94,6 +94,12 @@ func Run(opts Options) error {
 	hwnd := uintptr(w.Window())
 	winapi.SetWindowAppIcon(hwnd)
 	winapi.SetWindowDarkTitleBar(hwnd, true)
+	// Keep Dual-Pane File Manager comfortably bounded & DPI-scaled (no sprawling 4K empty margins)
+	defW, defH, minW, minH, maxW, maxH := winapi.ComputeWindowBounds(hwnd, 1040, 680, 820, 540, 1360, 860)
+	w.SetSize(minW, minH, webview2.HintMin)
+	w.SetSize(maxW, maxH, webview2.HintMax)
+	winapi.SetWindowMaximizable(hwnd, false)
+	winapi.CenterAndResizeWindow(hwnd, defW, defH)
 
 	var uiMu sync.RWMutex
 	uiAlive := true

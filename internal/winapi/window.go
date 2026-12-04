@@ -22,14 +22,17 @@ var (
 	procSetWindowPlacement  = modUser32.NewProc("SetWindowPlacement")
 	procMonitorFromWindow   = modUser32.NewProc("MonitorFromWindow")
 	procSetWindowPos        = modUser32.NewProc("SetWindowPos")
+	procGetDpiForWindow     = modUser32.NewProc("GetDpiForWindow")
 )
 
 const (
 	gaRoot                    = 2
 	gwlStyle                  = ^uintptr(15) // -16
 	wsOverlappedWindow        = 0x00CF0000
+	wsMaximizeBox             = 0x00010000
 	wsMaximize                = 0x01000000
 	monitorDefaultToNear      = 2
+	swpNoZOrder               = 0x0004
 	swpNoOwnerZOrder          = 0x0200
 	swpFrameChanged           = 0x0020
 	hwndTop                   = 0
@@ -221,4 +224,131 @@ func SetWindowDarkTitleBar(hwnd uintptr, dark bool) {
 		val = 1
 	}
 	procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&val)), unsafe.Sizeof(val))
+}
+
+// GetWindowDPI returns the current Per-Monitor DPI for hwnd (defaults to 96 on fallback).
+func GetWindowDPI(hwnd uintptr) int {
+	if hwnd != 0 && procGetDpiForWindow.Find() == nil {
+		if dpi, _, _ := procGetDpiForWindow.Call(hwnd); dpi >= 96 && dpi <= 480 {
+			return int(dpi)
+		}
+	}
+	return 96
+}
+
+func computeScaledBounds(dpi, workW, workH, defW, defH, minW, minH, maxW, maxH int) (w, h, minPW, minPH, maxPW, maxPH int) {
+	if dpi < 96 {
+		dpi = 96
+	}
+	scale := func(v int) int {
+		if v <= 0 {
+			return 0
+		}
+		return int(math.Round(float64(v) * float64(dpi) / 96.0))
+	}
+
+	w, h = scale(defW), scale(defH)
+	minPW, minPH = scale(minW), scale(minH)
+	maxPW, maxPH = scale(maxW), scale(maxH)
+
+	// Clamp to monitor work area (with a clean margin) so small laptop displays never clip
+	margin := scale(28)
+	if workW > 0 {
+		capW := max(480, workW-margin)
+		if maxPW > 0 && maxPW > capW {
+			maxPW = capW
+		}
+		if minPW > capW {
+			minPW = capW
+		}
+		if w > capW {
+			w = capW
+		}
+	}
+	if workH > 0 {
+		capH := max(360, workH-margin)
+		if maxPH > 0 && maxPH > capH {
+			maxPH = capH
+		}
+		if minPH > capH {
+			minPH = capH
+		}
+		if h > capH {
+			h = capH
+		}
+	}
+	if maxPW > 0 && minPW > maxPW {
+		minPW = maxPW
+	}
+	if maxPH > 0 && minPH > maxPH {
+		minPH = maxPH
+	}
+	if w < minPW {
+		w = minPW
+	}
+	if h < minPH {
+		h = minPH
+	}
+	if maxPW > 0 && w > maxPW {
+		w = maxPW
+	}
+	if maxPH > 0 && h > maxPH {
+		h = maxPH
+	}
+	return w, h, minPW, minPH, maxPW, maxPH
+}
+
+// ComputeWindowBounds converts 96-DPI logical dimensions (default/min/max) into physical pixels
+// for hwnd's current monitor DPI, safely clamped to that monitor's work area.
+func ComputeWindowBounds(hwnd uintptr, defW, defH, minW, minH, maxW, maxH int) (w, h, minPW, minPH, maxPW, maxPH int) {
+	dpi := GetWindowDPI(hwnd)
+	workW, workH := 0, 0
+	if hwnd != 0 {
+		hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNear)
+		var mi monitorInfo
+		mi.CbSize = uint32(unsafe.Sizeof(mi))
+		if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+			workW = int(mi.RcWork.Right - mi.RcWork.Left)
+			workH = int(mi.RcWork.Bottom - mi.RcWork.Top)
+		}
+	}
+	return computeScaledBounds(dpi, workW, workH, defW, defH, minW, minH, maxW, maxH)
+}
+
+// CenterAndResizeWindow resizes hwnd to physical width×height and centers it inside its monitor's work area.
+func CenterAndResizeWindow(hwnd uintptr, width, height int) {
+	if hwnd == 0 || width <= 0 || height <= 0 {
+		return
+	}
+	hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNear)
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(width), uintptr(height),
+			swpNoMove|swpNoZOrder|swpNoActivate|swpFrameChanged)
+		return
+	}
+	workW := int(mi.RcWork.Right - mi.RcWork.Left)
+	workH := int(mi.RcWork.Bottom - mi.RcWork.Top)
+	x := int(mi.RcWork.Left) + max(0, (workW-width)/2)
+	y := int(mi.RcWork.Top) + max(0, (workH-height)/2)
+	procSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), uintptr(width), uintptr(height),
+		swpNoZOrder|swpNoActivate|swpFrameChanged)
+}
+
+// SetWindowMaximizable enables or disables the titlebar Maximize button, double-click maximize,
+// and Windows Aero Snap fullscreen while preserving normal edge/corner resizing.
+func SetWindowMaximizable(hwnd uintptr, allow bool) {
+	if hwnd == 0 {
+		return
+	}
+	style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
+	if allow {
+		style |= wsMaximizeBox
+	} else {
+		style &^= wsMaximizeBox
+	}
+	procSetWindowLongPtrW.Call(hwnd, gwlStyle, style)
+	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 }
