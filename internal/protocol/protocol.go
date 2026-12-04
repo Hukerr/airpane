@@ -1,9 +1,10 @@
 package protocol
 
 const (
-	Version             = "0.2.0-beta"
-	DefaultHTTPPort     = 9477
-	DefaultDiscoverPort = 9478
+	Version              = "0.3.0-beta"
+	DefaultHTTPPort      = 9477
+	DefaultDiscoverPort  = 9478
+	DefaultWebRTCUDPPort = 9479
 )
 
 // HostCapabilities describes the host's real hardware-probed video encoding capabilities

@@ -78,6 +78,8 @@ const state = {
   manualDisconnect: false,
   reconnectTimer: null,
   reconnectAttempt: 0,
+  iceWatchdogTimer: null,
+  hasConnectedOnce: false,
   pc: null,
   fastDC: null,
   ctrlDC: null,
@@ -564,7 +566,7 @@ window.__onDiscoveredHosts = (hosts) => {
   const list = $('discoveredList');
   hosts = hosts || [];
   if (!hosts.length) {
-    list.innerHTML = '<div class="empty-hint">未自动发现被控端，请确认被控端已运行 airpane-host.exe 或直接输入 IP 地址</div>';
+    list.innerHTML = '<div class="empty-hint">未自动发现被控端，请确认被控端已运行 AirPane.exe 或直接输入 IP 地址</div>';
     return;
   }
   list.innerHTML = hosts.map(h => `
@@ -609,18 +611,74 @@ function scanLAN() {
   }
 }
 
+function showConnOverlay(mode, title, desc, opts = {}) {
+  const ov = $('connOverlay');
+  if (!ov) return;
+  ov.classList.remove('hidden');
+  $('connOverlayTitle').textContent = title || '';
+  $('connOverlayDesc').textContent = desc || '';
+  const isErr = mode === 'error';
+  $('connSpinner').classList.toggle('hidden', isErr);
+  $('connErrIcon').classList.toggle('hidden', !isErr);
+  $('connOverlayActions').classList.toggle('hidden', !isErr);
+  const pinRow = $('connPinRow');
+  pinRow.classList.toggle('hidden', !opts.needPin);
+  if (opts.needPin) {
+    $('connPinInput').value = '';
+    setTimeout(() => $('connPinInput').focus(), 40);
+  }
+  $('btnConnRetry').textContent = opts.needPin ? '验证 PIN 并连接' : '重试连接';
+}
+
+function hideConnOverlay() {
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
+  $('connOverlay')?.classList.add('hidden');
+}
+
+function friendlyConnectError(err) {
+  const raw = String((err && err.message) || err || '');
+  const low = raw.toLowerCase();
+  if (err && err.needPin) {
+    return {
+      needPin: true,
+      title: '需要验证连接 PIN 码',
+      desc: 'PIN 码不正确或已更新，请在下方输入被控端显示的 6 位连接 PIN 码。',
+    };
+  }
+  if (err && err.name === 'AbortError') {
+    return {
+      title: '连接被控端超时',
+      desc: `请求 ${state.hostAddr} 超过 12 秒无响应。请确认被控端已运行 AirPane，并在被控端「本机被控」点击「一键配置防火墙」。`,
+    };
+  }
+  if (low.includes('failed to fetch') || low.includes('networkerror') || low.includes('load failed')) {
+    return {
+      title: '无法连接到被控端',
+      desc: `无法访问 ${state.hostAddr}。请核对两台电脑在同一局域网、被控端已运行且端口号一致，并在被控端点击「一键配置防火墙」。`,
+    };
+  }
+  return {
+    title: '建立远程连接失败',
+    desc: raw || '请检查网络连接与被控端状态后重试。',
+  };
+}
+
 /* ================= WebRTC Connection Lifecycle ================= */
 async function connect(isReconnect = false) {
   const errBox = $('connectError');
   errBox.classList.add('hidden');
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
   state.videoPaused = false;
   state.pressedButtons.clear();
 
   if (!isReconnect) {
     state.manualDisconnect = false;
     state.reconnectAttempt = 0;
+    state.hasConnectedOnce = false;
     const prevHost = state.hostAddr;
     state.hostAddr = $('inputHost').value.trim();
     if (prevHost && prevHost !== state.hostAddr) {
@@ -638,6 +696,13 @@ async function connect(isReconnect = false) {
     errBox.textContent = '请输入被控端地址（例如 192.168.1.100:9477）';
     errBox.classList.remove('hidden');
     return;
+  }
+
+  const targetLabel = state.hostAlias || state.hostAddr;
+  if (state.fromHub && !isReconnect) {
+    $('connectView').classList.add('hidden');
+    $('stageView').classList.remove('hidden');
+    showConnOverlay('connecting', `正在连接 ${targetLabel}`, `正在与 ${state.hostAddr} 握手协商...`);
   }
 
   $('btnConnect').disabled = true;
@@ -666,11 +731,16 @@ async function connect(isReconnect = false) {
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
       state.reconnectAttempt = 0;
+      state.hasConnectedOnce = true;
       $('reconnectBanner').classList.add('hidden');
       if (state.wantPrivacyOnConnect) {
         state.wantPrivacyOnConnect = false;
         sendCtrl({ t: 'privacy_screen', priv: true });
       }
+      // Hide connection overlay shortly after control channel opens (or immediately when video paints)
+      setTimeout(() => {
+        if (pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
+      }, 650);
       clearInterval(state.pingTimer);
       state.pingTimer = setInterval(() => {
         if (!document.hidden) sendCtrl({ t: 'ping', ts: Date.now() });
@@ -685,7 +755,11 @@ async function connect(isReconnect = false) {
     const audioEl = $('remoteAudio');
     videoEl.srcObject = videoStream;
     videoEl.muted = true;
-    videoEl.onresize = updateStatsHUD;
+    videoEl.onresize = () => {
+      if (videoEl.videoWidth > 0) hideConnOverlay();
+      updateStatsHUD();
+    };
+    videoEl.onloadeddata = () => hideConnOverlay();
     audioEl.srcObject = audioStream;
     audioEl.muted = state.muted;
 
@@ -716,11 +790,36 @@ async function connect(isReconnect = false) {
       if (pc.connectionState === 'connected') {
         clearTimeout(state.reconnectTimer);
         state.reconnectTimer = null;
+        clearTimeout(state.iceWatchdogTimer);
+        state.iceWatchdogTimer = null;
         state.reconnectAttempt = 0;
+        state.hasConnectedOnce = true;
         $('reconnectBanner').classList.add('hidden');
+        if (state.fromHub) {
+          showConnOverlay('connecting', `已连上 ${targetLabel}`, '正在接收首帧超清画面...');
+          setTimeout(() => {
+            if (pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
+          }, 900);
+        } else {
+          hideConnOverlay();
+        }
         startTelemetryLoop();
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      } else if (pc.connectionState === 'failed') {
+        if (!state.hasConnectedOnce && !isReconnect) {
+          // Initial ICE handshake failed (almost always Windows Firewall blocking UDP on Private/Public profile!)
+          clearTimeout(state.iceWatchdogTimer);
+          state.iceWatchdogTimer = null;
+          disconnect(false);
+          showConnOverlay(
+            'error',
+            '直连视频通道建立失败',
+            '已连通被控端信令，但 WebRTC UDP 通道被拦截。请在被控端「本机被控」点击「一键配置防火墙」放行所有网络后重试。'
+          );
+          return;
+        }
         if (!state.manualDisconnect) scheduleReconnect();
+      } else if (pc.connectionState === 'disconnected') {
+        if (state.hasConnectedOnce && !state.manualDisconnect) scheduleReconnect();
       }
     };
 
@@ -729,7 +828,7 @@ async function connect(isReconnect = false) {
 
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
-      const timer = setTimeout(resolve, 1400);
+      const timer = setTimeout(resolve, 1100);
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === 'complete') {
           clearTimeout(timer);
@@ -739,7 +838,7 @@ async function connect(isReconnect = false) {
     });
 
     const sigAbort = new AbortController();
-    const sigTimeout = setTimeout(() => sigAbort.abort(), 6000);
+    const sigTimeout = setTimeout(() => sigAbort.abort(), 12000);
     let resp;
     try {
       resp = await fetch(hostBaseURL() + '/api/signal/offer', {
@@ -765,15 +864,15 @@ async function connect(isReconnect = false) {
           },
         }),
       });
-    } catch (fetchErr) {
-      if (fetchErr && fetchErr.name === 'AbortError') {
-        throw new Error('连接超时（6 秒未响应），请检查被控端开机状态与防火墙放行');
-      }
-      throw fetchErr;
     } finally {
       clearTimeout(sigTimeout);
     }
 
+    if (resp.status === 401) {
+      const e = new Error('PIN 码错误');
+      e.needPin = true;
+      throw e;
+    }
     if (!resp.ok) {
       const txt = await resp.text();
       throw new Error(txt || ('HTTP ' + resp.status));
@@ -810,6 +909,19 @@ async function connect(isReconnect = false) {
     $('connectView').classList.add('hidden');
     $('stageView').classList.remove('hidden');
     $('reconnectBanner').classList.add('hidden');
+    if (!isReconnect && pc.connectionState !== 'connected') {
+      showConnOverlay('connecting', `正在建立直连通道`, `信令握手成功，正在打通 ${targetLabel} 音视频直连...`);
+      state.iceWatchdogTimer = setTimeout(() => {
+        if (pc === state.pc && pc.connectionState !== 'connected' && !state.hasConnectedOnce) {
+          disconnect(false);
+          showConnOverlay(
+            'error',
+            '视频直连通道超时',
+            '信令握手已成功，但 10 秒内未能建立 WebRTC UDP 连接。请在被控端「本机被控」点击「一键配置防火墙」，确保专网与公网均已放行后重试。'
+          );
+        }
+      }, 10000);
+    }
 
     renderMonitorBar();
     updateProfileBtn();
@@ -841,8 +953,15 @@ async function connect(isReconnect = false) {
       return;
     }
     disconnect(false);
-    errBox.textContent = '连接失败：' + e.message;
-    errBox.classList.remove('hidden');
+    const info = friendlyConnectError(e);
+    if (state.fromHub) {
+      $('connectView').classList.add('hidden');
+      $('stageView').classList.remove('hidden');
+      showConnOverlay('error', info.title, info.desc, { needPin: !!info.needPin });
+    } else {
+      errBox.textContent = `${info.title}：${info.desc}`;
+      errBox.classList.remove('hidden');
+    }
   } finally {
     $('btnConnect').disabled = false;
     $('btnConnect').textContent = '立即连接';
@@ -869,6 +988,8 @@ function disconnect(showLauncher = true) {
   state.manualDisconnect = true;
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
   clearTimeout(state.pauseTimer);
   clearTimeout(state.hudHideTimer);
   clearInterval(state.pingTimer);
@@ -1900,6 +2021,31 @@ async function init() {
     saveUIPrefs();
     showToast(state.hudPinned ? '已固定控制栏常驻显示' : '已恢复悬停自动收起');
   });
+  $('btnCancelReconnect')?.addEventListener('click', () => {
+    if (state.fromHub && window.clientCloseWindow) {
+      disconnect(false);
+      window.clientCloseWindow();
+      return;
+    }
+    disconnect(true);
+  });
+  const retryFromOverlay = () => {
+    const pinRow = $('connPinRow');
+    if (pinRow && !pinRow.classList.contains('hidden')) {
+      const nextPin = $('connPinInput').value.trim();
+      $('inputPin').value = nextPin;
+      state.pin = nextPin;
+    }
+    connect(false);
+  };
+  $('btnConnRetry')?.addEventListener('click', retryFromOverlay);
+  $('connPinInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') retryFromOverlay();
+  });
+  $('btnConnClose')?.addEventListener('click', () => {
+    disconnect(false);
+    if (window.clientCloseWindow) window.clientCloseWindow();
+  });
   $('btnDisconnect').addEventListener('click', () => {
     if (state.fromHub && window.clientCloseWindow) {
       disconnect(false);
@@ -2037,12 +2183,15 @@ async function init() {
       if (o.Alias) state.hostAlias = o.Alias;
       if (o.Profile) state.profile = o.Profile;
       if (o.DisplayID > 0) state.displayId = o.DisplayID;
-      if (o.HostAddr) $('inputHost').value = o.HostAddr;
-      if (o.PIN) $('inputPin').value = o.PIN;
       if (o.AutoConn) {
+        // CRITICAL: Always override host & PIN directly (even empty PIN) so stale client.json PIN never leaks!
+        $('inputHost').value = o.HostAddr || '';
+        $('inputPin').value = o.PIN || '';
         await connect(false);
         return;
       }
+      if (o.HostAddr) $('inputHost').value = o.HostAddr;
+      if (o.PIN) $('inputPin').value = o.PIN;
     }
     if (!state.popout && state.autoConnect && $('inputHost').value && $('inputPin').value) {
       await connect(false);

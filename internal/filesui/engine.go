@@ -81,24 +81,30 @@ type Engine struct {
 	order    []string
 	tasks    map[string]*TransferTask
 	cancels  map[string]context.CancelFunc
-	jobCh    chan *queuedJob
+	pending  []*queuedJob
+	wakeCh   chan struct{}
+	stopCh   chan struct{}
 	closed   atomic.Bool
 	onChange func()
 }
+
+const maxCompletedHistory = 60
 
 func NewEngine(hostAddr, pin string, onChange func()) *Engine {
 	base := strings.TrimRight(strings.TrimSpace(hostAddr), "/")
 	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "http://" + base
 	}
+	lanTr := winapi.NewDirectLANTransport()
 	e := &Engine{
 		hostBase: base,
 		pin:      pin,
-		client:   &http.Client{Timeout: 0}, // streaming transfers have no hard wall timeout
-		metaCli:  &http.Client{Timeout: 10 * time.Second},
+		client:   &http.Client{Timeout: 0, Transport: lanTr}, // streaming transfers have no hard wall timeout
+		metaCli:  &http.Client{Timeout: 8 * time.Second, Transport: lanTr},
 		tasks:    make(map[string]*TransferTask),
 		cancels:  make(map[string]context.CancelFunc),
-		jobCh:    make(chan *queuedJob, 256),
+		wakeCh:   make(chan struct{}, 1),
+		stopCh:   make(chan struct{}),
 		onChange: onChange,
 	}
 	// 2 parallel workers saturate 2.5Gbps LAN without disk thrashing
@@ -113,7 +119,58 @@ func (e *Engine) Close() {
 		return
 	}
 	e.CancelAll()
-	close(e.jobCh)
+	close(e.stopCh)
+}
+
+func (e *Engine) signalWorker() {
+	select {
+	case e.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) popNextJob() *queuedJob {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.pending) == 0 {
+		return nil
+	}
+	job := e.pending[0]
+	e.pending[0] = nil
+	e.pending = e.pending[1:]
+	if len(e.pending) == 0 {
+		e.pending = nil
+	}
+	return job
+}
+
+// pruneHistoryLocked caps finished task records at maxCompletedHistory so long sessions never bloat RAM or UI DOM.
+func (e *Engine) pruneHistoryLocked() {
+	finished := 0
+	for _, id := range e.order {
+		if t, ok := e.tasks[id]; ok && t.Status != "running" && t.Status != "queued" {
+			finished++
+		}
+	}
+	if finished <= maxCompletedHistory {
+		return
+	}
+	toDrop := finished - maxCompletedHistory
+	kept := make([]string, 0, len(e.order))
+	for _, id := range e.order {
+		t, ok := e.tasks[id]
+		if !ok {
+			continue
+		}
+		if toDrop > 0 && t.Status != "running" && t.Status != "queued" {
+			delete(e.tasks, id)
+			delete(e.cancels, id)
+			toDrop--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	e.order = kept
 }
 
 func (e *Engine) notify() {
@@ -270,9 +327,19 @@ func (e *Engine) ListRemote(dir string) (DirListing, error) {
 	req.Header.Set("X-AirPane-PIN", e.pin)
 	resp, err := e.metaCli.Do(req)
 	if err != nil {
-		return DirListing{}, err
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "timeout") || strings.Contains(low, "deadline") {
+			return DirListing{}, fmt.Errorf("连接被控端超时，请确认对方已运行 AirPane 且防火墙已放行")
+		}
+		if strings.Contains(low, "refused") {
+			return DirListing{}, fmt.Errorf("被控端拒绝连接，请核对对方已启动 AirPane 且端口号一致")
+		}
+		return DirListing{}, fmt.Errorf("无法连接被控端：%v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return DirListing{}, fmt.Errorf("PIN 码错误，请在主界面更新该设备的连接 PIN 码后重试")
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return DirListing{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
@@ -346,20 +413,22 @@ func (e *Engine) EnqueueUploads(localPaths []string, remoteTargetDir string) []T
 		if info.IsDir() {
 			t.TotalBytes = 0
 		}
-		e.mu.Lock()
-		e.order = append(e.order, id)
-		e.tasks[id] = t
-		e.cancels[id] = cancel
-		e.mu.Unlock()
-		added = append(added, *t)
-		e.jobCh <- &queuedJob{
+		job := &queuedJob{
 			task:      t,
 			ctx:       ctx,
 			cancel:    cancel,
 			localPath: lp,
 			remoteDir: remoteTargetDir,
 		}
+		e.mu.Lock()
+		e.order = append(e.order, id)
+		e.tasks[id] = t
+		e.cancels[id] = cancel
+		e.pending = append(e.pending, job)
+		e.mu.Unlock()
+		added = append(added, *t)
 	}
+	e.signalWorker()
 	e.notify()
 	return added
 }
@@ -391,20 +460,22 @@ func (e *Engine) EnqueueDownloads(items []RemoteItem, localTargetDir string) []T
 			FilesTotal: 1,
 			CreatedAt:  time.Now().Unix(),
 		}
-		e.mu.Lock()
-		e.order = append(e.order, id)
-		e.tasks[id] = t
-		e.cancels[id] = cancel
-		e.mu.Unlock()
-		added = append(added, *t)
-		e.jobCh <- &queuedJob{
+		job := &queuedJob{
 			task:        t,
 			ctx:         ctx,
 			cancel:      cancel,
 			remoteItem:  item,
 			localDstDir: absLocal,
 		}
+		e.mu.Lock()
+		e.order = append(e.order, id)
+		e.tasks[id] = t
+		e.cancels[id] = cancel
+		e.pending = append(e.pending, job)
+		e.mu.Unlock()
+		added = append(added, *t)
 	}
+	e.signalWorker()
 	e.notify()
 	return added
 }
@@ -456,13 +527,22 @@ func (e *Engine) ClearCompleted() {
 }
 
 func (e *Engine) workerLoop() {
-	for job := range e.jobCh {
+	for {
+		job := e.popNextJob()
 		if job == nil {
-			continue
+			select {
+			case <-e.stopCh:
+				return
+			case <-e.wakeCh:
+				continue
+			}
 		}
 		if job.ctx.Err() != nil {
 			continue
 		}
+		// Wake sibling worker immediately if more jobs are waiting
+		e.signalWorker()
+
 		e.mu.Lock()
 		if job.task.Status == "canceled" {
 			e.mu.Unlock()
@@ -493,6 +573,7 @@ func (e *Engine) workerLoop() {
 			}
 			job.task.FilesDone = job.task.FilesTotal
 		}
+		e.pruneHistoryLocked()
 		e.mu.Unlock()
 		job.cancel()
 		e.notify()

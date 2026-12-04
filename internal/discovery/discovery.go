@@ -20,7 +20,7 @@ const (
 // excluded from ICE candidate gathering (while keeping loopback & real LAN NICs).
 func IsVirtualAdapter(name string) bool {
 	low := strings.ToLower(name)
-	for _, kw := range []string{"vethernet", "wsl", "hyper-v", "docker", "tun", "tap", "singbox", "sing-box", "mihomo", "clash", "vmware", "virtualbox", "npcap"} {
+	for _, kw := range []string{"vethernet", "wsl", "hyper-v", "docker", "wintun", "utun", "tun", "tap-windows", "singbox", "sing-box", "mihomo", "clash", "vmware", "virtualbox", "npcap", "teredo", "isatap", "radmin", "hamachi"} {
 		if strings.Contains(low, kw) {
 			return true
 		}
@@ -47,18 +47,40 @@ func GetBestLANIP() string {
 	return ip
 }
 
-// GetBestLANIPAndMAC returns both the primary physical LAN IPv4 and its hardware MAC address (for WOL).
-func GetBestLANIPAndMAC() (string, string) {
+func defaultRouteLocalIPv4() string {
+	// Zero-packet UDP dial queries the OS routing table for the active default outbound IPv4.
+	for _, probe := range []string{"223.5.5.5:80", "1.1.1.1:80"} {
+		conn, err := net.DialTimeout("udp4", probe, 120*time.Millisecond)
+		if err == nil {
+			localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+			_ = conn.Close()
+			if ok && localAddr != nil && localAddr.IP != nil {
+				if ip4 := localAddr.IP.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsLinkLocalUnicast() {
+					return ip4.String()
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// GetAllLANIPs returns all active physical IPv4 LAN addresses, with the best primary IP first.
+func GetAllLANIPs() []string {
+	primary, _ := GetBestLANIPAndMAC()
+	seen := make(map[string]bool)
+	var out []string
+	if primary != "" && primary != "127.0.0.1" {
+		seen[primary] = true
+		out = append(out, primary)
+	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return "127.0.0.1", ""
+		return out
 	}
-	var fallbackIP, fallbackMAC string
 	for _, iface := range ifaces {
-		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || isIgnoredInterface(iface.Name) {
 			continue
 		}
-		ignored := isIgnoredInterface(iface.Name)
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
@@ -72,17 +94,70 @@ func GetBestLANIPAndMAC() (string, string) {
 			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
 				continue
 			}
-			if !ignored {
-				mac := iface.HardwareAddr.String()
-				if ip4[0] == 192 && ip4[1] == 168 {
-					return ip4.String(), mac
-				}
-				if fallbackIP == "" {
-					fallbackIP = ip4.String()
-					fallbackMAC = mac
-				}
+			s := ip4.String()
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
 			}
 		}
+	}
+	return out
+}
+
+// GetBestLANIPAndMAC returns both the primary physical LAN IPv4 and its hardware MAC address (for WOL).
+func GetBestLANIPAndMAC() (string, string) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1", ""
+	}
+	routeIP := defaultRouteLocalIPv4()
+
+	var routeMatchIP, routeMatchMAC string
+	var rfc1918IP, rfc1918MAC string
+	var fallbackIP, fallbackMAC string
+
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || isIgnoredInterface(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		mac := iface.HardwareAddr.String()
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			ipStr := ip4.String()
+			if routeIP != "" && ipStr == routeIP {
+				routeMatchIP = ipStr
+				routeMatchMAC = mac
+				break
+			}
+			if rfc1918IP == "" && ((ip4[0] == 192 && ip4[1] == 168) || ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31)) {
+				rfc1918IP = ipStr
+				rfc1918MAC = mac
+			}
+			if fallbackIP == "" {
+				fallbackIP = ipStr
+				fallbackMAC = mac
+			}
+		}
+		if routeMatchIP != "" {
+			break
+		}
+	}
+	if routeMatchIP != "" {
+		return routeMatchIP, routeMatchMAC
+	}
+	if rfc1918IP != "" {
+		return rfc1918IP, rfc1918MAC
 	}
 	if fallbackIP != "" {
 		return fallbackIP, fallbackMAC
@@ -90,7 +165,55 @@ func GetBestLANIPAndMAC() (string, string) {
 	return "127.0.0.1", ""
 }
 
-// SendWakeOnLAN broadcasts a 102-byte Wake-on-LAN magic packet over all physical LAN subnets.
+type physicalNIC struct {
+	localIP   net.IP
+	bcastAddr net.IP
+}
+
+func activePhysicalNICs() []physicalNIC {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []physicalNIC
+	seen := make(map[string]bool)
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || isIgnoredInterface(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			mask := ipNet.Mask
+			if ip4 == nil || len(mask) != 4 || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			key := ip4.String()
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			bcast := net.IPv4(
+				ip4[0]|^mask[0],
+				ip4[1]|^mask[1],
+				ip4[2]|^mask[2],
+				ip4[3]|^mask[3],
+			)
+			out = append(out, physicalNIC{localIP: ip4, bcastAddr: bcast})
+		}
+	}
+	return out
+}
+
+// SendWakeOnLAN broadcasts a 102-byte Wake-on-LAN magic packet out every physical LAN NIC
+// (binding each physical IPv4 so VPN/TUN virtual adapters never swallow the broadcast).
 func SendWakeOnLAN(macStr string) error {
 	hw, err := net.ParseMAC(strings.TrimSpace(macStr))
 	if err != nil || len(hw) != 6 {
@@ -103,16 +226,31 @@ func SendWakeOnLAN(macStr string) error {
 	for i := 0; i < 16; i++ {
 		copy(pkt[6+i*6:], hw)
 	}
-	conn, err := net.ListenPacket("udp4", ":0")
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 
 	var sent int
-	for _, dst := range subnetBroadcastAddrs(9) {
-		if _, err := conn.WriteTo(pkt, dst); err == nil {
+	for _, nic := range activePhysicalNICs() {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: nic.localIP, Port: 0})
+		if err != nil {
+			continue
+		}
+		if _, err := conn.WriteToUDP(pkt, &net.UDPAddr{IP: nic.bcastAddr, Port: 9}); err == nil {
 			sent++
+		}
+		if _, err := conn.WriteToUDP(pkt, &net.UDPAddr{IP: net.IPv4bcast, Port: 9}); err == nil {
+			sent++
+		}
+		_ = conn.Close()
+	}
+	if sent == 0 {
+		conn, err := net.ListenPacket("udp4", ":0")
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		for _, dst := range subnetBroadcastAddrs(9) {
+			if _, err := conn.WriteTo(pkt, dst); err == nil {
+				sent++
+			}
 		}
 	}
 	if sent == 0 {
@@ -205,44 +343,116 @@ func StartResponder(ctx context.Context, discoverPort int, provider func() proto
 	return nil
 }
 
-// DiscoverHosts broadcasts a LAN UDP probe and returns all responding AirPane hosts.
+// DiscoverHosts binds a UDP socket directly on EVERY active physical IPv4 LAN interface
+// (bypassing singbox_tun / Clash TUN / WSL virtual routes that otherwise swallow 255.255.255.255!)
+// and collects all responding AirPane hosts, always preferring the real reachable remote source IP.
 func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.DiscoveryPacket {
-	pc, err := net.ListenPacket("udp4", ":0")
-	if err != nil {
-		return nil
-	}
-	defer pc.Close()
-
 	probe, _ := json.Marshal(protocol.DiscoveryPacket{Magic: MagicProbe})
-	targets := subnetBroadcastAddrs(discoverPort)
-	for _, dst := range targets {
-		_, _ = pc.WriteTo(probe, dst)
-	}
+	nics := activePhysicalNICs()
 
-	_ = pc.SetReadDeadline(time.Now().Add(timeout))
-	seen := make(map[string]protocol.DiscoveryPacket)
-	buf := make([]byte, 4096)
-	for {
-		n, remote, err := pc.ReadFrom(buf)
+	type nicSocket struct {
+		conn    *net.UDPConn
+		targets []*net.UDPAddr
+	}
+	var sockets []nicSocket
+	for _, nic := range nics {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: nic.localIP, Port: 0})
 		if err != nil {
-			break
-		}
-		var pkt protocol.DiscoveryPacket
-		if json.Unmarshal(buf[:n], &pkt) != nil || pkt.Magic != MagicHost {
 			continue
 		}
-		if pkt.IP == "" {
-			if ua, ok := remote.(*net.UDPAddr); ok {
-				pkt.IP = ua.IP.String()
-			}
+		sockets = append(sockets, nicSocket{
+			conn: c,
+			targets: []*net.UDPAddr{
+				{IP: nic.bcastAddr, Port: discoverPort},
+				{IP: net.IPv4bcast, Port: discoverPort},
+			},
+		})
+	}
+	// Fallback if no physical NIC sockets could be opened (e.g. loopback-only sandbox)
+	if len(sockets) == 0 {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			return nil
 		}
-		key := pkt.IP
-		seen[key] = pkt
+		sockets = append(sockets, nicSocket{
+			conn:    c,
+			targets: subnetBroadcastAddrs(discoverPort),
+		})
 	}
 
-	out := make([]protocol.DiscoveryPacket, 0, len(seen))
-	for _, h := range seen {
-		out = append(out, h)
+	deadline := time.Now().Add(timeout)
+	resCh := make(chan protocol.DiscoveryPacket, 64)
+	doneCh := make(chan struct{}, len(sockets))
+
+	for _, s := range sockets {
+		s := s
+		go func() {
+			defer func() {
+				_ = s.conn.Close()
+				doneCh <- struct{}{}
+			}()
+			sendBurst := func() {
+				for _, dst := range s.targets {
+					_, _ = s.conn.WriteToUDP(probe, dst)
+				}
+			}
+			sendBurst()
+			if timeout >= 450*time.Millisecond {
+				time.AfterFunc(220*time.Millisecond, sendBurst)
+			}
+			_ = s.conn.SetReadDeadline(deadline)
+			buf := make([]byte, 4096)
+			for {
+				n, remote, err := s.conn.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				var pkt protocol.DiscoveryPacket
+				if json.Unmarshal(buf[:n], &pkt) != nil || pkt.Magic != MagicHost {
+					continue
+				}
+				if remote != nil {
+					if srcIP := remote.IP.To4(); srcIP != nil && !srcIP.IsLoopback() && !srcIP.IsUnspecified() {
+						pkt.IP = srcIP.String()
+					}
+				}
+				if pkt.IP == "" {
+					continue
+				}
+				resCh <- pkt
+			}
+		}()
 	}
-	return out
+
+	seen := make(map[string]protocol.DiscoveryPacket)
+	finished := 0
+	for finished < len(sockets) {
+		select {
+		case pkt := <-resCh:
+			key := fmt.Sprintf("%s:%d", strings.ToLower(pkt.Hostname), pkt.Port)
+			if pkt.Hostname == "" {
+				key = fmt.Sprintf("%s:%d", pkt.IP, pkt.Port)
+			}
+			seen[key] = pkt
+		case <-doneCh:
+			finished++
+		}
+	}
+	// Drain any remaining buffered packets
+	for {
+		select {
+		case pkt := <-resCh:
+			key := fmt.Sprintf("%s:%d", strings.ToLower(pkt.Hostname), pkt.Port)
+			if pkt.Hostname == "" {
+				key = fmt.Sprintf("%s:%d", pkt.IP, pkt.Port)
+			}
+			seen[key] = pkt
+		default:
+			out := make([]protocol.DiscoveryPacket, 0, len(seen))
+			for _, h := range seen {
+				out = append(out, h)
+			}
+			return out
+		}
+	}
 }

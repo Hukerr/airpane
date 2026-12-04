@@ -48,6 +48,7 @@ type LaunchOptions struct {
 	Popout        bool
 	Muted         bool
 	AutoConn      bool
+	DaemonAPIBase string
 }
 
 type ConfigStore struct {

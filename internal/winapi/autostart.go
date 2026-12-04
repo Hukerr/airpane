@@ -25,7 +25,7 @@ func IsAutostartEnabled() bool {
 	return err == nil && val != ""
 }
 
-// SetAutostart registers or unregisters airpane-host.exe --tray in HKCU Run.
+// SetAutostart registers or unregisters AirPane.exe --tray in HKCU Run.
 func SetAutostart(enable bool) error {
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
 	if err != nil {

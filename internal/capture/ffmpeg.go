@@ -176,7 +176,7 @@ func FindFFmpeg() string {
 // probeHardwareEncoder runs a fast 1-frame 256x256 dummy encode to verify whether a hardware
 // encoder actually initializes on this PC's GPU (eliminates false positives from `ffmpeg -encoders`).
 func probeHardwareEncoder(ffmpegPath, enc string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2200*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegPath,
 		"-hide_banner", "-loglevel", "error",
@@ -214,9 +214,31 @@ func DetectCapabilities() Capabilities {
 			capsVal.HasDDAGrab = strings.Contains(string(out), "ddagrab")
 		}
 
-		// Tier 1: Fast parallel hardware probe for NVENC + AMF + MediaFoundation (~250ms total)
+		// Fast vendor pre-check via DXGI display adapters so Intel-only PCs never waste seconds
+		// probing non-existent NVIDIA NVENC / AMD AMF drivers (eliminates cold-start signaling timeouts!).
+		hasNvidiaGPU, hasAmdGPU, hasIntelGPU := false, false, false
+		if disps, err := winapi.EnumDisplays(); err == nil && len(disps) > 0 {
+			for _, d := range disps {
+				low := strings.ToLower(d.AdapterName)
+				if strings.Contains(low, "nvidia") {
+					hasNvidiaGPU = true
+				}
+				if strings.Contains(low, "amd") || strings.Contains(low, "radeon") {
+					hasAmdGPU = true
+				}
+				if strings.Contains(low, "intel") {
+					hasIntelGPU = true
+				}
+			}
+		}
+		if !hasNvidiaGPU && !hasAmdGPU && !hasIntelGPU {
+			// Unknown/headless adapter names: probe all safely in parallel
+			hasNvidiaGPU, hasAmdGPU, hasIntelGPU = true, true, true
+		}
+
+		// Single fast parallel batch across present GPU vendors + MediaFoundation (~300-700ms total!)
 		var wg sync.WaitGroup
-		var nv264, nv265, amf264, amf265, mf264, mf265 bool
+		var nv264, nv265, amf264, amf265, qsv264, qsv265, mf264, mf265 bool
 		runProbe := func(name string, dst *bool) {
 			if !strings.Contains(encText, name) {
 				return
@@ -227,30 +249,46 @@ func DetectCapabilities() Capabilities {
 				*dst = probeHardwareEncoder(p, name)
 			}()
 		}
-		runProbe("h264_nvenc", &nv264)
-		runProbe("hevc_nvenc", &nv265)
-		runProbe("h264_amf", &amf264)
-		runProbe("hevc_amf", &amf265)
-		runProbe("h264_mf", &mf264)
-		runProbe("hevc_mf", &mf265)
+		if hasNvidiaGPU {
+			runProbe("h264_nvenc", &nv264)
+			runProbe("hevc_nvenc", &nv265)
+		}
+		if hasAmdGPU {
+			runProbe("h264_amf", &amf264)
+			runProbe("hevc_amf", &amf265)
+		}
+		if hasIntelGPU && !hasNvidiaGPU {
+			runProbe("h264_qsv", &qsv264)
+			runProbe("hevc_qsv", &qsv265)
+		}
+		if !hasNvidiaGPU {
+			runProbe("h264_mf", &mf264)
+			runProbe("hevc_mf", &mf265)
+		}
 		wg.Wait()
 
 		capsVal.HasNVENC = nv264
 		capsVal.HasNVENCHEVC = nv265
 		capsVal.HasAMF = amf264
 		capsVal.HasAMFHEVC = amf265
+		capsVal.HasQSV = qsv264
+		capsVal.HasQSVHEVC = qsv265
 		capsVal.HasMF = mf264
 		capsVal.HasMFHEVC = mf265
 
-		// Tier 2: Probe Intel QuickSync (QSV) if NVENC isn't available (saves ~1.8s on NVIDIA-equipped hosts
-		// while giving Intel-only PCs like i5-12400 UHD 730 full hardware H.265/H.264 QuickSync!)
-		if !capsVal.HasNVENC && !capsVal.HasNVENCHEVC {
-			var qsv264, qsv265 bool
-			runProbe("h264_qsv", &qsv264)
-			runProbe("hevc_qsv", &qsv265)
+		// If NVIDIA was detected by name but NVENC probe failed (e.g. old GT card), probe QSV/MF fallback once
+		if hasNvidiaGPU && !capsVal.HasNVENC && !capsVal.HasNVENCHEVC {
+			if hasIntelGPU {
+				runProbe("h264_qsv", &qsv264)
+				runProbe("hevc_qsv", &qsv265)
+			}
+			runProbe("h264_mf", &mf264)
+			runProbe("hevc_mf", &mf265)
 			wg.Wait()
 			capsVal.HasQSV = qsv264
 			capsVal.HasQSVHEVC = qsv265
+			capsVal.HasMF = mf264
+			capsVal.HasMFHEVC = mf265
 		}
 
 		if capsVal.HasNVENC {

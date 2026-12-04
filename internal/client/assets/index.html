@@ -22,7 +22,7 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span class="ver-pill">v0.2-beta</span></h1>
+            <h1>AirPane <span class="ver-pill">v0.3-beta</span></h1>
             <p class="subtitle">局域网超低延迟远程桌面 · 零延迟本地光标 · 多屏直连</p>
           </div>
         </div>
@@ -343,7 +343,30 @@
     <!-- Auto-Reconnect Banner -->
     <div id="reconnectBanner" class="reconnect-banner glass-surface hidden">
       <span id="reconnectText">网络波动，正在自动重连...</span>
-      <button class="btn btn-glass" style="padding:4px 10px;" onclick="disconnect(true)">取消</button>
+      <button id="btnCancelReconnect" class="btn btn-glass" style="padding:4px 10px;">取消</button>
+    </div>
+
+    <!-- Sleek Apple Glass In-Session Connection & Diagnostic Overlay -->
+    <div id="connOverlay" class="conn-overlay hidden">
+      <div class="conn-card glass-surface">
+        <div id="connSpinner" class="conn-spinner"></div>
+        <div id="connErrIcon" class="conn-err-icon hidden">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+        </div>
+        <h2 id="connOverlayTitle">正在连接被控端...</h2>
+        <p id="connOverlayDesc" class="conn-desc">正在建立局域网超低延迟直连</p>
+        <div id="connPinRow" class="conn-pin-row hidden">
+          <input id="connPinInput" type="password" placeholder="输入被控端 6 位 PIN 码" autocomplete="off" />
+        </div>
+        <div id="connOverlayActions" class="conn-actions hidden">
+          <button id="btnConnRetry" class="btn btn-primary">重试连接</button>
+          <button id="btnConnClose" class="btn btn-glass">关闭窗口</button>
+        </div>
+      </div>
     </div>
 
     <!-- Video Viewport (video-only muted element + decoupled audio element eliminates Chromium A/V sync delay) -->

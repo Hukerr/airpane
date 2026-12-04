@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pion/ice/v4"
+	"github.com/pion/webrtc/v4"
 
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
@@ -28,14 +30,19 @@ import (
 	"airpane/internal/winapi"
 )
 
-// DashboardSnapshot represents the full host status displayed in airpane-host's on-demand panel.
+// DashboardSnapshot represents the full host status displayed in AirPane's Host view.
 type DashboardSnapshot struct {
-	Hostname     string                 `json:"hostname"`
-	LANIP        string                 `json:"lan_ip"`
-	LANMAC       string                 `json:"lan_mac"`
-	Port         int                    `json:"port"`
-	PIN          string                 `json:"pin"`
-	ReceiveDir   string                 `json:"receive_dir"`
+	Hostname          string                    `json:"hostname"`
+	LANIP             string                    `json:"lan_ip"`
+	LANIPs            []string                  `json:"lan_ips,omitempty"`
+	LANMAC            string                    `json:"lan_mac"`
+	Port              int                       `json:"port"`
+	ExpectedPort      int                       `json:"expected_port"`
+	PortConflict      bool                      `json:"port_conflict"`
+	DiscoverOK        bool                      `json:"discover_ok"`
+	WebRTCUDPPort     int                       `json:"webrtc_udp_port,omitempty"`
+	PIN               string                    `json:"pin"`
+	ReceiveDir        string                    `json:"receive_dir"`
 	AllowControl      bool                      `json:"allow_control"`
 	AllowPreview      bool                      `json:"allow_preview"`
 	AutoPrivacyScreen bool                      `json:"auto_privacy_screen"`
@@ -90,10 +97,15 @@ type Server struct {
 	thumbBytes  []byte
 	thumbAt     time.Time
 
-	httpServer *http.Server
-	listener   net.Listener
-	boundPort  int
-	cancel     context.CancelFunc
+	httpServer    *http.Server
+	listener      net.Listener
+	boundPort     int
+	portConflict  bool
+	discoverOK    bool
+	udpMuxConn    net.PacketConn
+	udpMux        ice.UDPMux
+	webrtcUDPPort int
+	cancel        context.CancelFunc
 }
 
 func NewServer(cfgStore *ConfigStore) *Server {
@@ -234,15 +246,30 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 
 	ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
 	if err != nil {
-		// Fall back in-memory without corrupting the saved port in host.json
+		// Fall back in-memory without corrupting the saved port in host.json,
+		// and record portConflict so the UI alerts the user immediately.
+		s.portConflict = true
+		appendHostLog(fmt.Sprintf("TCP port %d already in use (%v); falling back to ephemeral port", cfg.Port, err))
 		ln, err = net.Listen("tcp4", "0.0.0.0:0")
 		if err != nil {
 			cancel()
 			return "", err
 		}
+	} else {
+		s.portConflict = false
 	}
 	s.listener = ln
 	s.boundPort = ln.Addr().(*net.TCPAddr).Port
+
+	// Bind single well-known UDP mux port (9479) for firewall-friendly WebRTC ICE.
+	// Falls back silently to ephemeral UDP ports if 9479 is occupied.
+	if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort}); err == nil {
+		s.udpMuxConn = udpConn
+		s.udpMux = webrtc.NewICEUDPMux(nil, udpConn)
+		s.webrtcUDPPort = protocol.DefaultWebRTCUDPPort
+	} else {
+		appendHostLog(fmt.Sprintf("WebRTC UDP mux port %d unavailable (%v); using ephemeral UDP", protocol.DefaultWebRTCUDPPort, err))
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.handlePing)))
@@ -279,7 +306,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	debug.SetGCPercent(50)
 
 	// Start LAN UDP discovery responder
-	_ = discovery.StartResponder(runCtx, cfg.DiscoverPort, func() protocol.DiscoveryPacket {
+	if err := discovery.StartResponder(runCtx, cfg.DiscoverPort, func() protocol.DiscoveryPacket {
 		hostname, _ := os.Hostname()
 		displays, _ := s.getDisplaysCached(false)
 		ip, mac := s.getLANInfoCached(false)
@@ -298,7 +325,12 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 			BackendLabel: caps.BackendLabel,
 			Version:      protocol.Version,
 		}
-	})
+	}); err == nil {
+		s.discoverOK = true
+	} else {
+		s.discoverOK = false
+		appendHostLog(fmt.Sprintf("UDP discovery port %d unavailable (%v)", cfg.DiscoverPort, err))
+	}
 
 	// Watch host clipboard for BOTH text and screenshot images; skips clipboard open & PNG encode
 	// completely when 0 remote clients are connected (zero idle RAM/CPU spikes!)
@@ -365,6 +397,14 @@ func (s *Server) Stop() {
 	}
 	s.DisconnectAll()
 	s.audio.Stop()
+	if s.udpMux != nil {
+		_ = s.udpMux.Close()
+		s.udpMux = nil
+	}
+	if s.udpMuxConn != nil {
+		_ = s.udpMuxConn.Close()
+		s.udpMuxConn = nil
+	}
 	if s.httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = s.httpServer.Shutdown(ctx)
@@ -651,11 +691,16 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 
 	ip, mac := s.getLANInfoCached(forceRefresh)
 	return DashboardSnapshot{
-		Hostname:     hostname,
-		LANIP:        ip,
-		LANMAC:       mac,
-		Port:         s.activePort(),
-		PIN:          cfg.PIN,
+		Hostname:          hostname,
+		LANIP:             ip,
+		LANIPs:            discovery.GetAllLANIPs(),
+		LANMAC:            mac,
+		Port:              s.activePort(),
+		ExpectedPort:      cfg.Port,
+		PortConflict:      s.portConflict,
+		DiscoverOK:        s.discoverOK,
+		WebRTCUDPPort:     s.webrtcUDPPort,
+		PIN:               cfg.PIN,
 		ReceiveDir:        cfg.ReceiveDir,
 		AllowControl:      cfg.AllowControl,
 		AllowPreview:      cfg.AllowPreview,

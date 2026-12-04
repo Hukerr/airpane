@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -81,5 +82,18 @@ func TestCheckMockReleasesAndVerifyPE(t *testing.T) {
 	}
 	if err := verifyPEAndHash(tmp, "0000000000000000000000000000000000000000000000000000000000000000", sum[:]); err == nil {
 		t.Fatal("expected verifyPEAndHash to fail on mismatched hash")
+	}
+}
+
+func TestBuildRelaunchScriptWaitsForOldPID(t *testing.T) {
+	ps := buildRelaunchScript(`C:\Users\O'Brien\AirPane.exe`, 4242)
+	if !strings.Contains(ps, "Get-Process -Id 4242") {
+		t.Fatalf("expected PID wait in relaunch script, got: %s", ps)
+	}
+	if !strings.Contains(ps, `C:\Users\O''Brien\AirPane.exe`) {
+		t.Fatalf("expected single-quote escaping in relaunch script, got: %s", ps)
+	}
+	if !strings.Contains(ps, "Start-Process -FilePath") {
+		t.Fatalf("expected Start-Process in relaunch script, got: %s", ps)
 	}
 }

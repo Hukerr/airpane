@@ -11,11 +11,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	webview2 "github.com/jchv/go-webview2"
 
+	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
 
@@ -33,7 +36,7 @@ type Options struct {
 // Run opens the native WebView2 dual-pane LAN file manager window.
 func Run(opts Options) error {
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--disable-background-networking --disable-sync --disable-extensions --disable-component-update "+
+		"--no-proxy-server --disable-background-networking --disable-sync --disable-extensions --disable-component-update "+
 			"--no-first-run --no-default-browser-check --disable-features=Translate,OptimizationHints,MediaRouter")
 
 	subFS, err := fs.Sub(uiAssets, "assets")
@@ -55,8 +58,20 @@ func Run(opts Options) error {
 	}
 	localName, _ := os.Hostname()
 
+	// OS-level singleton guard: strictly at most 1 dual-pane file transfer window per remote host!
+	if normHost := normalizeFilesAddr(opts.HostAddr); normHost != "" {
+		if guard, ok, _ := winapi.AcquireSingleInstance("Local\\AirPaneFiles_" + winapi.SanitizeMutexKey(normHost)); !ok {
+			if !winapi.FocusWindowByTitleSubstring("AirPane 文件传输 · " + localName + " ↔ " + remoteName) {
+				winapi.FocusWindowByTitleSubstring("AirPane 文件传输")
+			}
+			return nil
+		} else if guard != nil {
+			defer guard.Release()
+		}
+	}
+
 	dataPath := filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-files-%d", os.Getpid()))
-	defer os.RemoveAll(dataPath)
+	defer winapi.RemoveDirWithRetry(dataPath, 8, 200*time.Millisecond)
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
@@ -83,6 +98,8 @@ func Run(opts Options) error {
 	defer uiAlive.Store(false)
 
 	var eng *Engine
+	var lastPushMu sync.Mutex
+	var lastPushPayload string
 	pushQueue := func() {
 		if !uiAlive.Load() || eng == nil {
 			return
@@ -91,9 +108,17 @@ func Run(opts Options) error {
 		if err != nil {
 			return
 		}
+		payload := string(b)
+		lastPushMu.Lock()
+		if payload == lastPushPayload {
+			lastPushMu.Unlock()
+			return
+		}
+		lastPushPayload = payload
+		lastPushMu.Unlock()
 		w.Dispatch(func() {
 			if uiAlive.Load() {
-				w.Eval("window.__onTransferQueue && window.__onTransferQueue(" + string(b) + ");")
+				w.Eval("window.__onTransferQueue && window.__onTransferQueue(" + payload + ");")
 			}
 		})
 	}
@@ -208,4 +233,18 @@ func Run(opts Options) error {
 	w.Navigate(fmt.Sprintf("http://%s/", ln.Addr().String()))
 	w.Run()
 	return nil
+}
+
+func normalizeFilesAddr(raw string) string {
+	a := strings.TrimSpace(raw)
+	a = strings.TrimPrefix(a, "http://")
+	a = strings.TrimPrefix(a, "https://")
+	a = strings.TrimRight(a, "/")
+	if a == "" {
+		return ""
+	}
+	if !strings.Contains(a, ":") {
+		a = fmt.Sprintf("%s:%d", a, protocol.DefaultHTTPPort)
+	}
+	return strings.ToLower(a)
 }

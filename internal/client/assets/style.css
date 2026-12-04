@@ -1312,3 +1312,88 @@ kbd {
   z-index: 100;
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ================= In-Session Connection & Diagnostic Overlay ================= */
+.conn-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(10, 11, 15, 0.86);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.conn-card {
+  width: min(440px, 100%);
+  border-radius: 20px;
+  padding: 28px 26px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.conn-card h2 {
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+.conn-desc {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-2);
+  max-width: 380px;
+  word-break: break-word;
+}
+.conn-spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2.5px solid var(--border);
+  border-top-color: var(--accent);
+  animation: connSpin 0.8s linear infinite;
+  margin-bottom: 4px;
+}
+@keyframes connSpin { to { transform: rotate(360deg); } }
+.conn-err-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: rgba(255, 69, 58, 0.14);
+  color: var(--red);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 2px;
+}
+.conn-pin-row {
+  width: 100%;
+  margin-top: 6px;
+}
+.conn-pin-row input {
+  width: 100%;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 13px;
+  color: var(--text);
+  font-size: 14px;
+  text-align: center;
+  letter-spacing: 0.14em;
+  font-family: "SF Mono", Consolas, monospace;
+  outline: none;
+}
+.conn-pin-row input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.conn-actions {
+  margin-top: 10px;
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+}

@@ -118,8 +118,8 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 	t.Logf("File Upload & Download roundtrip OK (%d bytes)", len(gotBytes))
 
-	// 5. Full WebRTC Offer/Answer + DataChannel Ping/Pong + Status Push
-	clientAPI, err := newWebRTCAPI()
+	// 5. Full WebRTC Offer/Answer + DataChannel Ping/Pong + Status Push (verifies ICEUDPMux too!)
+	clientAPI, err := newWebRTCAPI(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

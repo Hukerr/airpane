@@ -48,6 +48,7 @@ func main() {
 	popout := flag.Bool("popout", false, "以独立副屏窗口模式启动")
 	muted := flag.Bool("muted", false, "初始静音启动")
 	remoteDir := flag.String("dir", "", "双栏文件传输的远端初始目录")
+	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
 
 	flag.Parse()
 
@@ -72,6 +73,7 @@ func main() {
 			Popout:        *popout,
 			Muted:         *muted,
 			AutoConn:      *hostAddr != "",
+			DaemonAPIBase: *daemonAPI,
 		}
 		if err := client.Run(opts); err != nil {
 			log.Fatalf("AirPane 远控会话启动失败: %v", err)
@@ -103,7 +105,7 @@ func main() {
 			if !*tray && !*headless {
 				winapi.AllowAnyForegroundWindow()
 				p := cfgStore.Get().Port
-				c := &http.Client{Timeout: 800 * time.Millisecond}
+				c := &http.Client{Timeout: 800 * time.Millisecond, Transport: winapi.NewDirectLANTransport()}
 				resp, err := c.Post(fmt.Sprintf("http://127.0.0.1:%d/api/local/show-panel", p), "application/json", nil)
 				if err == nil {
 					_ = resp.Body.Close()

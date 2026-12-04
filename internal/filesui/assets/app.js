@@ -1,12 +1,16 @@
-// AirPane Dual-Pane LAN File Manager · Apple Finder Liquid Glass
+// AirPane Dual-Pane LAN File Manager · Minimalist Apple Finder Controller
 const UI_PREFS_KEY = 'airpane_ui_prefs_v1';
 const $ = (id) => document.getElementById(id);
 
 const state = {
-  local: { dir: 'desktop', parent: '', history: [], entries: [], selected: new Set(), filter: '' },
-  remote: { dir: 'desktop', parent: '', history: [], entries: [], selected: new Set(), filter: '' },
+  local: { dir: 'desktop', parent: '', history: [], entries: [], selected: new Set(), filter: '', error: '' },
+  remote: { dir: 'desktop', parent: '', history: [], entries: [], selected: new Set(), filter: '', error: '' },
   mkdirSide: 'local',
-  prevDoneCount: 0,
+  prevUploadDone: 0,
+  prevDownloadDone: 0,
+  refreshTimers: { local: null, remote: null },
+  userCollapsedQueue: null, // null = auto (expand when tasks exist, collapse when empty)
+  hasTasks: false,
   toastTimer: null,
 };
 
@@ -68,14 +72,26 @@ function toggleTheme() {
   } catch (_) {}
 }
 
-const ICON_FOLDER = `<svg class="f-icon dir" viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4.1c.66 0 1.3.26 1.77.73l1.1 1.1c.19.19.44.29.7.29H18.5A2.5 2.5 0 0 1 21 8.62v8.88A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5v-11z"/></svg>`;
-const ICON_FILE = `<svg class="f-icon file" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+const ICON_FOLDER = `<svg class="f-icon dir" viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4.1c.66 0 1.3.26 1.77.73l1.1 1.1c.19.19.44.29.7.29H18.5A2.5 2.5 0 0 1 21 8.62v8.88A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5v-11z"/></svg>`;
+const ICON_FILE = `<svg class="f-icon file" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+
+function syncQueueCollapseState() {
+  const shouldCollapse = state.userCollapsedQueue !== null ? state.userCollapsedQueue : !state.hasTasks;
+  $('appShell').classList.toggle('queue-collapsed', shouldCollapse);
+}
+
+function scheduleSideRefresh(side) {
+  clearTimeout(state.refreshTimers[side]);
+  state.refreshTimers[side] = setTimeout(() => {
+    loadSide(side, state[side].dir, false, true);
+  }, 450);
+}
 
 function updateActionButtons() {
   const localSel = state.local.selected.size;
   const remoteSel = state.remote.selected.size;
-  const localReady = state.local.dir && !state.local.dir.startsWith('此电脑');
-  const remoteReady = state.remote.dir && !state.remote.dir.startsWith('此电脑');
+  const localReady = state.local.dir && !state.local.dir.startsWith('此电脑') && !state.local.error;
+  const remoteReady = state.remote.dir && !state.remote.dir.startsWith('此电脑') && !state.remote.error;
 
   const btnSend = $('btnSendToRemote');
   btnSend.disabled = localSel === 0 || !remoteReady;
@@ -94,11 +110,24 @@ function renderSide(side) {
 
   $(side + 'PathInput').value = st.dir;
   $(side + 'CheckAll').checked = rows.length > 0 && rows.every((e) => st.selected.has(e.path));
-  $(side + 'FootInfo').textContent = st.selected.size > 0
-    ? `共 ${rows.length} 项 · 已选 ${st.selected.size} 项`
-    : `共 ${rows.length} 项`;
+  $(side + 'FootInfo').textContent = st.error
+    ? '读取失败'
+    : (st.selected.size > 0 ? `共 ${rows.length} 项 · 已选 ${st.selected.size} 项` : `共 ${rows.length} 项`);
   $('btn' + (side === 'local' ? 'Local' : 'Remote') + 'Back').disabled = st.history.length === 0;
   $('btn' + (side === 'local' ? 'Local' : 'Remote') + 'Up').disabled = !st.parent;
+
+  if (st.error) {
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="4">
+      <div class="pane-err-box">
+        <div class="pane-err-msg">${escHtml(st.error)}</div>
+        <button class="btn btn-subtle xs" data-retry="${side}">重试连接</button>
+      </div>
+    </td></tr>`;
+    const btn = tbody.querySelector('button[data-retry]');
+    if (btn) btn.addEventListener('click', () => loadSide(side, st.dir || 'desktop', false));
+    updateActionButtons();
+    return;
+  }
 
   if (!rows.length) {
     tbody.innerHTML = `<tr class="empty-row"><td colspan="4">${filter ? '没有匹配的文件' : '当前目录为空'}</td></tr>`;
@@ -154,7 +183,7 @@ function renderSide(side) {
   updateActionButtons();
 }
 
-async function loadSide(side, dir, pushHistory = false) {
+async function loadSide(side, dir, pushHistory = false, preserveSelection = false) {
   const st = state[side];
   if (pushHistory && st.dir && st.dir !== dir) {
     st.history.push(st.dir);
@@ -164,17 +193,27 @@ async function loadSide(side, dir, pushHistory = false) {
   try {
     const res = await fn(dir);
     if (res.error) {
-      showToast((side === 'local' ? '本机' : '远端') + '读取失败：' + res.error);
+      st.error = res.error;
+      st.entries = [];
+      st.selected.clear();
+      renderSide(side);
       return;
     }
     const d = res.data;
+    st.error = '';
     st.dir = d.dir;
     st.parent = d.parent || '';
     st.entries = d.entries || [];
-    st.selected.clear();
+    if (preserveSelection) {
+      const validPaths = new Set(st.entries.map((e) => e.path));
+      for (const p of Array.from(st.selected)) {
+        if (!validPaths.has(p)) st.selected.delete(p);
+      }
+    } else {
+      st.selected.clear();
+    }
 
-    // Highlight matching quick-place chip
-    document.querySelectorAll(`#${side}Places .place-chip`).forEach((btn) => {
+    document.querySelectorAll(`#${side}Places .place-tab`).forEach((btn) => {
       const k = btn.dataset.dir;
       const placePath = d.places && d.places[k];
       const active = (k === '__drives__' && d.dir.startsWith('此电脑')) ||
@@ -184,7 +223,8 @@ async function loadSide(side, dir, pushHistory = false) {
 
     renderSide(side);
   } catch (e) {
-    showToast('目录读取异常：' + e.message);
+    st.error = '目录读取异常：' + e.message;
+    renderSide(side);
   }
 }
 
@@ -192,7 +232,10 @@ function renderQueue(tasks) {
   tasks = tasks || [];
   const body = $('queueBody');
   const running = tasks.filter((t) => t.status === 'running');
-  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const queued = tasks.filter((t) => t.status === 'queued');
+  const uploadDone = tasks.filter((t) => t.direction === 'upload' && t.status === 'done').length;
+  const downloadDone = tasks.filter((t) => t.direction === 'download' && t.status === 'done').length;
+  const totalDone = uploadDone + downloadDone;
 
   let totalSpeed = 0;
   running.forEach((t) => { totalSpeed += (t.speed_bps || 0); });
@@ -200,25 +243,39 @@ function renderQueue(tasks) {
   const speedText = $('globalSpeedText');
   if (running.length > 0) {
     speedText.textContent = totalSpeed > 0
-      ? `局域网直传中 · ${fmtSpeed(totalSpeed)} (${running.length} 项)`
-      : `正在传输 (${running.length} 项)...`;
+      ? `直传中 · ${fmtSpeed(totalSpeed)} (${running.length})`
+      : `传输中 (${running.length})...`;
+    speedText.classList.add('active');
   } else {
-    speedText.textContent = doneCount > 0 ? `局域网满速直连 · 已完成 ${doneCount} 项` : '局域网满速直连 · 就绪';
+    speedText.textContent = totalDone > 0 ? `已完成 ${totalDone} 项 · 就绪` : '局域网直连就绪';
+    speedText.classList.remove('active');
   }
+
+  const hadTasks = state.hasTasks;
+  state.hasTasks = tasks.length > 0;
+  if (!hadTasks && state.hasTasks) {
+    // Auto-expand smoothly when first transfer is enqueued
+    state.userCollapsedQueue = false;
+  } else if (!state.hasTasks) {
+    state.userCollapsedQueue = null;
+  }
+  syncQueueCollapseState();
+
+  $('btnCancelAll').classList.toggle('hidden', running.length + queued.length === 0);
+  $('btnClearDone').classList.toggle('hidden', tasks.every((t) => t.status === 'running' || t.status === 'queued'));
 
   $('queueSummary').textContent = tasks.length
-    ? `共 ${tasks.length} 项（进行中 ${running.length} · 已完成 ${doneCount}）`
-    : '暂无任务';
+    ? `共 ${tasks.length} 项 · 进行中 ${running.length + queued.length} · 已完成 ${totalDone}`
+    : '勾选文件后点击发送或取回（支持多 GB 文件与整个文件夹）';
 
-  // Auto-refresh panes whenever a new transfer finishes
-  if (doneCount > state.prevDoneCount) {
-    loadSide('remote', state.remote.dir, false);
-    loadSide('local', state.local.dir, false);
-  }
-  state.prevDoneCount = doneCount;
+  // Targeted debounced refresh: ONLY reload destination pane without wiping the user's other-pane selection!
+  if (uploadDone > state.prevUploadDone) scheduleSideRefresh('remote');
+  if (downloadDone > state.prevDownloadDone) scheduleSideRefresh('local');
+  state.prevUploadDone = uploadDone;
+  state.prevDownloadDone = downloadDone;
 
   if (!tasks.length) {
-    body.innerHTML = `<div class="queue-empty">勾选左侧「本机」或右侧「远端」的文件/文件夹，点击上方按钮即可走局域网满速直传（支持多 GB 大文件与整个文件夹递归）</div>`;
+    body.innerHTML = '';
     return;
   }
 
@@ -235,15 +292,15 @@ function renderQueue(tasks) {
       ? Math.min(100, Math.round((t.done_bytes / t.total_bytes) * 100))
       : (t.status === 'done' ? 100 : 0);
     const dirBadge = t.direction === 'upload'
-      ? `<span class="dir-badge up">本机 → 远端</span>`
-      : `<span class="dir-badge down">远端 → 本机</span>`;
+      ? `<span class="dir-badge up">发送</span>`
+      : `<span class="dir-badge down">取回</span>`;
     const speedStr = t.status === 'running' && t.speed_bps > 0 ? fmtSpeed(t.speed_bps) : `${pct}%`;
-    const filesHint = t.is_dir && t.files_total > 0 ? ` · ${t.files_done}/${t.files_total} 文件` : '';
-    const stLabel = t.status === 'error' ? `失败：${escHtml(t.error || '未知错误')}` : (statusMap[t.status] || t.status);
+    const filesHint = t.is_dir && t.files_total > 0 ? ` · ${t.files_done}/${t.files_total}` : '';
+    const stLabel = t.status === 'error' ? `失败：${t.error || '未知错误'}` : (statusMap[t.status] || t.status);
     const canCancel = t.status === 'running' || t.status === 'queued';
     return `<div class="q-row">
       <div class="q-name">${dirBadge}<span title="${escHtml(t.name)}">${escHtml(t.name)}</span></div>
-      <div class="q-status ${escHtml(t.status)}" title="${escHtml(stLabel)}">${stLabel}</div>
+      <div class="q-status ${escHtml(t.status)}" title="${escHtml(stLabel)}">${escHtml(stLabel)}</div>
       <div class="q-prog-wrap">
         <div class="q-bar"><div class="q-bar-fill ${escHtml(t.status)}" style="width:${pct}%"></div></div>
         <div class="q-prog-meta">
@@ -251,8 +308,8 @@ function renderQueue(tasks) {
           <span>${speedStr}</span>
         </div>
       </div>
-      <div class="q-dst" title="${escHtml(t.dst_path)}">→ ${escHtml(t.dst_path)}</div>
-      <div>${canCancel ? `<button class="btn btn-subtle sm" data-cancel="${escHtml(t.id)}">取消</button>` : ''}</div>
+      <div class="q-dst" title="${escHtml(t.dst_path)}">${escHtml(t.dst_path)}</div>
+      <div>${canCancel ? `<button class="btn btn-subtle xs" data-cancel="${escHtml(t.id)}">取消</button>` : ''}</div>
     </div>`;
   }).join('');
 
@@ -266,11 +323,11 @@ window.__onTransferQueue = (tasks) => renderQueue(tasks);
 function openMkdirModal(side) {
   const dir = state[side].dir;
   if (!dir || dir.startsWith('此电脑')) {
-    showToast('请先进入一个具体磁盘目录再新建文件夹');
+    showToast('请先进入具体磁盘目录再新建文件夹');
     return;
   }
   state.mkdirSide = side;
-  $('mkdirTitle').textContent = side === 'local' ? '在本机新建文件夹' : '在远端被控电脑新建文件夹';
+  $('mkdirTitle').textContent = side === 'local' ? '在本机新建文件夹' : '在远端新建文件夹';
   $('mkdirTargetPath').textContent = dir;
   $('mkdirNameInput').value = '';
   $('mkdirModal').classList.remove('hidden');
@@ -296,13 +353,18 @@ async function boot() {
   applyThemeFromPrefs();
 
   $('btnThemeToggle').addEventListener('click', toggleTheme);
+  $('queueHead').addEventListener('click', (e) => {
+    if (e.target.closest('button') && !e.target.closest('#btnToggleQueue')) return;
+    if (!state.hasTasks) return;
+    const isCollapsed = $('appShell').classList.contains('queue-collapsed');
+    state.userCollapsedQueue = !isCollapsed;
+    syncQueueCollapseState();
+  });
 
-  // Quick places
-  document.querySelectorAll('.place-chip').forEach((btn) => {
+  document.querySelectorAll('.place-tab').forEach((btn) => {
     btn.addEventListener('click', () => loadSide(btn.dataset.side, btn.dataset.dir, true));
   });
 
-  // Toolbar controls for both sides
   for (const side of ['local', 'remote']) {
     const cap = side === 'local' ? 'Local' : 'Remote';
     $('btn' + cap + 'Back').addEventListener('click', () => {
@@ -335,14 +397,13 @@ async function boot() {
     });
   }
 
-  // Transfer triggers
   $('btnSendToRemote').addEventListener('click', async () => {
     const paths = Array.from(state.local.selected);
     if (!paths.length) return;
     const res = await window.filesUpload(JSON.stringify(paths), state.remote.dir);
-    if (res.error) showToast('提交上传失败：' + res.error);
+    if (res.error) showToast('提交发送失败：' + res.error);
     else {
-      showToast(`已加入上传队列（${res.count} 项）`);
+      showToast(`已开始发送 ${res.count} 项`);
       state.local.selected.clear();
       renderSide('local');
     }
@@ -355,9 +416,9 @@ async function boot() {
       .map((e) => ({ name: e.name, path: e.path, is_dir: e.is_dir, size: e.size }));
     if (!items.length) return;
     const res = await window.filesDownload(JSON.stringify(items), state.local.dir);
-    if (res.error) showToast('提交下载失败：' + res.error);
+    if (res.error) showToast('提交取回失败：' + res.error);
     else {
-      showToast(`已加入下载队列（${res.count} 项）`);
+      showToast(`已开始取回 ${res.count} 项`);
       state.remote.selected.clear();
       renderSide('remote');
     }
@@ -373,7 +434,6 @@ async function boot() {
     if (e.key === 'Escape') $('mkdirModal').classList.add('hidden');
   });
 
-  // Init metadata and both panes
   const info = await window.filesInit();
   $('localHostName').textContent = info.local_name || '本机电脑';
   $('remoteHostName').textContent = info.remote_name || info.remote_addr || '远端电脑';

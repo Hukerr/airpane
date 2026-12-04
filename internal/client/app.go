@@ -35,9 +35,9 @@ var clientAssets embed.FS
 // Run starts the native Windows AirPane client with slimmed WebView2 flags, low-level hotkey hook,
 // native borderless fullscreen, bidirectional text+image clipboard sync, and multi-window spawning.
 func Run(opts LaunchOptions) error {
-	// Trim unused Edge background features to minimize client RAM/CPU overhead
+	// Trim unused Edge background features and bypass Windows system proxy for direct LAN WebRTC/HTTP
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--disable-extensions --disable-background-networking --disable-component-update --disable-sync "+
+		"--no-proxy-server --disable-extensions --disable-background-networking --disable-component-update --disable-sync "+
 			"--disable-features=Translate,OptimizationHints,MediaRouter "+
 			"--autoplay-policy=no-user-gesture-required --enable-gpu-rasterization --enable-zero-copy")
 
@@ -63,6 +63,21 @@ func Run(opts LaunchOptions) error {
 	if label == "" {
 		label = opts.HostAddr
 	}
+	// OS-level window singleton guard: prevent duplicate control windows for the same host (or popout host+display)
+	if normHost := normalizeClientAddr(opts.HostAddr); normHost != "" {
+		key := "main:" + normHost
+		if opts.Popout {
+			key = fmt.Sprintf("pop:%s:%d", normHost, max(1, opts.DisplayID))
+		}
+		if guard, ok, _ := winapi.AcquireSingleInstance("Local\\AirPaneSess_" + winapi.SanitizeMutexKey(key)); !ok {
+			if !winapi.FocusWindowByTitleSubstring("AirPane · " + label) {
+				winapi.FocusWindowByTitleSubstring("AirPane · " + normHost)
+			}
+			return nil
+		} else if guard != nil {
+			defer guard.Release()
+		}
+	}
 	title := "AirPane 控制端 · 局域网极速远控"
 	if label != "" {
 		title = fmt.Sprintf("AirPane · %s (屏 #%d)", label, max(1, opts.DisplayID))
@@ -75,7 +90,7 @@ func Run(opts LaunchOptions) error {
 			winW, winH = 1120, 680
 		}
 		dataPath = filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-sess-%d", os.Getpid()))
-		defer os.RemoveAll(dataPath)
+		defer winapi.RemoveDirWithRetry(dataPath, 8, 200*time.Millisecond)
 	}
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
@@ -116,7 +131,7 @@ func Run(opts LaunchOptions) error {
 	var connMu sync.RWMutex
 	activeHostURL := ""
 	activePIN := ""
-	httpClient := &http.Client{Timeout: 8 * time.Second}
+	httpClient := &http.Client{Timeout: 8 * time.Second, Transport: winapi.NewDirectLANTransport()}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -244,6 +259,16 @@ func Run(opts LaunchOptions) error {
 		w.Terminate()
 	})
 	_ = w.Bind("clientOpenDualFiles", func(hostAddr, pin, alias string) error {
+		if opts.DaemonAPIBase != "" {
+			if err := postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/launch-files", map[string]any{
+				"addr":  hostAddr,
+				"pin":   pin,
+				"alias": alias,
+				"dir":   "desktop",
+			}); err == nil {
+				return nil
+			}
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			return err
@@ -312,6 +337,18 @@ func Run(opts LaunchOptions) error {
 		}()
 	})
 	_ = w.Bind("clientOpenMonitorWindow", func(hostAddr, pin string, displayID int) error {
+		if opts.DaemonAPIBase != "" {
+			if err := postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/launch-session", map[string]any{
+				"addr":       hostAddr,
+				"pin":        pin,
+				"alias":      opts.Alias,
+				"display_id": displayID,
+				"popout":     true,
+				"muted":      true,
+			}); err == nil {
+				return nil
+			}
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			return err
@@ -334,5 +371,40 @@ func Run(opts LaunchOptions) error {
 	w.Navigate("http://" + uiLn.Addr().String() + "/")
 	w.Run()
 	uiAlive.Store(false)
+	return nil
+}
+
+func normalizeClientAddr(raw string) string {
+	a := strings.TrimSpace(raw)
+	a = strings.TrimPrefix(a, "http://")
+	a = strings.TrimPrefix(a, "https://")
+	a = strings.TrimRight(a, "/")
+	if a == "" {
+		return ""
+	}
+	if !strings.Contains(a, ":") {
+		a = fmt.Sprintf("%s:%d", a, protocol.DefaultHTTPPort)
+	}
+	return strings.ToLower(a)
+}
+
+func postDaemonJSON(cli *http.Client, endpoint string, body map[string]any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("daemon HTTP %d", resp.StatusCode)
+	}
 	return nil
 }

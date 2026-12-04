@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -215,7 +216,7 @@ type Session struct {
 	closed        bool
 }
 
-func newWebRTCAPI() (*webrtc.API, error) {
+func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
 
 	videoFB := []webrtc.RTCPFeedback{
@@ -291,6 +292,9 @@ func newWebRTCAPI() (*webrtc.API, error) {
 	se := webrtc.SettingEngine{}
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	if udpMux != nil {
+		se.SetICEUDPMux(udpMux)
+	}
 	// Exclude TUN/WSL/Hyper-V/Docker adapters so singbox_tun & vEthernet never pollute LAN ICE!
 	se.SetInterfaceFilter(func(iface string) bool {
 		return !discovery.IsVirtualAdapter(iface)
@@ -410,7 +414,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	cfg.Codec = chooseVideoCodec(req.SDP, cfg.Codec, caps)
 	clampStreamConfig(selected, &cfg, caps)
 
-	api, err := newWebRTCAPI()
+	api, err := newWebRTCAPI(srv.udpMux)
 	if err != nil {
 		return nil, protocol.SignalOfferResponse{}, err
 	}
@@ -512,6 +516,9 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		case webrtc.PeerConnectionStateConnected:
 			sess.startStreaming()
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
+			if state == webrtc.PeerConnectionStateFailed {
+				appendHostLog(fmt.Sprintf("session %s (%s) WebRTC ICE failed", sess.ID, sess.RemoteAddr))
+			}
 			if state == webrtc.PeerConnectionStateDisconnected {
 				sess.injector.ReleaseAll()
 				time.AfterFunc(4*time.Second, func() {
@@ -549,7 +556,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	}
 	select {
 	case <-gatherDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(1200 * time.Millisecond):
 	}
 
 	// Look up negotiated RTP header extension ID for playout-delay (min=0ms, max=0ms)

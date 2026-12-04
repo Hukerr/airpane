@@ -89,10 +89,11 @@ type Manager struct {
 }
 
 func NewManager() *Manager {
+	netTr := winapi.NewInternetTransport()
 	return &Manager{
 		apiURL:  ReleasesAPI,
-		metaCli: &http.Client{Timeout: 8 * time.Second},
-		dlCli:   &http.Client{Timeout: 0},
+		metaCli: &http.Client{Timeout: 12 * time.Second, Transport: netTr},
+		dlCli:   &http.Client{Timeout: 0, Transport: netTr},
 		progress: ProgressState{
 			Stage:   "idle",
 			Message: "就绪",
@@ -458,8 +459,9 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			Message:         fmt.Sprintf("已更新至 v%s，正在自动重启 AirPane...", info.LatestVersion),
 		})
 
-		// Spawn a detached relauncher OUTSIDE our Job Object so it survives daemon shutdown and opens the new binary
-		_ = spawnDetachedRelaunch(exePath)
+		// Spawn a detached relauncher OUTSIDE our Job Object so it waits for this PID to release
+		// the singleton mutex and ports, then launches the freshly swapped AirPane.exe cleanly.
+		_ = spawnDetachedRelaunch(exePath, os.Getpid())
 		time.Sleep(350 * time.Millisecond)
 		if onReadyToQuit != nil {
 			onReadyToQuit()
@@ -495,12 +497,27 @@ func verifyPEAndHash(filePath, expectedSHA string, actualSum []byte) error {
 	return nil
 }
 
-func spawnDetachedRelaunch(exePath string) error {
+func buildRelaunchScript(exePath string, oldPID int) string {
 	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-	ps := fmt.Sprintf(
-		`Start-Sleep -Milliseconds 900; Start-Process -FilePath '%s' -WorkingDirectory '%s'`,
-		esc(exePath), esc(filepath.Dir(exePath)),
+	waitOld := ""
+	if oldPID > 0 {
+		waitOld = fmt.Sprintf(
+			`$deadline = (Get-Date).AddSeconds(6); `+
+				`while ((Get-Date) -lt $deadline) { `+
+				`if (-not (Get-Process -Id %d -ErrorAction SilentlyContinue)) { break } `+
+				`Start-Sleep -Milliseconds 150 `+
+				`}; `,
+			oldPID,
+		)
+	}
+	return fmt.Sprintf(
+		`%sStart-Sleep -Milliseconds 250; Start-Process -FilePath '%s' -WorkingDirectory '%s'`,
+		waitOld, esc(exePath), esc(filepath.Dir(exePath)),
 	)
+}
+
+func spawnDetachedRelaunch(exePath string, oldPID int) error {
+	ps := buildRelaunchScript(exePath, oldPID)
 	encoded := winapi.EncodePowerShellUTF16Base64(ps)
 	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
 	// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS

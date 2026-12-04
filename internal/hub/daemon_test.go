@@ -1,0 +1,194 @@
+//go:build windows
+
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"airpane/internal/protocol"
+	"airpane/internal/winapi"
+)
+
+func TestNormalizeAndSessionWindowKeys(t *testing.T) {
+	if got := normalizeHostAddr("http://192.168.31.13/"); got != "192.168.31.13:9477" {
+		t.Fatalf("unexpected normalizeHostAddr: %q", got)
+	}
+	if got := normalizeHostAddr("192.168.31.13:49307/"); got != "192.168.31.13:49307" {
+		t.Fatalf("unexpected custom port normalizeHostAddr: %q", got)
+	}
+
+	k1 := sessionWindowKey("192.168.31.13", false, 1)
+	k2 := sessionWindowKey("http://192.168.31.13:9477/", false, 2)
+	if k1 != k2 {
+		t.Fatalf("main control window keys for same host must match so duplicate windows never open: %q vs %q", k1, k2)
+	}
+
+	p1 := sessionWindowKey("192.168.31.13:9477", true, 1)
+	p2 := sessionWindowKey("192.168.31.13:9477", true, 2)
+	if p1 == p2 || p1 == k1 {
+		t.Fatalf("popout keys must distinguish per-display and main windows: p1=%q p2=%q main=%q", p1, p2, k1)
+	}
+}
+
+func TestClassifyDialErrorFriendlyChinese(t *testing.T) {
+	code, hint := classifyDialError("192.168.31.13:9477", errors.New("dial tcp 192.168.31.13:9477: connectex: No connection could be made because the target machine actively refused it."))
+	if code != "refused" || !strings.Contains(hint, "拒绝连接") {
+		t.Fatalf("expected refused classification, got code=%q hint=%q", code, hint)
+	}
+
+	code, hint = classifyDialError("192.168.31.13:9477", errors.New("context deadline exceeded (Client.Timeout exceeded)"))
+	if code != "timeout" || !strings.Contains(hint, "防火墙") {
+		t.Fatalf("expected timeout classification, got code=%q hint=%q", code, hint)
+	}
+}
+
+func TestProbeHostAndAutoEnrichDeviceStore(t *testing.T) {
+	const secretPIN = "654321"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "TEST-PC-02",
+				"version":  protocol.Version,
+				"pin_req":  true,
+			})
+		case "/api/info":
+			if r.Header.Get("X-AirPane-PIN") != secretPIN {
+				http.Error(w, "PIN 码错误", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "TEST-PC-02",
+				MAC:      "aa:bb:cc:dd:ee:ff",
+				Version:  protocol.Version,
+				Caps:     protocol.HostCapabilities{Backend: "qsv", BackendLabel: "Intel QuickSync 硬编"},
+				Displays: []protocol.DisplayInfo{
+					{ID: 1, Width: 1920, Height: 1080, AdapterName: "Intel(R) UHD Graphics 730"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	store := &DeviceStore{
+		path:    filepath.Join(t.TempDir(), "devices.json"),
+		devices: make(map[string]SavedDevice),
+	}
+	store.Upsert(SavedDevice{Alias: addr, Addr: addr})
+
+	ctrl := &daemonController{
+		devices:    store,
+		httpCli:    &http.Client{Timeout: 3 * time.Second},
+		pingCli:    &http.Client{Timeout: 2 * time.Second},
+		outgoing:   make(map[string]*OutgoingSession),
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+	}
+
+	// 1) Wrong PIN should report online + need_pin + friendly Chinese hint
+	rWrong := ctrl.probeHost(context.Background(), addr, "000000", true)
+	if !rWrong.Online || !rWrong.NeedPIN || rWrong.AuthOK || rWrong.ErrorCode != "auth_failed" {
+		t.Fatalf("unexpected wrong-PIN probe result: %+v", rWrong)
+	}
+
+	// 2) Correct PIN should succeed AND auto-enrich saved device with real hostname/MAC/GPU
+	rOK := ctrl.probeHost(context.Background(), addr, secretPIN, true)
+	if !rOK.Online || !rOK.AuthOK || rOK.NeedPIN || rOK.Info == nil || rOK.Info.Hostname != "TEST-PC-02" {
+		t.Fatalf("unexpected valid-PIN probe result: %+v", rOK)
+	}
+
+	list := store.List()
+	if len(list) != 1 {
+		t.Fatalf("expected 1 device in store, got %d", len(list))
+	}
+	if list[0].Alias != "TEST-PC-02" || list[0].Hostname != "TEST-PC-02" || list[0].MAC != "aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("device store was not auto-enriched after probe: %+v", list[0])
+	}
+}
+
+func TestLaunchSessionDeduplicatesActiveWindow(t *testing.T) {
+	// Register a synthetic live entry using current test process PID (which is guaranteed alive)
+	// and verify launchSession reuses it instead of spawning a second control window!
+	addr := "192.168.31.13:9477"
+	key := sessionWindowKey(addr, false, 1)
+	ctrl := &daemonController{
+		devices: &DeviceStore{
+			path:    filepath.Join(t.TempDir(), "devices.json"),
+			devices: make(map[string]SavedDevice),
+		},
+		outgoing: map[string]*OutgoingSession{
+			"existing1": {
+				ID:        "existing1",
+				WindowKey: key,
+				Addr:      addr,
+				Alias:     "PC2",
+				DisplayID: 1,
+				PID:       os.Getpid(),
+			},
+		},
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+	}
+
+	sess, reused, err := ctrl.launchSession(launchSessionReq{
+		Addr:      "http://192.168.31.13",
+		PIN:       "123456",
+		DisplayID: 1,
+	})
+	if err != nil {
+		t.Fatalf("launchSession failed: %v", err)
+	}
+	if !reused || sess.ID != "existing1" {
+		t.Fatalf("expected existing window to be reused, got reused=%v sess=%+v", reused, sess)
+	}
+	if len(ctrl.outgoing) != 1 {
+		t.Fatalf("expected exactly 1 tracked session, got %d", len(ctrl.outgoing))
+	}
+}
+
+func TestCleanupStaleWebViewDirs(t *testing.T) {
+	base := t.TempDir()
+	deadSess := filepath.Join(base, "wv2-sess-999999")
+	deadFiles := filepath.Join(base, "wv2-files-999998")
+	liveSess := filepath.Join(base, "wv2-sess-"+strconv.Itoa(os.Getpid()))
+	hubDir := filepath.Join(base, "wv2-hub")
+
+	for _, d := range []string{deadSess, deadFiles, liveSess, hubDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(d, "dummy.dat"), []byte("x"), 0o600)
+	}
+
+	removed := winapi.CleanupStaleWebViewDirs(base)
+	if removed != 2 {
+		t.Fatalf("expected 2 dead WebView2 dirs cleaned, got %d", removed)
+	}
+	if _, err := os.Stat(deadSess); !os.IsNotExist(err) {
+		t.Fatalf("dead session dir should be removed")
+	}
+	if _, err := os.Stat(deadFiles); !os.IsNotExist(err) {
+		t.Fatalf("dead files dir should be removed")
+	}
+	if _, err := os.Stat(liveSess); err != nil {
+		t.Fatalf("live process WebView2 dir must NOT be removed: %v", err)
+	}
+	if _, err := os.Stat(hubDir); err != nil {
+		t.Fatalf("wv2-hub dir must NOT be removed: %v", err)
+	}
+}

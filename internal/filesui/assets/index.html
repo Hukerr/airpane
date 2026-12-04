@@ -7,29 +7,19 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Header Bar -->
-    <header class="top-bar glass-panel">
+  <div id="appShell" class="app-shell queue-collapsed">
+    <!-- Minimalist macOS Finder Top Strip -->
+    <header class="top-bar">
       <div class="top-brand">
-        <div class="brand-badge">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 7a2 2 0 0 1 2-2h4.2l2 2H18a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z" />
-            <path d="M9 13h6m-2.5-2.5L15 13l-2.5 2.5" />
-          </svg>
-        </div>
-        <div>
-          <div class="brand-title">局域网高速文件传输</div>
-          <div class="brand-sub" id="connMeta">正在连接被控端...</div>
-        </div>
+        <span class="brand-dot"></span>
+        <span class="brand-title">文件传输</span>
+        <span class="brand-sep">·</span>
+        <span class="brand-sub" id="connMeta">正在连接被控端...</span>
       </div>
-
       <div class="top-actions">
-        <div class="speed-pill" id="globalSpeedPill">
-          <span class="dot"></span>
-          <span id="globalSpeedText">局域网满速直连 · 就绪</span>
-        </div>
-        <button id="btnThemeToggle" class="icon-btn" title="切换深色 / 浅色外观">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <span class="speed-badge" id="globalSpeedText">局域网直连就绪</span>
+        <button id="btnThemeToggle" class="icon-btn sm" title="切换深色 / 浅色外观">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="4.2" />
             <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
           </svg>
@@ -37,51 +27,62 @@
       </div>
     </header>
 
-    <!-- Dual Finder Panes -->
+    <!-- Strict Fixed-Ratio Dual Finder Panes (zero horizontal blowout!) -->
     <main class="panes-grid">
       <!-- LEFT: LOCAL PC -->
-      <section class="pane glass-panel" id="localPane">
+      <section class="pane" id="localPane">
         <div class="pane-head">
           <div class="pane-title-wrap">
-            <span class="role-pill local">本机</span>
+            <span class="side-tag local">本机</span>
             <h2 id="localHostName">本机电脑</h2>
           </div>
-          <button id="btnSendToRemote" class="btn btn-primary" disabled>
+          <button id="btnSendToRemote" class="btn btn-primary sm" disabled>
             <span>发送到远端</span>
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M5 12h14m-6-6 6 6-6 6" />
             </svg>
           </button>
         </div>
 
-        <div class="pane-places" id="localPlaces">
-          <button class="place-chip" data-side="local" data-dir="__drives__">此电脑</button>
-          <button class="place-chip active" data-side="local" data-dir="desktop">桌面</button>
-          <button class="place-chip" data-side="local" data-dir="downloads">下载</button>
-          <button class="place-chip" data-side="local" data-dir="documents">文档</button>
+        <div class="pane-toolbar">
+          <div class="nav-btns">
+            <button id="btnLocalBack" class="icon-btn sm" title="返回" disabled>
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <button id="btnLocalUp" class="icon-btn sm" title="上级目录">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+            </button>
+            <button id="btnLocalRefresh" class="icon-btn sm" title="刷新">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            </button>
+          </div>
+          <input id="localPathInput" class="path-input" type="text" placeholder="本机路径..." />
+          <div class="nav-btns">
+            <button id="btnLocalMkdir" class="icon-btn sm" title="新建文件夹">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/><path d="M12 11v5m-2.5-2.5h5"/></svg>
+            </button>
+            <button id="btnLocalOpen" class="icon-btn sm" title="在资源管理器中打开">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            </button>
+          </div>
         </div>
 
-        <div class="pane-toolbar">
-          <button id="btnLocalBack" class="icon-btn sm" title="返回上一目录" disabled>
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
-          </button>
-          <button id="btnLocalUp" class="icon-btn sm" title="上一级目录">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
-          </button>
-          <button id="btnLocalRefresh" class="icon-btn sm" title="刷新">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-          </button>
-          <input id="localPathInput" class="path-input" type="text" placeholder="输入本机路径并按回车..." />
-          <button id="btnLocalMkdir" class="icon-btn sm" title="新建文件夹">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/><path d="M12 11v5m-2.5-2.5h5"/></svg>
-          </button>
-          <button id="btnLocalOpen" class="icon-btn sm" title="在资源管理器中打开">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-          </button>
+        <div class="pane-places" id="localPlaces">
+          <button class="place-tab active" data-side="local" data-dir="desktop">桌面</button>
+          <button class="place-tab" data-side="local" data-dir="downloads">下载</button>
+          <button class="place-tab" data-side="local" data-dir="documents">文档</button>
+          <button class="place-tab" data-side="local" data-dir="__drives__">此电脑</button>
+          <input id="localFilter" class="filter-input" type="text" placeholder="筛选..." />
         </div>
 
         <div class="table-wrap">
           <table class="file-table">
+            <colgroup>
+              <col class="col-chk" />
+              <col class="col-name" />
+              <col class="col-date" />
+              <col class="col-size" />
+            </colgroup>
             <thead>
               <tr>
                 <th class="col-chk"><input type="checkbox" id="localCheckAll" /></th>
@@ -95,54 +96,64 @@
         </div>
         <div class="pane-foot">
           <span id="localFootInfo">0 项</span>
-          <input id="localFilter" class="filter-input" type="text" placeholder="筛选文件名..." />
         </div>
       </section>
 
       <!-- RIGHT: REMOTE PC -->
-      <section class="pane glass-panel" id="remotePane">
+      <section class="pane" id="remotePane">
         <div class="pane-head">
-          <button id="btnFetchToLocal" class="btn btn-primary" disabled>
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <button id="btnFetchToLocal" class="btn btn-primary sm" disabled>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M19 12H5m6-6-6 6 6 6" />
             </svg>
             <span>取回到本机</span>
           </button>
-          <div class="pane-title-wrap">
-            <span class="role-pill remote">远端被控</span>
+          <div class="pane-title-wrap right">
             <h2 id="remoteHostName">远端电脑</h2>
+            <span class="side-tag remote">被控端</span>
+          </div>
+        </div>
+
+        <div class="pane-toolbar">
+          <div class="nav-btns">
+            <button id="btnRemoteBack" class="icon-btn sm" title="返回" disabled>
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <button id="btnRemoteUp" class="icon-btn sm" title="上级目录">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+            </button>
+            <button id="btnRemoteRefresh" class="icon-btn sm" title="刷新">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            </button>
+          </div>
+          <input id="remotePathInput" class="path-input" type="text" placeholder="远端路径..." />
+          <div class="nav-btns">
+            <button id="btnRemoteMkdir" class="icon-btn sm" title="在远端新建文件夹">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/><path d="M12 11v5m-2.5-2.5h5"/></svg>
+            </button>
+            <button id="btnRemoteOpen" class="icon-btn sm" title="在被控端打开目录">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            </button>
           </div>
         </div>
 
         <div class="pane-places" id="remotePlaces">
-          <button class="place-chip" data-side="remote" data-dir="__drives__">此电脑</button>
-          <button class="place-chip active" data-side="remote" data-dir="desktop">桌面</button>
-          <button class="place-chip" data-side="remote" data-dir="received">接收目录</button>
-          <button class="place-chip" data-side="remote" data-dir="downloads">下载</button>
-          <button class="place-chip" data-side="remote" data-dir="documents">文档</button>
-        </div>
-
-        <div class="pane-toolbar">
-          <button id="btnRemoteBack" class="icon-btn sm" title="返回上一目录" disabled>
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
-          </button>
-          <button id="btnRemoteUp" class="icon-btn sm" title="上一级目录">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
-          </button>
-          <button id="btnRemoteRefresh" class="icon-btn sm" title="刷新">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-          </button>
-          <input id="remotePathInput" class="path-input" type="text" placeholder="输入远端路径并按回车..." />
-          <button id="btnRemoteMkdir" class="icon-btn sm" title="在远端新建文件夹">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/><path d="M12 11v5m-2.5-2.5h5"/></svg>
-          </button>
-          <button id="btnRemoteOpen" class="icon-btn sm" title="在被控端打开当前目录">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-          </button>
+          <button class="place-tab active" data-side="remote" data-dir="desktop">桌面</button>
+          <button class="place-tab" data-side="remote" data-dir="received">接收</button>
+          <button class="place-tab" data-side="remote" data-dir="downloads">下载</button>
+          <button class="place-tab" data-side="remote" data-dir="documents">文档</button>
+          <button class="place-tab" data-side="remote" data-dir="__drives__">此电脑</button>
+          <input id="remoteFilter" class="filter-input" type="text" placeholder="筛选..." />
         </div>
 
         <div class="table-wrap">
           <table class="file-table">
+            <colgroup>
+              <col class="col-chk" />
+              <col class="col-name" />
+              <col class="col-date" />
+              <col class="col-size" />
+            </colgroup>
             <thead>
               <tr>
                 <th class="col-chk"><input type="checkbox" id="remoteCheckAll" /></th>
@@ -156,38 +167,38 @@
         </div>
         <div class="pane-foot">
           <span id="remoteFootInfo">0 项</span>
-          <input id="remoteFilter" class="filter-input" type="text" placeholder="筛选文件名..." />
         </div>
       </section>
     </main>
 
-    <!-- Bottom Transfer Queue -->
-    <section class="queue-panel glass-panel">
-      <div class="queue-head">
+    <!-- Collapsible Apple Transfer Tray (compact 40px when idle -> expands smoothly on transfer) -->
+    <section class="queue-panel" id="queuePanel">
+      <div class="queue-head" id="queueHead">
         <div class="queue-title-wrap">
+          <button id="btnToggleQueue" class="icon-btn xs" title="展开 / 收起传输队列">
+            <svg id="queueChevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
           <h3>传输队列</h3>
-          <span class="queue-count" id="queueSummary">暂无任务</span>
+          <span class="queue-count" id="queueSummary">勾选文件后点击发送或取回（支持多 GB 文件与整个文件夹）</span>
         </div>
-        <div class="queue-actions">
-          <button id="btnCancelAll" class="btn btn-subtle sm">全部取消</button>
-          <button id="btnClearDone" class="btn btn-subtle sm">清除已完结</button>
+        <div class="queue-actions" id="queueActions">
+          <button id="btnCancelAll" class="btn btn-subtle xs hidden">全部取消</button>
+          <button id="btnClearDone" class="btn btn-subtle xs hidden">清除已完结</button>
         </div>
       </div>
-      <div class="queue-body" id="queueBody">
-        <div class="queue-empty">勾选左侧「本机」或右侧「远端」的文件/文件夹，点击上方按钮即可走局域网满速直传（支持多 GB 大文件与整个文件夹递归）</div>
-      </div>
+      <div class="queue-body" id="queueBody"></div>
     </section>
   </div>
 
-  <!-- Apple Glass New Folder Modal -->
+  <!-- Minimalist Apple New Folder Sheet -->
   <div id="mkdirModal" class="modal-backdrop hidden">
-    <div class="modal-card glass-panel">
+    <div class="modal-card">
       <h3 id="mkdirTitle">新建文件夹</h3>
       <p class="modal-sub" id="mkdirTargetPath"></p>
       <input id="mkdirNameInput" class="modal-input" type="text" placeholder="输入文件夹名称..." />
       <div class="modal-actions">
-        <button id="btnMkdirCancel" class="btn btn-subtle">取消</button>
-        <button id="btnMkdirConfirm" class="btn btn-primary">创建</button>
+        <button id="btnMkdirCancel" class="btn btn-subtle sm">取消</button>
+        <button id="btnMkdirConfirm" class="btn btn-primary sm">创建</button>
       </div>
     </div>
   </div>

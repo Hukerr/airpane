@@ -6,13 +6,16 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -29,7 +32,9 @@ var (
 	procEnumWindows              = modUser32.NewProc("EnumWindows")
 	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
 	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
+	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
 	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
+	procGetExitCodeProcess       = modKernel32.NewProc("GetExitCodeProcess")
 )
 
 const (
@@ -39,8 +44,10 @@ const (
 	jobObjectExtendedLimitInfo = 9
 	jobObjectLimitKillOnClose  = 0x00002000
 
-	processSetQuota  = 0x0100
-	processTerminate = 0x0001
+	processSetQuota         = 0x0100
+	processTerminate        = 0x0001
+	processQueryLimitedInfo = 0x1000
+	stillActiveExitCode     = 259
 )
 
 // SingleInstanceGuard holds a Win32 named mutex to guarantee only one Host daemon runs.
@@ -167,6 +174,163 @@ func FocusWindowByPID(pid int) bool {
 	return false
 }
 
+// CloseWindowByPID posts WM_CLOSE to the visible top-level window belonging to pid so
+// WebView2 child windows shut down cleanly and release their profile locks before exiting.
+func CloseWindowByPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	focusWinOnce.Do(func() {
+		focusWinCB = syscall.NewCallback(enumFocusWindowProc)
+	})
+	focusWinMu.Lock()
+	focusWinTargetPID = pid
+	focusWinFound = 0
+	procEnumWindows.Call(focusWinCB, 0)
+	found := focusWinFound
+	focusWinTargetPID = 0
+	focusWinFound = 0
+	focusWinMu.Unlock()
+
+	if found != 0 {
+		_, _, _ = procPostMessageW.Call(found, wmClose, 0, 0)
+		return true
+	}
+	return false
+}
+
+var (
+	titleWinMu     sync.Mutex
+	titleWinOnce   sync.Once
+	titleWinCB     uintptr
+	titleWinNeedle string
+	titleWinFound  uintptr
+)
+
+func enumTitleWindowProc(hwnd uintptr, lParam uintptr) uintptr {
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return 1
+	}
+	var buf [256]uint16
+	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return 1
+	}
+	title := strings.ToLower(windows.UTF16ToString(buf[:n]))
+	if strings.Contains(title, titleWinNeedle) {
+		titleWinFound = hwnd
+		return 0
+	}
+	return 1
+}
+
+// FocusWindowByTitleSubstring finds a visible top-level window whose title contains substr (case-insensitive)
+// and brings it to the foreground. Used as a fallback when a duplicate child process hits its named mutex.
+func FocusWindowByTitleSubstring(substr string) bool {
+	needle := strings.ToLower(strings.TrimSpace(substr))
+	if needle == "" {
+		return false
+	}
+	titleWinOnce.Do(func() {
+		titleWinCB = syscall.NewCallback(enumTitleWindowProc)
+	})
+	titleWinMu.Lock()
+	titleWinNeedle = needle
+	titleWinFound = 0
+	procEnumWindows.Call(titleWinCB, 0)
+	found := titleWinFound
+	titleWinNeedle = ""
+	titleWinFound = 0
+	titleWinMu.Unlock()
+
+	if found != 0 {
+		AllowAnyForegroundWindow()
+		ShowAndFocusWindow(found)
+		return true
+	}
+	return false
+}
+
+// SanitizeMutexKey hashes an arbitrary target identifier (e.g. host:port) into a short safe hex token
+// suitable for Win32 named mutexes.
+func SanitizeMutexKey(raw string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(raw))))
+	return fmt.Sprintf("%016x", h.Sum64())
+}
+
+// IsProcessAlive reports whether a Windows process with the given PID is still running.
+func IsProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	h, _, _ := procOpenProcess.Call(processQueryLimitedInfo, 0, uintptr(pid))
+	if h == 0 {
+		return false
+	}
+	defer windows.CloseHandle(windows.Handle(h))
+	var code uint32
+	r, _, _ := procGetExitCodeProcess.Call(h, uintptr(unsafe.Pointer(&code)))
+	return r != 0 && code == stillActiveExitCode
+}
+
+// RemoveDirWithRetry removes a directory with retries so Edge WebView2 child processes have time
+// to release profile file locks after window teardown, preventing %TEMP%\AirPane disk bloat.
+func RemoveDirWithRetry(dir string, attempts int, delay time.Duration) {
+	if dir == "" {
+		return
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		if err := os.RemoveAll(dir); err == nil {
+			return
+		}
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(delay)
+	}
+}
+
+// CleanupStaleWebViewDirs scans baseDir (e.g. %TEMP%\AirPane) and removes orphaned per-PID
+// WebView2 user-data folders (wv2-sess-<pid>, wv2-files-<pid>) whose owning process has exited.
+func CleanupStaleWebViewDirs(baseDir string) int {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		var pidStr string
+		switch {
+		case strings.HasPrefix(name, "wv2-sess-"):
+			pidStr = strings.TrimPrefix(name, "wv2-sess-")
+		case strings.HasPrefix(name, "wv2-files-"):
+			pidStr = strings.TrimPrefix(name, "wv2-files-")
+		default:
+			continue
+		}
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if !IsProcessAlive(pid) {
+			full := filepath.Join(baseDir, name)
+			if os.RemoveAll(full) == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
 // Win32 JOBOBJECT_EXTENDED_LIMIT_INFORMATION (amd64 exact layout: 144 bytes)
 type jobObjectBasicLimitInfo struct {
 	PerProcessUserTimeLimit int64
@@ -282,7 +446,7 @@ func IsElevatedTaskInstalled() bool {
 }
 
 // RequestInstallElevatedTask registers or removes the high-privilege Windows Scheduled Task
-// that boots airpane-host.exe --tray with Admin privileges (zero UAC on every login) + 1-min crash restart.
+// that boots AirPane.exe --tray with Admin privileges (zero UAC on every login) + 1-min crash restart.
 func RequestInstallElevatedTask(enable bool) error {
 	exePath, err := os.Executable()
 	if err != nil {

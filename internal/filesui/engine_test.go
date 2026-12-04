@@ -5,6 +5,7 @@ package filesui
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -97,5 +98,53 @@ func TestDualPaneEngineRecursiveUploadAndDownload(t *testing.T) {
 	dl2, err := os.ReadFile(filepath.Join(localDst, "项目包", "子目录", "说明.txt"))
 	if err != nil || !bytes.Equal(dl2, f2Data) {
 		t.Fatalf("downloaded 说明.txt mismatch: err=%v", err)
+	}
+}
+
+func TestCompletedHistoryCappedNoBloat(t *testing.T) {
+	tmp := t.TempDir()
+	remoteRecv := filepath.Join(tmp, "recv")
+	localSrc := filepath.Join(tmp, "src")
+	_ = os.MkdirAll(localSrc, 0o755)
+
+	var paths []string
+	for i := 0; i < 75; i++ {
+		p := filepath.Join(localSrc, fmt.Sprintf("f_%03d.txt", i))
+		if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+
+	cfgStore := host.LoadConfigStore(filepath.Join(tmp, "host.json"))
+	_ = cfgStore.Update(func(c *host.Config) {
+		c.Port = 0
+		c.DiscoverPort = 0
+		c.PIN = "112233"
+		c.ReceiveDir = remoteRecv
+	})
+	srv := host.NewServer(cfgStore)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("host start failed: %v", err)
+	}
+	defer srv.Stop()
+
+	eng := NewEngine(addr, "112233", nil)
+	defer eng.Close()
+
+	eng.EnqueueUploads(paths, remoteRecv)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && eng.HasActiveTasks() {
+		time.Sleep(40 * time.Millisecond)
+	}
+	snap := eng.Snapshot()
+	if len(snap) > maxCompletedHistory {
+		t.Fatalf("expected completed task history capped at <= %d, got %d", maxCompletedHistory, len(snap))
+	}
+	if len(snap) != maxCompletedHistory {
+		t.Fatalf("expected %d retained recent completed tasks, got %d", maxCompletedHistory, len(snap))
 	}
 }
