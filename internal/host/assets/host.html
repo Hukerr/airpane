@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AirPane 被控端</title>
+<style>
+  :root {
+    --bg: #0B0C10;
+    --card: rgba(28, 28, 32, 0.86);
+    --surface-2: rgba(255, 255, 255, 0.06);
+    --surface-hover: rgba(255, 255, 255, 0.11);
+    --border: rgba(255, 255, 255, 0.11);
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --text: #F5F5F7;
+    --text-2: rgba(245, 245, 247, 0.74);
+    --muted: rgba(235, 235, 245, 0.52);
+    --accent: #0A84FF;
+    --accent-hover: #3B9EFF;
+    --accent-soft: rgba(10, 132, 255, 0.18);
+    --green: #30D158;
+    --orange: #FF9F0A;
+    --red: #FF453A;
+    --input-bg: rgba(0, 0, 0, 0.28);
+    --shadow: 0 14px 36px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.16);
+  }
+  html[data-theme="light"] {
+    --bg: #F2F2F7;
+    --card: rgba(255, 255, 255, 0.88);
+    --surface-2: rgba(0, 0, 0, 0.045);
+    --surface-hover: rgba(0, 0, 0, 0.085);
+    --border: rgba(0, 0, 0, 0.085);
+    --border-subtle: rgba(0, 0, 0, 0.055);
+    --text: #1D1D1F;
+    --text-2: rgba(29, 29, 31, 0.72);
+    --muted: rgba(60, 60, 67, 0.56);
+    --input-bg: rgba(0, 0, 0, 0.045);
+    --shadow: 0 12px 30px rgba(0, 0, 0, 0.08), inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 20px;
+    user-select: none;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .app-icon {
+    width: 40px; height: 40px; border-radius: 11px;
+    background: linear-gradient(145deg, var(--accent), #5E5CE6);
+    color: #fff; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 6px 16px rgba(10, 132, 255, 0.32), inset 0 1px 0 rgba(255,255,255,0.35);
+    position: relative;
+  }
+  .status-dot {
+    position: absolute; right: -2px; bottom: -2px;
+    width: 11px; height: 11px; border-radius: 50%;
+    background: var(--green); border: 2px solid var(--bg);
+  }
+  h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 7px; }
+  .sub { font-size: 12px; color: var(--muted); }
+  .head-actions { display: flex; align-items: center; gap: 7px; }
+
+  .grid { display: grid; grid-template-columns: 1.08fr 1fr; gap: 14px; margin-bottom: 14px; }
+  .card {
+    background: var(--card);
+    backdrop-filter: saturate(180%) blur(24px);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .card-title {
+    font-size: 12px; font-weight: 600; color: var(--muted);
+    margin-bottom: 11px;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .big-val {
+    font-family: "SF Mono", Consolas, "Cascadia Code", monospace;
+    font-size: 22px; font-weight: 700; color: var(--text); user-select: text;
+    letter-spacing: -0.01em;
+  }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .pin-input {
+    width: 132px; background: var(--input-bg); border: 1px solid var(--border);
+    border-radius: 10px; padding: 7px 10px; color: var(--text);
+    font-family: "SF Mono", Consolas, monospace; font-size: 17px; font-weight: 700;
+    letter-spacing: 3px; text-align: center; outline: none;
+  }
+  .pin-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 10px; padding: 6px 12px; font-size: 12px; font-weight: 500;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  .btn:hover { background: var(--surface-hover); }
+  .btn-icon {
+    width: 32px; height: 32px; padding: 0;
+  }
+  .btn-primary {
+    background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+    box-shadow: 0 4px 12px rgba(10, 132, 255, 0.25);
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-danger {
+    background: rgba(255, 69, 58, 0.14); border-color: rgba(255, 69, 58, 0.35); color: var(--red);
+  }
+  .btn-danger:hover { background: var(--red); color: #fff; }
+
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .badge {
+    font-size: 11px; font-weight: 500; padding: 3px 9px; border-radius: 999px;
+    background: var(--surface-2); border: 1px solid var(--border-subtle); color: var(--text-2);
+  }
+  .badge.ok { border-color: rgba(48, 209, 88, 0.4); color: var(--green); background: rgba(48, 209, 88, 0.12); }
+  .badge.blue { border-color: rgba(10, 132, 255, 0.4); color: var(--accent); background: var(--accent-soft); }
+  .badge.warn { border-color: rgba(255, 159, 10, 0.45); color: var(--orange); background: rgba(255, 159, 10, 0.12); }
+
+  .toggle-list {
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    border-radius: 13px;
+    padding: 2px 12px;
+  }
+  .toggle-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 8px 0; border-bottom: 1px solid var(--border-subtle); font-size: 12.5px;
+  }
+  .toggle-row:last-child { border-bottom: none; }
+  .toggle-sub { font-size: 10.5px; color: var(--muted); }
+
+  /* Apple Switch */
+  .apple-switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
+  .apple-switch input { opacity: 0; width: 0; height: 0; }
+  .apple-switch .slider {
+    position: absolute; inset: 0; border-radius: 999px;
+    background: rgba(120, 120, 128, 0.34); transition: background 0.2s; cursor: pointer;
+  }
+  .apple-switch .slider::before {
+    content: ""; position: absolute; width: 18px; height: 18px; left: 2px; top: 2px;
+    border-radius: 50%; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,0.28);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .apple-switch input:checked + .slider { background: var(--accent); }
+  .apple-switch input:checked + .slider::before { transform: translateX(16px); }
+
+  .list { display: flex; flex-direction: column; gap: 7px; max-height: 175px; overflow-y: auto; }
+  .item {
+    display: flex; justify-content: space-between; align-items: center;
+    background: var(--surface-2); border: 1px solid var(--border-subtle);
+    border-radius: 12px; padding: 9px 12px; font-size: 12px;
+  }
+  .item-main { font-weight: 600; color: var(--text); }
+  .item-sub { color: var(--muted); font-size: 11px; margin-top: 2px; font-family: "SF Mono", Consolas, monospace; }
+  .empty { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 0; }
+  .footer {
+    margin-top: 8px; display: flex; justify-content: space-between;
+    align-items: center; font-size: 11.5px; color: var(--muted);
+  }
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(10px);
+    background: var(--card); backdrop-filter: blur(22px);
+    border: 1px solid var(--border); color: var(--text);
+    padding: 8px 18px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    opacity: 0; transition: all 0.2s cubic-bezier(0.22, 1, 0.36, 1); pointer-events: none;
+    box-shadow: var(--shadow);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div class="app-icon">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="4" width="19" height="13" rx="2.6" />
+          <path d="M8.5 20.5h7M12 17v3.5" />
+        </svg>
+        <span class="status-dot"></span>
+      </div>
+      <div>
+        <h1>AirPane 被控端 <span class="sub" id="hostname"></span></h1>
+        <div class="sub">零界面常驻守护进程 · 关闭窗口即释放全部浏览器内存，后台仅占数 MB</div>
+      </div>
+    </div>
+    <div class="head-actions">
+      <button class="btn btn-icon" onclick="toggleTheme()" title="切换深色 / 浅色外观">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4.5" />
+          <path d="M12 2.5v2M12 19.5v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2.5 12h2M19.5 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+        </svg>
+      </button>
+      <button class="btn" onclick="setupFirewall()">一键配置防火墙</button>
+      <button class="btn" onclick="hideToTray()">关窗回托盘</button>
+      <button class="btn btn-danger" onclick="quitHost()">彻底退出</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="card-title">
+        <span>局域网连接信息</span>
+        <span class="badge blue" id="memBadge">守护内存 -- MB</span>
+      </div>
+      <div class="big-val" id="addr">--</div>
+      <div class="row">
+        <button class="btn" onclick="copyAddr()">复制地址</button>
+        <span class="sub">控制端运行 airpane-client.exe 即可自动发现</span>
+      </div>
+      <div class="row" style="margin-top: 14px;">
+        <span class="sub">连接 PIN：</span>
+        <input id="pinInput" class="pin-input" maxlength="12" />
+        <button class="btn btn-primary" onclick="saveSettings()">保存</button>
+        <button class="btn" onclick="copyPIN()">复制</button>
+      </div>
+      <div class="row" style="margin-top: 14px; justify-content: space-between; background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 9px 12px;">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:230px;font-size:12px;" id="recvDir" title="">文件接收目录</span>
+        <button class="btn" onclick="openRecvDir()" style="padding:4px 10px;">打开目录</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>实测硬件编码与常驻权限</span></div>
+      <div class="badges" id="hwBadges"></div>
+      <div class="toggle-list">
+        <div class="toggle-row">
+          <div>
+            <div>允许控制端操作键鼠</div>
+            <div class="toggle-sub">关闭后仅观看画面，禁止远程输入</div>
+          </div>
+          <label class="apple-switch"><input type="checkbox" id="allowControl" onchange="saveSettings()" /><span class="slider"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div>同步系统声音到控制端</div>
+            <div class="toggle-sub">实时回传本机音频（WASAPI 环回）</div>
+          </div>
+          <label class="apple-switch"><input type="checkbox" id="audioEnabled" onchange="saveSettings()" /><span class="slider"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div>防止电脑自动休眠</div>
+            <div class="toggle-sub">24 小时随时可连，显示器仍可正常熄屏</div>
+          </div>
+          <label class="apple-switch"><input type="checkbox" id="preventSleep" onchange="saveSettings()" /><span class="slider"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div>普通开机静默自启</div>
+            <div class="toggle-sub">登录后自动进托盘，零界面内存占用</div>
+          </div>
+          <label class="apple-switch"><input type="checkbox" id="autostart" onchange="toggleAutostart()" /><span class="slider"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div>高权限常驻守护（推荐）</div>
+            <div class="toggle-sub">免 UAC 控制管理员窗口，异常自动拉起</div>
+          </div>
+          <button class="btn" id="btnElevTask" onclick="toggleElevatedTask()" style="padding:5px 10px;">一键开启</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid" style="grid-template-columns: 1fr 1fr;">
+    <div class="card">
+      <div class="card-title">
+        <span>已识别显示器 (<span id="dispCount">0</span>)</span>
+        <button class="btn" style="padding:3px 9px;" onclick="refreshState(true)">刷新屏幕</button>
+      </div>
+      <div class="list" id="displayList"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>在线控制端 (<span id="sessCount">0</span>)</span>
+        <button class="btn btn-danger" onclick="disconnectAll()" id="btnKickAll" style="display:none;padding:3px 9px;">全部断开</button>
+      </div>
+      <div class="list" id="sessionList"></div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>提示：点击 × 关闭窗口后界面进程彻底释放，后台服务继续在系统托盘常驻</span>
+    <span>v3.5 · 实测硬编自检 (NVENC / QSV / AMF) · 0ms 光标</span>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+const token = new URLSearchParams(location.search).get('token') || '';
+let currentState = null;
+
+function applySavedTheme() {
+  try {
+    const t = localStorage.getItem('airpane_host_theme') || 'dark';
+    document.documentElement.dataset.theme = t;
+  } catch (_) {}
+}
+function toggleTheme() {
+  const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = cur;
+  try { localStorage.setItem('airpane_host_theme', cur); } catch (_) {}
+}
+applySavedTheme();
+
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function api(path, method = 'GET', body = null) {
+  const opts = { method, headers: { 'X-Panel-Token': token } };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function render(st) {
+  currentState = st;
+  document.getElementById('hostname').textContent = '· ' + st.hostname;
+  document.getElementById('addr').textContent = st.lan_ip + ':' + st.port;
+  document.getElementById('memBadge').textContent = '守护进程 ' + (st.host_mem_mb || 0).toFixed(1) + ' MB';
+
+  const pinEl = document.getElementById('pinInput');
+  if (document.activeElement !== pinEl) pinEl.value = st.pin;
+
+  document.getElementById('allowControl').checked = !!st.allow_control;
+  document.getElementById('audioEnabled').checked = !!st.audio_enabled;
+  document.getElementById('preventSleep').checked = st.prevent_sleep !== false;
+  document.getElementById('autostart').checked = !!st.autostart;
+  const elevBtn = document.getElementById('btnElevTask');
+  if (st.elevated_task) {
+    elevBtn.textContent = '已启用（点此卸载）';
+    elevBtn.className = 'btn btn-primary';
+  } else {
+    elevBtn.textContent = '一键开启';
+    elevBtn.className = 'btn';
+  }
+
+  const recvEl = document.getElementById('recvDir');
+  recvEl.textContent = '接收目录：' + st.receive_dir;
+  recvEl.title = st.receive_dir;
+
+  const badges = [];
+  const caps = st.caps || {};
+  if (caps.has_hardware_enc) {
+    badges.push(`<span class="badge ok">${escHtml(caps.backend_label || '硬件编码')}</span>`);
+  } else {
+    badges.push('<span class="badge warn">CPU 软编（无硬件加速）</span>');
+  }
+  if (caps.has_hevc || st.has_hevc) badges.push('<span class="badge ok">H.265 (HEVC)</span>');
+  if (caps.has_h264) badges.push('<span class="badge ok">H.264 High</span>');
+  if (st.has_opus) badges.push('<span class="badge ok">Opus 音频</span>');
+  badges.push('<span class="badge blue">0ms 光标 · 图文剪贴板</span>');
+  document.getElementById('hwBadges').innerHTML = badges.join('');
+
+  const displays = st.displays || [];
+  document.getElementById('dispCount').textContent = displays.length;
+  document.getElementById('displayList').innerHTML = displays.length ? displays.map(d => `
+    <div class="item">
+      <div>
+        <div class="item-main">${escHtml(d.label)}</div>
+        <div class="item-sub">${escHtml(d.name)} · 坐标(${d.x},${d.y}) · ${escHtml(d.adapter_name || 'GPU')}</div>
+      </div>
+      <span class="badge ${d.primary ? 'ok' : ''}">#${d.id}</span>
+    </div>
+  `).join('') : '<div class="empty">未检测到屏幕</div>';
+
+  const sessions = st.sessions || [];
+  document.getElementById('sessCount').textContent = sessions.length;
+  document.getElementById('btnKickAll').style.display = sessions.length ? 'inline-flex' : 'none';
+  document.getElementById('sessionList').innerHTML = sessions.length ? sessions.map(s => `
+    <div class="item">
+      <div>
+        <div class="item-main">${escHtml(s.remote_addr)} → 屏 #${s.display_id}</div>
+        <div class="item-sub">${escHtml(s.encoder)} · ${s.audio_active ? '音频已开' : '静音'}</div>
+      </div>
+      <span class="badge ok">在线</span>
+    </div>
+  `).join('') : '<div class="empty">等待控制端连接...</div>';
+}
+
+async function refreshState(force = false) {
+  if (document.hidden) return;
+  try {
+    const st = await api('/panel/state' + (force ? '?force=1' : ''));
+    render(st);
+  } catch (e) {}
+}
+
+async function saveSettings() {
+  const pin = document.getElementById('pinInput').value.trim();
+  const allow = document.getElementById('allowControl').checked;
+  const audio = document.getElementById('audioEnabled').checked;
+  const preventSleep = document.getElementById('preventSleep').checked;
+  if (!pin) { showToast('PIN 码不能为空'); return; }
+  await api('/panel/save', 'POST', { pin, allow_control: allow, audio_enabled: audio, prevent_sleep: preventSleep });
+  showToast('设置已保存');
+  refreshState();
+}
+
+async function toggleElevatedTask() {
+  const enable = !(currentState && currentState.elevated_task);
+  const res = await api('/panel/elevated-task', 'POST', { enable });
+  showToast(res.msg || '操作已提交');
+  setTimeout(() => refreshState(true), 2500);
+}
+
+async function copyAddr() {
+  if (!currentState) return;
+  await api('/panel/copy', 'POST', { text: currentState.lan_ip + ':' + currentState.port });
+  showToast('已复制局域网地址');
+}
+
+async function copyPIN() {
+  if (!currentState) return;
+  await api('/panel/copy', 'POST', { text: currentState.pin });
+  showToast('已复制 PIN 码');
+}
+
+async function openRecvDir() { await api('/panel/open-recv', 'POST'); }
+async function disconnectAll() {
+  await api('/panel/disconnect', 'POST');
+  showToast('已断开全部控制端连接');
+  refreshState();
+}
+async function setupFirewall() {
+  const res = await api('/panel/firewall', 'POST');
+  showToast(res.msg || '已请求管理员授权');
+}
+async function toggleAutostart() {
+  const on = document.getElementById('autostart').checked;
+  await api('/panel/autostart', 'POST', { enable: on });
+  showToast(on ? '已开启开机静默自启（托盘零界面内存）' : '已关闭开机自启');
+}
+async function hideToTray() {
+  if (window.panelCloseWindow) await window.panelCloseWindow();
+}
+async function quitHost() {
+  await api('/panel/quit', 'POST');
+  if (window.panelCloseWindow) await window.panelCloseWindow();
+}
+
+refreshState(true);
+setInterval(() => refreshState(false), 3000);
+</script>
+</body>
+</html>

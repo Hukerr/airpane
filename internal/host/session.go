@@ -1,0 +1,1054 @@
+//go:build windows
+
+package host
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
+
+	"airpane/internal/capture"
+	"airpane/internal/discovery"
+	"airpane/internal/protocol"
+	"airpane/internal/winapi"
+)
+
+const (
+	binOpMouseAbs = 0x01 // [0x01, ux_u16_be, uy_u16_be] -> 5 bytes
+	binOpMouseRel = 0x02 // [0x02, dx_i16_be, dy_i16_be] -> 5 bytes
+
+	playoutDelayExtURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+)
+
+// rtpNormalizer guarantees strictly monotonic RTP SequenceNumbers and continuous
+// wall-clock-bridged Timestamps across FFmpeg restarts, monitor switches, profile toggles,
+// pause/resume cycles, and static-frame replays — preventing SRTP ROC desync, NACK ring
+// corruption, and browser jitter-buffer freezes.
+type rtpNormalizer struct {
+	mu            sync.Mutex
+	clockRate     uint32
+	started       bool
+	outSeq        uint16
+	outBaseTS     uint32
+	lastOutTS     uint32
+	curFrameOutTS uint32
+	lastEmitAt    time.Time
+
+	srcHasStream bool
+	srcSSRC      uint32
+	srcBaseTS    uint32
+	prevSrcTS    uint32
+}
+
+func newRTPNormalizer(clockRate uint32) *rtpNormalizer {
+	return &rtpNormalizer{clockRate: clockRate}
+}
+
+func (n *rtpNormalizer) ResetStream() {
+	n.mu.Lock()
+	n.srcHasStream = false
+	n.mu.Unlock()
+}
+
+func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
+	p := in.Clone()
+	now := time.Now()
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if !n.started {
+		n.started = true
+		n.outSeq = 1000
+		n.outBaseTS = p.Timestamp
+		n.lastOutTS = p.Timestamp
+		n.curFrameOutTS = p.Timestamp
+		n.lastEmitAt = now
+		n.srcHasStream = true
+		n.srcSSRC = p.SSRC
+		n.srcBaseTS = p.Timestamp
+		n.prevSrcTS = p.Timestamp
+		p.SequenceNumber = n.outSeq
+		return p
+	}
+
+	minStep := max(n.clockRate/120, 1) // ~8.3ms minimum step between distinct streams/frames
+	maxStep := n.clockRate * 30        // cap long-pause timestamp step to 30s
+
+	if !n.srcHasStream || p.SSRC != n.srcSSRC {
+		elapsed := uint32(max(0, now.Sub(n.lastEmitAt).Seconds()) * float64(n.clockRate))
+		if elapsed < minStep {
+			elapsed = minStep
+		} else if elapsed > maxStep {
+			elapsed = maxStep
+		}
+		n.outBaseTS = n.lastOutTS + elapsed
+		n.srcSSRC = p.SSRC
+		n.srcBaseTS = p.Timestamp
+		n.prevSrcTS = p.Timestamp
+		n.srcHasStream = true
+		n.curFrameOutTS = n.outBaseTS
+		n.lastOutTS = n.curFrameOutTS
+		n.lastEmitAt = now
+		n.outSeq++
+		p.SequenceNumber = n.outSeq
+		p.Timestamp = n.curFrameOutTS
+		return p
+	}
+
+	if p.Timestamp == n.prevSrcTS {
+		// Same video frame / same audio timestamp: preserve exact unified frame timestamp
+		n.outSeq++
+		p.SequenceNumber = n.outSeq
+		p.Timestamp = n.curFrameOutTS
+		n.lastEmitAt = now
+		return p
+	}
+
+	// New frame from the same upstream FFmpeg process
+	relTS := p.Timestamp - n.srcBaseTS
+	outTS := n.outBaseTS + relTS
+	if int32(outTS-n.lastOutTS) <= 0 {
+		// Replayed static frame advanced lastOutTS slightly ahead; shift anchor forward seamlessly
+		bump := (n.lastOutTS - outTS) + minStep
+		n.outBaseTS += bump
+		outTS = n.lastOutTS + minStep
+	}
+
+	n.prevSrcTS = p.Timestamp
+	n.curFrameOutTS = outTS
+	n.lastOutTS = outTS
+	n.lastEmitAt = now
+	n.outSeq++
+	p.SequenceNumber = n.outSeq
+	p.Timestamp = outTS
+	return p
+}
+
+// NormalizeReplayFrame clones a complete cached keyframe (single frame's RTP packets)
+// with a unified fresh forward RTP timestamp and strictly monotonic SequenceNumbers.
+func (n *rtpNormalizer) NormalizeReplayFrame(pkts []*rtp.Packet) []*rtp.Packet {
+	if len(pkts) == 0 {
+		return nil
+	}
+	now := time.Now()
+	out := make([]*rtp.Packet, len(pkts))
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	step := uint32(max(0, now.Sub(n.lastEmitAt).Seconds()) * float64(n.clockRate))
+	minStep := max(n.clockRate/60, 1)
+	maxStep := n.clockRate * 30
+	if step < minStep {
+		step = minStep
+	} else if step > maxStep {
+		step = maxStep
+	}
+	ts := n.lastOutTS + step
+	for i, src := range pkts {
+		cp := src.Clone()
+		n.outSeq++
+		cp.SequenceNumber = n.outSeq
+		cp.Timestamp = ts
+		out[i] = cp
+	}
+	n.curFrameOutTS = ts
+	n.lastOutTS = ts
+	n.lastEmitAt = now
+	return out
+}
+
+// SessionSnapshot is shown in the host dashboard UI.
+type SessionSnapshot struct {
+	ID          string `json:"id"`
+	RemoteAddr  string `json:"remote_addr"`
+	DisplayID   int    `json:"display_id"`
+	DisplayName string `json:"display_name"`
+	Encoder     string `json:"encoder"`
+	AudioActive bool   `json:"audio_active"`
+	ConnectedAt int64  `json:"connected_at"`
+}
+
+// Session manages a single WebRTC peer connection (one client window) on the host.
+type Session struct {
+	ID          string
+	RemoteAddr  string
+	ConnectedAt time.Time
+
+	server             *Server
+	pc                 *webrtc.PeerConnection
+	videoTrk           *webrtc.TrackLocalStaticRTP
+	audioTrk           *webrtc.TrackLocalStaticRTP
+	videoNorm          *rtpNormalizer
+	audioNorm          *rtpNormalizer
+	playoutDelayExtID  uint8
+	injector           *winapi.InputInjector
+
+	mu            sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	controlDC     *webrtc.DataChannel
+	cfg           protocol.StreamConfig
+	display       protocol.DisplayInfo
+	videoPipe     *capture.VideoPipeline
+	pipeGen       uint64
+	frameCount    uint64
+	initFramePkts []*rtp.Packet
+	initFrameDone bool
+	lastFrameAt   time.Time
+	lastReplayAt  time.Time
+	lastRestartAt time.Time
+	status        protocol.StreamStatus
+	audioSubbed   bool
+	paused        bool
+	closed        bool
+}
+
+func newWebRTCAPI() (*webrtc.API, error) {
+	m := &webrtc.MediaEngine{}
+
+	videoFB := []webrtc.RTCPFeedback{
+		{Type: "goog-remb"},
+		{Type: "transport-cc"},
+		{Type: "ccm", Parameter: "fir"},
+		{Type: "nack"},
+		{Type: "nack", Parameter: "pli"},
+	}
+
+	// Register H.265 (HEVC) for ultra-sharp low-bitrate streaming on supported GPUs/WebView2
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:     webrtc.MimeTypeH265,
+			ClockRate:    90000,
+			RTCPFeedback: videoFB,
+		},
+		PayloadType: 98,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, err
+	}
+
+	// Register H.264 Constrained High (Chromium's preferred zero-B-frame High), High, Main, Constrained Baseline, Baseline
+	h264Profiles := []struct {
+		pt   webrtc.PayloadType
+		fmtp string
+	}{
+		{104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c32"},
+		{96, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"},
+		{97, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d0032"},
+		{102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
+		{103, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
+	}
+	for _, p := range h264Profiles {
+		if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeH264,
+				ClockRate:    90000,
+				SDPFmtpLine:  p.fmtp,
+				RTCPFeedback: videoFB,
+			},
+			PayloadType: p.pt,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, err
+		}
+	}
+
+	// Register Opus stereo 48kHz low-delay audio
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeOpus,
+			ClockRate:   48000,
+			Channels:    2,
+			SDPFmtpLine: "minptime=10;useinbandfec=1",
+		},
+		PayloadType: 111,
+	}, webrtc.RTPCodecTypeAudio); err != nil {
+		return nil, err
+	}
+
+	// Register playout-delay RTP header extension so Chromium enters its 0ms interactive render path!
+	_ = m.RegisterHeaderExtension(
+		webrtc.RTPHeaderExtensionCapability{URI: playoutDelayExtURI},
+		webrtc.RTPCodecTypeVideo,
+	)
+
+	// Register default interceptors: NACK retransmission, RTCP SR/RR, TWCC (crucial for Wi-Fi!)
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil {
+		return nil, err
+	}
+
+	se := webrtc.SettingEngine{}
+	se.SetIncludeLoopbackCandidate(true)
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	// Exclude TUN/WSL/Hyper-V/Docker adapters so singbox_tun & vEthernet never pollute LAN ICE!
+	se.SetInterfaceFilter(func(iface string) bool {
+		return !discovery.IsVirtualAdapter(iface)
+	})
+
+	return webrtc.NewAPI(
+		webrtc.WithMediaEngine(m),
+		webrtc.WithInterceptorRegistry(ir),
+		webrtc.WithSettingEngine(se),
+	), nil
+}
+
+func chooseVideoCodec(offerSDP string, requested string, caps capture.Capabilities) string {
+	sdpHasH265 := strings.Contains(strings.ToUpper(offerSDP), "H265/90000")
+	reqLow := strings.ToLower(strings.TrimSpace(requested))
+	if (reqLow == "h265" || reqLow == "hevc" || reqLow == "" || reqLow == "auto") && sdpHasH265 && caps.HasHEVC {
+		return "h265"
+	}
+	return "h264"
+}
+
+// clampStreamConfig enforces real physical monitor refresh rate & verified hardware encoder limits
+// so impossible settings (e.g. 90fps on a 60Hz monitor or 100Mbps on CPU x264) never cause grey/frozen frames.
+func clampStreamConfig(disp protocol.DisplayInfo, cfg *protocol.StreamConfig, caps capture.Capabilities) string {
+	maxFPS, maxBR := caps.EffectiveLimits(disp)
+	var notes []string
+	if cfg.FPS <= 0 {
+		cfg.FPS = min(60, maxFPS)
+	}
+	if cfg.FPS > maxFPS {
+		notes = append(notes, fmt.Sprintf("帧率已按当前屏(%dHz/%s)自动限幅为 %d FPS", max(disp.RefreshRate, 60), caps.ToProtocol().BackendLabel, maxFPS))
+		cfg.FPS = maxFPS
+	}
+	if cfg.BitrateKbps <= 0 {
+		cfg.BitrateKbps = min(25000, maxBR)
+	}
+	if cfg.BitrateKbps > maxBR {
+		notes = append(notes, fmt.Sprintf("码率已按编码器上限自动适配为 %dM", maxBR/1000))
+		cfg.BitrateKbps = maxBR
+	}
+	return strings.Join(notes, "；")
+}
+
+func chooseH264Fmtp(offerSDP string) string {
+	lines := strings.Split(strings.ToLower(offerSDP), "\n")
+	cands := []struct {
+		needle string
+		fmtp   string
+	}{
+		{"profile-level-id=640c", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c32"},
+		{"profile-level-id=6400", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"},
+		{"profile-level-id=4d00", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d0032"},
+		{"profile-level-id=42e0", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"},
+		{"profile-level-id=4200", "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
+	}
+	for _, cand := range cands {
+		for _, ln := range lines {
+			if strings.HasPrefix(ln, "a=fmtp:") &&
+				strings.Contains(ln, "packetization-mode=1") &&
+				strings.Contains(ln, cand.needle) {
+				return cand.fmtp
+			}
+		}
+	}
+	return ""
+}
+
+func drainRTCP(sender *webrtc.RTPSender) {
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			if _, _, err := sender.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+func readVideoRTCP(sender *webrtc.RTPSender, onPLI func()) {
+	go func() {
+		for {
+			pkts, _, err := sender.ReadRTCP()
+			if err != nil {
+				return
+			}
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					if onPLI != nil {
+						onPLI()
+					}
+				}
+			}
+		}
+	}()
+}
+
+func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequest) (*Session, protocol.SignalOfferResponse, error) {
+	displays, err := srv.getDisplaysCached(true)
+	if err != nil || len(displays) == 0 {
+		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("未检测到可用显示器: %v", err)
+	}
+
+	selected := displays[0]
+	for _, d := range displays {
+		if d.ID == req.Config.DisplayID {
+			selected = d
+			break
+		}
+	}
+	caps := capture.DetectCapabilities()
+	cfg := req.Config
+	cfg.DisplayID = selected.ID
+	if cfg.Profile != "game" {
+		cfg.Profile = "office"
+	}
+	cfg.Codec = chooseVideoCodec(req.SDP, cfg.Codec, caps)
+	clampStreamConfig(selected, &cfg, caps)
+
+	api, err := newWebRTCAPI()
+	if err != nil {
+		return nil, protocol.SignalOfferResponse{}, err
+	}
+
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		return nil, protocol.SignalOfferResponse{}, err
+	}
+
+	videoCap := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000}
+	if cfg.Codec == "h265" {
+		videoCap.MimeType = webrtc.MimeTypeH265
+	} else if fmtp := chooseH264Fmtp(req.SDP); fmtp != "" {
+		videoCap.SDPFmtpLine = fmtp
+	}
+
+	// CRITICAL LATENCY FIX: Use DISTINCT stream IDs ("airpane-video" vs "airpane-audio")!
+	// Sharing one MediaStream ID causes Chromium's RtpStreamsSynchronizer to artificially delay
+	// every video frame by 60-120ms to lip-sync against the WebRTC NetEQ audio jitter buffer!
+	videoTrack, err := webrtc.NewTrackLocalStaticRTP(videoCap, "video", "airpane-video")
+	if err != nil {
+		_ = pc.Close()
+		return nil, protocol.SignalOfferResponse{}, err
+	}
+	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
+		"audio", "airpane-audio",
+	)
+	if err != nil {
+		_ = pc.Close()
+		return nil, protocol.SignalOfferResponse{}, err
+	}
+
+	videoSender, err := pc.AddTrack(videoTrack)
+	if err != nil {
+		_ = pc.Close()
+		return nil, protocol.SignalOfferResponse{}, err
+	}
+	audioSender, err := pc.AddTrack(audioTrack)
+	if err != nil {
+		_ = pc.Close()
+		return nil, protocol.SignalOfferResponse{}, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &Session{
+		ID:          uuid.NewString()[:8],
+		RemoteAddr:  remoteAddr,
+		ConnectedAt: time.Now(),
+		server:      srv,
+		pc:          pc,
+		videoTrk:    videoTrack,
+		audioTrk:    audioTrack,
+		videoNorm:   newRTPNormalizer(90000),
+		audioNorm:   newRTPNormalizer(48000),
+		injector:    winapi.NewInputInjector(),
+		ctx:         ctx,
+		cancel:      cancel,
+		cfg:         cfg,
+		display:     selected,
+		status: protocol.StreamStatus{
+			DisplayID:   selected.ID,
+			Width:       selected.Width,
+			Height:      selected.Height,
+			FPS:         cfg.FPS,
+			BitrateKbps: cfg.BitrateKbps,
+			Profile:     cfg.Profile,
+			Encoder:     "初始化中...",
+			AudioActive: false,
+			HostMemMB:   winapi.CurrentWorkingSetMB(),
+		},
+	}
+
+	// Parse video RTCP for PLI/FIR keyframe recovery & keep Pion NACK/SR-RR interceptors active
+	readVideoRTCP(videoSender, sess.handleKeyframeRequest)
+	drainRTCP(audioSender)
+
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		label := dc.Label()
+		if label == "control" {
+			sess.mu.Lock()
+			sess.controlDC = dc
+			sess.mu.Unlock()
+			dc.OnOpen(func() {
+				sess.pushStatus()
+			})
+		}
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if !msg.IsString {
+				sess.handleBinaryInput(msg.Data)
+				return
+			}
+			sess.handleDataMessage(msg.Data)
+		})
+	})
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			sess.startStreaming()
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
+			if state == webrtc.PeerConnectionStateDisconnected {
+				sess.injector.ReleaseAll()
+				time.AfterFunc(4*time.Second, func() {
+					if pc.ConnectionState() == webrtc.PeerConnectionStateDisconnected ||
+						pc.ConnectionState() == webrtc.PeerConnectionStateFailed ||
+						pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+						sess.Close()
+					}
+				})
+				return
+			}
+			sess.Close()
+		}
+	})
+
+	offer := webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  req.SDP,
+	}
+	if err := pc.SetRemoteDescription(offer); err != nil {
+		sess.Close()
+		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("SetRemoteDescription: %w", err)
+	}
+
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		sess.Close()
+		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("CreateAnswer: %w", err)
+	}
+
+	gatherDone := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(answer); err != nil {
+		sess.Close()
+		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("SetLocalDescription: %w", err)
+	}
+	select {
+	case <-gatherDone:
+	case <-time.After(3 * time.Second):
+	}
+
+	// Look up negotiated RTP header extension ID for playout-delay (min=0ms, max=0ms)
+	for _, ext := range videoSender.GetParameters().HeaderExtensions {
+		if ext.URI == playoutDelayExtURI && ext.ID > 0 && ext.ID <= 14 {
+			sess.playoutDelayExtID = uint8(ext.ID)
+			break
+		}
+	}
+
+	_, mac := srv.getLANInfoCached(false)
+	localDesc := pc.LocalDescription()
+	resp := protocol.SignalOfferResponse{
+		SessionID: sess.ID,
+		SDP:       localDesc.SDP,
+		Type:      localDesc.Type.String(),
+		HostMAC:   mac,
+		Caps:      caps.ToProtocol(),
+		Displays:  displays,
+		Active:    sess.getStatus(),
+	}
+
+	// 20-second handshake watchdog: prevents zombie sessions if client drops before ICE completes
+	time.AfterFunc(20*time.Second, func() {
+		st := pc.ConnectionState()
+		if st == webrtc.PeerConnectionStateNew || st == webrtc.PeerConnectionStateConnecting {
+			sess.Close()
+		}
+	})
+
+	return sess, resp, nil
+}
+
+func (s *Session) writeVideoRTP(pkt *rtp.Packet) {
+	if s.playoutDelayExtID > 0 {
+		pkt.Extension = true
+		if pkt.ExtensionProfile == 0 {
+			pkt.ExtensionProfile = 0xBEDE // RFC 5285 1-byte header extension
+		}
+		// 3 zero bytes = min_playout_delay=0ms, max_playout_delay=0ms -> Chromium 0ms interactive render!
+		_ = pkt.SetExtension(s.playoutDelayExtID, []byte{0x00, 0x00, 0x00})
+	}
+	_ = s.videoTrk.WriteRTP(pkt)
+}
+
+func (s *Session) startStreaming() {
+	s.mu.Lock()
+	if s.closed || s.videoPipe != nil {
+		s.mu.Unlock()
+		return
+	}
+	disp := s.display
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	s.restartVideo(disp, cfg)
+	s.setAudio(cfg.Audio)
+
+	// Push remote cursor shape changes (arrow/text/pointer/resize...) so client can render a 0ms hardware cursor!
+	go winapi.WatchCursorShape(s.ctx, func(css string) {
+		s.SendControl(protocol.ControlMessage{Type: "cursor", Text: css})
+	})
+}
+
+func (s *Session) replayInitialFrame(expectedGen uint64) {
+	s.mu.Lock()
+	if s.closed || s.paused || s.pipeGen != expectedGen || s.frameCount != 1 || !s.initFrameDone || len(s.initFramePkts) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	if time.Since(s.lastReplayAt) < 300*time.Millisecond {
+		s.mu.Unlock()
+		return
+	}
+	s.lastReplayAt = time.Now()
+	cached := make([]*rtp.Packet, len(s.initFramePkts))
+	copy(cached, s.initFramePkts)
+	s.mu.Unlock()
+
+	for _, p := range s.videoNorm.NormalizeReplayFrame(cached) {
+		s.writeVideoRTP(p)
+	}
+}
+
+// handleKeyframeRequest responds to RTCP PLI / FIR from the client browser:
+// - If desktop is still static on initial frame #1, replays the cached IDR instantaneously (0ms!).
+// - In Office mode (dup_frames=0, 5s GOP) where a static screen will never emit another natural IDR,
+//   or if Game mode has stalled >1.5s, rate-limited restarts the pipeline to force a fresh live IDR.
+// - During smooth live Game mode (1s natural GOP), avoids interrupting 60/120fps gameplay pacing.
+func (s *Session) handleKeyframeRequest() {
+	s.mu.Lock()
+	if s.closed || s.paused || s.videoPipe == nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.frameCount == 1 && s.initFrameDone && len(s.initFramePkts) > 0 {
+		gen := s.pipeGen
+		s.mu.Unlock()
+		s.replayInitialFrame(gen)
+		return
+	}
+	if s.cfg.Profile == "game" && !s.lastFrameAt.IsZero() && time.Since(s.lastFrameAt) < 1500*time.Millisecond {
+		s.mu.Unlock()
+		return
+	}
+	// Rate-limit live IDR pipeline nudge to at most once every 2.5 seconds
+	if time.Since(s.lastRestartAt) < 2500*time.Millisecond {
+		s.mu.Unlock()
+		return
+	}
+	s.lastRestartAt = time.Now()
+	disp := s.display
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	go s.restartVideo(disp, cfg)
+}
+
+func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamConfig) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.videoPipe != nil {
+		s.videoPipe.Stop()
+		s.videoPipe = nil
+	}
+	s.pipeGen++
+	myGen := s.pipeGen
+	s.frameCount = 0
+	s.initFramePkts = nil
+	s.initFrameDone = false
+	s.lastRestartAt = time.Now()
+	s.videoNorm.ResetStream()
+
+	s.display = disp
+	s.cfg = cfg
+	s.status.DisplayID = disp.ID
+	s.status.Width = disp.Width
+	s.status.Height = disp.Height
+	s.status.FPS = cfg.FPS
+	s.status.BitrateKbps = cfg.BitrateKbps
+	s.status.Profile = cfg.Profile
+	s.status.HostMemMB = winapi.CurrentWorkingSetMB()
+	if s.paused {
+		s.status.Paused = true
+		s.status.Encoder = "已休眠 (0% GPU)"
+		s.status.Warning = ""
+		s.mu.Unlock()
+		s.pushStatus()
+		s.server.notifyStateChanged()
+		return
+	}
+	s.status.Paused = false
+	s.status.Encoder = "启动中..."
+	s.status.Warning = ""
+	isOffice := cfg.Profile != "game"
+
+	pipe := capture.NewVideoPipeline(disp, cfg, func(pkt *rtp.Packet) {
+		var scheduleStaticReplay bool
+		s.mu.Lock()
+		// Drop any trailing RTP packet from a superseded/paused/closed pipeline BEFORE normalizing or writing!
+		if s.closed || s.paused || s.pipeGen != myGen {
+			s.mu.Unlock()
+			return
+		}
+		if s.frameCount == 0 {
+			if len(s.initFramePkts) < 512 {
+				s.initFramePkts = append(s.initFramePkts, pkt.Clone())
+			}
+			if pkt.Marker {
+				s.frameCount = 1
+				s.initFrameDone = true
+				s.lastFrameAt = time.Now()
+				if isOffice {
+					scheduleStaticReplay = true
+				}
+			}
+		} else if pkt.Marker {
+			s.frameCount++
+			s.lastFrameAt = time.Now()
+			if s.frameCount > 1 && s.initFramePkts != nil {
+				s.initFramePkts = nil // no longer latest frame; free cache immediately
+			}
+		}
+		s.mu.Unlock()
+
+		norm := s.videoNorm.Normalize(pkt)
+		s.writeVideoRTP(norm)
+
+		if scheduleStaticReplay {
+			// Safety net for static Office desktops (dup_frames=0): if the desktop doesn't change
+			// within 400ms after initial frame #1, replay frame #1 once so Chromium's newly-bound
+			// decoder is 100% guaranteed to paint the screen immediately!
+			time.AfterFunc(400*time.Millisecond, func() {
+				s.replayInitialFrame(myGen)
+			})
+		}
+	}, func(encLabel, warn string) {
+		s.mu.Lock()
+		if s.pipeGen != myGen {
+			s.mu.Unlock()
+			return
+		}
+		s.status.Encoder = encLabel
+		s.status.Warning = warn
+		s.mu.Unlock()
+		s.pushStatus()
+		s.server.notifyStateChanged()
+	})
+	s.videoPipe = pipe
+	s.mu.Unlock()
+
+	if err := pipe.Start(s.ctx); err != nil {
+		s.mu.Lock()
+		if s.pipeGen == myGen {
+			s.status.Encoder = "启动失败"
+			s.status.Warning = err.Error()
+		}
+		s.mu.Unlock()
+		s.pushStatus()
+	}
+	s.server.notifyStateChanged()
+}
+
+func (s *Session) setAudio(enable bool) {
+	hostCfg := s.server.cfgStore.Get()
+	want := enable && hostCfg.AudioEnabled
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	already := s.audioSubbed
+	s.cfg.Audio = enable
+	s.mu.Unlock()
+
+	if want && !already {
+		s.audioNorm.ResetStream()
+		err := s.server.audio.Subscribe(s.ID, func(pkt *rtp.Packet) {
+			norm := s.audioNorm.Normalize(pkt)
+			_ = s.audioTrk.WriteRTP(norm)
+		})
+		s.mu.Lock()
+		if err == nil {
+			s.audioSubbed = true
+			s.status.AudioActive = true
+		} else {
+			s.status.AudioActive = false
+			s.status.Warning = err.Error()
+		}
+		s.mu.Unlock()
+		s.pushStatus()
+		s.server.notifyStateChanged()
+	} else if !want && already {
+		s.server.audio.Unsubscribe(s.ID)
+		s.mu.Lock()
+		s.audioSubbed = false
+		s.status.AudioActive = false
+		s.mu.Unlock()
+		s.pushStatus()
+		s.server.notifyStateChanged()
+	}
+}
+
+// handleBinaryInput handles zero-JSON 5-byte binary mouse packets for 1000Hz gaming mice.
+func (s *Session) handleBinaryInput(data []byte) {
+	if len(data) < 5 || !s.server.cfgStore.Get().AllowControl {
+		return
+	}
+	switch data[0] {
+	case binOpMouseAbs:
+		ux := binary.BigEndian.Uint16(data[1:3])
+		uy := binary.BigEndian.Uint16(data[3:5])
+		s.mu.Lock()
+		disp := s.display
+		s.mu.Unlock()
+		s.injector.MoveMouseAbsolute(disp, float64(ux)/65535.0, float64(uy)/65535.0)
+	case binOpMouseRel:
+		dx := int32(int16(binary.BigEndian.Uint16(data[1:3])))
+		dy := int32(int16(binary.BigEndian.Uint16(data[3:5])))
+		s.injector.MoveMouseRelative(dx, dy)
+	}
+}
+
+func (s *Session) handleDataMessage(raw []byte) {
+	var msg protocol.ControlMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+
+	allowControl := s.server.cfgStore.Get().AllowControl
+
+	switch msg.Type {
+	case "mouse_move":
+		if allowControl {
+			s.mu.Lock()
+			disp := s.display
+			s.mu.Unlock()
+			s.injector.MoveMouseAbsolute(disp, msg.X, msg.Y)
+		}
+	case "mouse_rel":
+		if allowControl {
+			s.injector.MoveMouseRelative(msg.DX, msg.DY)
+		}
+	case "mouse_btn":
+		if allowControl {
+			s.mu.Lock()
+			disp := s.display
+			s.mu.Unlock()
+			s.injector.MouseButton(disp, msg.Button, msg.Down, msg.HasPos, msg.X, msg.Y)
+		}
+	case "mouse_wheel":
+		if allowControl {
+			s.injector.MouseWheel(msg.DX, msg.DY)
+		}
+	case "key":
+		if allowControl {
+			s.injector.KeyEvent(msg.VK, msg.Scan, msg.Down, msg.Extended)
+		}
+	case "unicode_text":
+		if allowControl && msg.Text != "" {
+			s.injector.SendUnicodeText(msg.Text)
+		}
+	case "combo":
+		if allowControl {
+			s.sendPresetCombo(msg.Text)
+		}
+	case "release_all_keys":
+		s.injector.ReleaseAll()
+	case "clipboard":
+		if msg.Text != "" {
+			_ = s.server.clipSync.ApplyRemote(msg.Text)
+		}
+	case "ping":
+		s.SendControl(protocol.ControlMessage{Type: "pong", TS: msg.TS})
+	case "switch_display":
+		displays, err := s.server.getDisplaysCached(false)
+		if err != nil {
+			return
+		}
+		for _, d := range displays {
+			if d.ID == msg.DisplayID {
+				s.mu.Lock()
+				cfg := s.cfg
+				cfg.DisplayID = d.ID
+				s.mu.Unlock()
+				clampStreamConfig(d, &cfg, capture.DetectCapabilities())
+				s.restartVideo(d, cfg)
+				break
+			}
+		}
+	case "set_stream":
+		s.mu.Lock()
+		cfg := s.cfg
+		disp := s.display
+		wasPaused := s.paused
+		s.mu.Unlock()
+
+		videoChanged := false
+		if msg.FPS > 0 && msg.FPS != cfg.FPS {
+			cfg.FPS = msg.FPS
+			videoChanged = true
+		}
+		if msg.BitrateKbps > 0 && msg.BitrateKbps != cfg.BitrateKbps {
+			cfg.BitrateKbps = msg.BitrateKbps
+			videoChanged = true
+		}
+		if msg.Profile != "" && msg.Profile != cfg.Profile {
+			cfg.Profile = msg.Profile
+			videoChanged = true
+		}
+		if msg.MaxHeight != nil && *msg.MaxHeight >= 0 && *msg.MaxHeight != cfg.MaxHeight {
+			cfg.MaxHeight = *msg.MaxHeight
+			videoChanged = true
+		}
+		if msg.CaptureMode != "" && msg.CaptureMode != cfg.CaptureMode {
+			cfg.CaptureMode = msg.CaptureMode
+			videoChanged = true
+		}
+		if msg.DrawMouse != nil {
+			prevDM := cfg.DrawMouse != nil && *cfg.DrawMouse
+			if *msg.DrawMouse != prevDM {
+				v := *msg.DrawMouse
+				cfg.DrawMouse = &v
+				videoChanged = true
+			}
+		}
+		if msg.Paused != nil && *msg.Paused != wasPaused {
+			s.mu.Lock()
+			s.paused = *msg.Paused
+			s.mu.Unlock()
+			videoChanged = true
+		}
+		if msg.Audio != nil {
+			s.setAudio(*msg.Audio)
+		}
+		if videoChanged {
+			clampStreamConfig(disp, &cfg, capture.DetectCapabilities())
+			s.restartVideo(disp, cfg)
+		}
+	}
+}
+
+func (s *Session) sendPresetCombo(name string) {
+	pressCombo := func(vks ...uint16) {
+		for _, vk := range vks {
+			s.injector.KeyEvent(vk, 0, true, false)
+		}
+		time.Sleep(30 * time.Millisecond)
+		for i := len(vks) - 1; i >= 0; i-- {
+			s.injector.KeyEvent(vks[i], 0, false, false)
+		}
+	}
+	switch name {
+	case "taskmgr": // Ctrl + Shift + Esc
+		pressCombo(0xA2, 0xA0, 0x1B)
+	case "desktop": // Win + D
+		pressCombo(0x5B, 0x44)
+	case "alttab": // Alt + Tab
+		pressCombo(0xA4, 0x09)
+	case "altf4": // Alt + F4
+		pressCombo(0xA4, 0x73)
+	case "winl": // Win + L
+		pressCombo(0x5B, 0x4C)
+	case "winr": // Win + R
+		pressCombo(0x5B, 0x52)
+	}
+}
+
+func (s *Session) SendControl(msg protocol.ControlMessage) {
+	s.mu.Lock()
+	dc := s.controlDC
+	s.mu.Unlock()
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	if b, err := json.Marshal(msg); err == nil {
+		_ = dc.SendText(string(b))
+	}
+}
+
+func (s *Session) pushStatus() {
+	st := s.getStatus()
+	st.HostMemMB = winapi.CurrentWorkingSetMB()
+	displays, _ := s.server.getDisplaysCached(false)
+	hc := capture.DetectCapabilities().ToProtocol()
+	s.SendControl(protocol.ControlMessage{
+		Type:     "status",
+		Status:   &st,
+		Displays: displays,
+		Caps:     &hc,
+	})
+}
+
+func (s *Session) getStatus() protocol.StreamStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status
+}
+
+func (s *Session) Snapshot() SessionSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionSnapshot{
+		ID:          s.ID,
+		RemoteAddr:  s.RemoteAddr,
+		DisplayID:   s.display.ID,
+		DisplayName: s.display.Label,
+		Encoder:     s.status.Encoder,
+		AudioActive: s.status.AudioActive,
+		ConnectedAt: s.ConnectedAt.Unix(),
+	}
+}
+
+func (s *Session) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	pipe := s.videoPipe
+	s.videoPipe = nil
+	s.initFramePkts = nil
+	audioSubbed := s.audioSubbed
+	s.audioSubbed = false
+	s.mu.Unlock()
+
+	s.injector.ReleaseAll()
+	if pipe != nil {
+		pipe.Stop()
+	}
+	if audioSubbed {
+		s.server.audio.Unsubscribe(s.ID)
+	}
+	s.cancel()
+	_ = s.pc.Close()
+	s.server.removeSession(s.ID)
+}

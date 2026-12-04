@@ -1,0 +1,131 @@
+package host
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"airpane/internal/protocol"
+)
+
+// Config holds persisted host settings stored under %APPDATA%\AirPane\host.json.
+type Config struct {
+	Port         int    `json:"port"`
+	DiscoverPort int    `json:"discover_port"`
+	PIN          string `json:"pin"`
+	ReceiveDir   string `json:"receive_dir"`
+	AllowControl bool   `json:"allow_control"`
+	AudioEnabled bool   `json:"audio_enabled"`
+	PreventSleep bool   `json:"prevent_sleep"`
+}
+
+type rawConfigJSON struct {
+	Port         int    `json:"port"`
+	DiscoverPort int    `json:"discover_port"`
+	PIN          string `json:"pin"`
+	ReceiveDir   string `json:"receive_dir"`
+	AllowControl *bool  `json:"allow_control"`
+	AudioEnabled *bool  `json:"audio_enabled"`
+	PreventSleep *bool  `json:"prevent_sleep"`
+}
+
+type ConfigStore struct {
+	mu   sync.RWMutex
+	path string
+	cfg  Config
+}
+
+func defaultConfigPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		dir, _ = os.UserHomeDir()
+	}
+	return filepath.Join(dir, "AirPane", "host.json")
+}
+
+func generatePIN() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(900000))
+	if err != nil {
+		return "246810"
+	}
+	return fmt.Sprintf("%06d", n.Int64()+100000)
+}
+
+func LoadConfigStore(customPath string) *ConfigStore {
+	p := customPath
+	if p == "" {
+		p = defaultConfigPath()
+	}
+	home, _ := os.UserHomeDir()
+	cfg := Config{
+		Port:         protocol.DefaultHTTPPort,
+		DiscoverPort: protocol.DefaultDiscoverPort,
+		PIN:          generatePIN(),
+		ReceiveDir:   filepath.Join(home, "Desktop", "AirPane_Received"),
+		AllowControl: true,
+		AudioEnabled: true,
+		PreventSleep: true,
+	}
+
+	if data, err := os.ReadFile(p); err == nil {
+		var loaded rawConfigJSON
+		if json.Unmarshal(data, &loaded) == nil {
+			if loaded.Port > 0 {
+				cfg.Port = loaded.Port
+			}
+			if loaded.DiscoverPort > 0 {
+				cfg.DiscoverPort = loaded.DiscoverPort
+			}
+			if loaded.PIN != "" {
+				cfg.PIN = loaded.PIN
+			}
+			if loaded.ReceiveDir != "" {
+				cfg.ReceiveDir = loaded.ReceiveDir
+			}
+			if loaded.AllowControl != nil {
+				cfg.AllowControl = *loaded.AllowControl
+			}
+			if loaded.AudioEnabled != nil {
+				cfg.AudioEnabled = *loaded.AudioEnabled
+			}
+			if loaded.PreventSleep != nil {
+				cfg.PreventSleep = *loaded.PreventSleep
+			}
+		}
+	}
+
+	cs := &ConfigStore{path: p, cfg: cfg}
+	_ = cs.Save()
+	return cs
+}
+
+func (s *ConfigStore) Get() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+func (s *ConfigStore) Update(fn func(*Config)) error {
+	s.mu.Lock()
+	fn(&s.cfg)
+	cfgCopy := s.cfg
+	s.mu.Unlock()
+	return s.writeFile(cfgCopy)
+}
+
+func (s *ConfigStore) Save() error {
+	return s.writeFile(s.Get())
+}
+
+func (s *ConfigStore) writeFile(cfg Config) error {
+	_ = os.MkdirAll(filepath.Dir(s.path), 0o755)
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.path, data, 0o600)
+}

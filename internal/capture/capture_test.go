@@ -1,0 +1,484 @@
+//go:build windows
+
+package capture
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/pion/rtp"
+
+	"airpane/internal/protocol"
+)
+
+func TestDetectCapabilities(t *testing.T) {
+	caps := DetectCapabilities()
+	t.Logf("Capabilities: %+v", caps)
+	if caps.FFmpegPath == "" {
+		t.Fatal("ffmpeg not found")
+	}
+	if !caps.HasNVENC {
+		t.Fatal("expected h264_nvenc on RTX 5060")
+	}
+	if !caps.HasHEVC {
+		t.Fatal("expected hevc_nvenc on RTX 5060")
+	}
+	if !caps.HasOpus {
+		t.Fatal("expected libopus")
+	}
+	if !caps.HasDDAGrab {
+		t.Fatal("expected ddagrab")
+	}
+}
+
+func runNVENCRTPTest(t *testing.T, codec, profile, pt string) {
+	t.Helper()
+	caps := DetectCapabilities()
+
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
+	port := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, caps.FFmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60",
+		"-t", "0.5",
+		"-pix_fmt", "nv12",
+		"-c:v", codec,
+		"-preset", "p1",
+		"-tune", "ull",
+		"-zerolatency", "1",
+		"-profile:v", profile,
+		"-bf", "0",
+		"-rc", "cbr",
+		"-b:v", "25000k",
+		"-maxrate", "25000k",
+		"-bufsize", "6250k",
+		"-spatial-aq", "1",
+		"-g", "60",
+		"-forced-idr", "1",
+		"-bsf:v", "dump_extra",
+		"-flush_packets", "1",
+		"-payload_type", pt,
+		"-f", "rtp", fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", port),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	var pktCount, markerCount int
+	_ = udpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+
+	for {
+		n, err := udpConn.Read(buf)
+		if err != nil {
+			break
+		}
+		var pkt rtp.Packet
+		if err := pkt.Unmarshal(buf[:n]); err == nil {
+			pktCount++
+			if pkt.Marker {
+				markerCount++
+			}
+			if markerCount >= 20 {
+				break
+			}
+		}
+	}
+	cancel()
+	<-done
+
+	t.Logf("%s RTP output: %d packets, %d complete video frames", codec, pktCount, markerCount)
+	if pktCount < 20 || markerCount < 10 {
+		t.Fatalf("%s expected >= 20 packets & >= 10 frames, got pkts=%d frames=%d", codec, pktCount, markerCount)
+	}
+}
+
+func TestH264HighNVENCRTP(t *testing.T) {
+	runNVENCRTPTest(t, "h264_nvenc", "high", "96")
+}
+
+func TestHEVCNVENCRTP(t *testing.T) {
+	runNVENCRTPTest(t, "hevc_nvenc", "main", "98")
+}
+
+func TestOfficeVBRHEVCNVENCRTP(t *testing.T) {
+	caps := DetectCapabilities()
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
+	port := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Static 4K desktop frame encoded with Office VBR CQ16 + long GOP
+	cmd := exec.CommandContext(ctx, caps.FFmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=#1e1e1e:s=3840x2160:r=60:d=1",
+		"-pix_fmt", "nv12",
+		"-c:v", "hevc_nvenc",
+		"-preset", "p1", "-tune", "ull", "-zerolatency", "1",
+		"-profile:v", "main", "-bf", "0",
+		"-spatial-aq", "1", "-aq-strength", "10",
+		"-rc", "vbr", "-cq", "16", "-b:v", "0",
+		"-maxrate", "25000k", "-bufsize", "6250k",
+		"-g", "300", "-forced-idr", "1", "-bsf:v", "dump_extra",
+		"-flush_packets", "1", "-payload_type", "98",
+		"-f", "rtp", fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", port),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	var totalBytes, frames int
+	_ = udpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+
+	for {
+		n, err := udpConn.Read(buf)
+		if err != nil {
+			break
+		}
+		var pkt rtp.Packet
+		if pkt.Unmarshal(buf[:n]) == nil {
+			totalBytes += len(pkt.Payload)
+			if pkt.Marker {
+				frames++
+			}
+			if frames >= 30 {
+				break
+			}
+		}
+	}
+	cancel()
+	<-done
+
+	t.Logf("Office 4K VBR CQ16 static desktop: %d frames in only %d bytes (%.2f KB!)", frames, totalBytes, float64(totalBytes)/1024)
+	if frames < 15 {
+		t.Fatalf("expected >= 15 frames, got %d", frames)
+	}
+}
+
+func TestAudioBroadcasterWASAPItoOpusRTP(t *testing.T) {
+	ab := NewAudioBroadcaster()
+	defer ab.Stop()
+
+	var count atomic.Int32
+	if err := ab.Subscribe("test-sess", func(pkt *rtp.Packet) {
+		count.Add(1)
+	}); err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if count.Load() >= 5 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	ab.Unsubscribe("test-sess")
+
+	got := count.Load()
+	t.Logf("Received %d real Opus RTP packets from WASAPI Loopback", got)
+	if got < 5 {
+		t.Fatalf("expected >= 5 Opus RTP packets, got %d", got)
+	}
+
+	// Verify clean teardown and re-subscribe cycle without socket/pipe leaks
+	time.Sleep(150 * time.Millisecond)
+	count.Store(0)
+	if err := ab.Subscribe("test-sess-2", func(pkt *rtp.Packet) {
+		count.Add(1)
+	}); err != nil {
+		t.Fatalf("Re-Subscribe failed: %v", err)
+	}
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		if count.Load() >= 3 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	ab.Unsubscribe("test-sess-2")
+	if count.Load() < 3 {
+		t.Fatalf("re-subscribe expected >= 3 packets, got %d", count.Load())
+	}
+}
+
+func TestMultiGPUCandidateBuilder(t *testing.T) {
+	caps := DetectCapabilities()
+
+	// 1. NVIDIA adapter 0 native -> must use -filter_complex (NOT -f lavfi), zero-DPB flags, draw_mouse=0 default, and 120Hz phase-halving on 60Hz monitor
+	nvDisp := protocol.DisplayInfo{
+		ID: 1, Width: 3840, Height: 2160, RefreshRate: 60, Primary: true,
+		AdapterIdx: 0, OutputIdx: 0, AdapterName: "NVIDIA GeForce RTX 5060",
+	}
+	nvPipe := NewVideoPipeline(nvDisp, protocol.StreamConfig{
+		DisplayID: 1, FPS: 60, BitrateKbps: 25000, Codec: "h265", Profile: "office",
+	}, nil, nil)
+	nvCands := nvPipe.buildCandidates(caps, 50000)
+	if len(nvCands) < 2 {
+		t.Fatalf("expected >= 2 NVIDIA candidates, got %d", len(nvCands))
+	}
+	nvCmd0 := strings.Join(nvCands[0].args, " ")
+	if strings.Contains(nvCmd0, "-f lavfi") {
+		t.Fatalf("candidate 0 must NOT use -f lavfi (ignores -filter_hw_device): %s", nvCmd0)
+	}
+	if !strings.Contains(nvCmd0, "-filter_complex") || !strings.Contains(nvCmd0, "d3d11va=dx:0") ||
+		!strings.Contains(nvCmd0, "dup_frames=0") || !strings.Contains(nvCmd0, "draw_mouse=0") ||
+		!strings.Contains(nvCmd0, "-delay 0 -dpb_size 1 -rc-lookahead 0") || !strings.Contains(nvCmd0, "framerate=120") {
+		t.Fatalf("NVIDIA office zero-latency args unexpected: %s", nvCmd0)
+	}
+
+	// 2. Intel adapter 1 -> must use -filter_complex + d3d11va=dx:1 + cuda=cu:0 + -gpu 0 + bt709!
+	intelDisp := protocol.DisplayInfo{
+		ID: 5, X: 3840, Y: 1080, Width: 1920, Height: 1080,
+		AdapterIdx: 1, OutputIdx: 0, AdapterName: "Intel(R) Graphics",
+	}
+	intelPipe := NewVideoPipeline(intelDisp, protocol.StreamConfig{
+		DisplayID: 5, FPS: 60, BitrateKbps: 25000, Codec: "h265", Profile: "office",
+	}, nil, nil)
+	intelCands := intelPipe.buildCandidates(caps, 50000)
+	intelCmd0 := strings.Join(intelCands[0].args, " ")
+	if strings.Contains(intelCmd0, "-f lavfi") {
+		t.Fatalf("Intel candidate 0 must NOT use -f lavfi: %s", intelCmd0)
+	}
+	if !strings.Contains(intelCmd0, "d3d11va=dx:1") || !strings.Contains(intelCmd0, "cuda=cu:0") ||
+		!strings.Contains(intelCmd0, "-gpu 0") || !strings.Contains(intelCmd0, "out_color_matrix=bt709") {
+		t.Fatalf("Intel cross-GPU NVENC args missing required CUDA/BT709 flags: %s", intelCmd0)
+	}
+	t.Logf("NVIDIA cand0: %s\nIntel cand0: %s", nvCands[0].label, intelCands[0].label)
+}
+
+func TestHEVCRTPPayloadRFC7798(t *testing.T) {
+	caps := DetectCapabilities()
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	port := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, caps.FFmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+		"-t", "0.3",
+		"-pix_fmt", "nv12",
+		"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
+		"-profile:v", "main", "-bf", "0", "-g", "30", "-forced-idr", "1",
+		"-bsf:v", "dump_extra", "-flush_packets", "1", "-payload_type", "98",
+		"-f", "rtp", fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", port),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+
+	_ = udpConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+	var sawVPS, sawSPS, sawPPS, sawIDR bool
+	var nalLog []int
+	recordHEVCNAL := func(nt int) {
+		if len(nalLog) < 20 {
+			nalLog = append(nalLog, nt)
+		}
+		switch nt {
+		case 32:
+			sawVPS = true
+		case 33:
+			sawSPS = true
+		case 34:
+			sawPPS = true
+		case 19, 20:
+			sawIDR = true
+		}
+	}
+	for i := 0; i < 120; i++ {
+		n, err := udpConn.Read(buf)
+		if err != nil {
+			break
+		}
+		var pkt rtp.Packet
+		if pkt.Unmarshal(buf[:n]) == nil && len(pkt.Payload) >= 3 {
+			nalType := int((pkt.Payload[0] >> 1) & 0x3F)
+			switch nalType {
+			case 48: // RFC 7798 Aggregation Packet (AP): 2-byte PayloadHdr + [2-byte NALU size + NALU]...
+				off := 2
+				for off+2 < len(pkt.Payload) {
+					sz := int(pkt.Payload[off])<<8 | int(pkt.Payload[off+1])
+					off += 2
+					if sz <= 0 || off+sz > len(pkt.Payload) {
+						break
+					}
+					innerNT := int((pkt.Payload[off] >> 1) & 0x3F)
+					recordHEVCNAL(innerNT)
+					off += sz
+				}
+			case 49: // RFC 7798 Fragmentation Unit (FU): 2-byte PayloadHdr + 1-byte FU header (lower 6 bits = FuType)
+				fuType := int(pkt.Payload[2] & 0x3F)
+				recordHEVCNAL(fuType)
+			default:
+				recordHEVCNAL(nalType)
+			}
+		}
+		if sawVPS && sawSPS && sawPPS && sawIDR {
+			break
+		}
+	}
+	cancel()
+	<-done
+	t.Logf("HEVC RFC7798 NALs: VPS=%v SPS=%v PPS=%v IDR=%v (first NALs=%v)", sawVPS, sawSPS, sawPPS, sawIDR, nalLog)
+	if !sawVPS || !sawSPS || !sawPPS || !sawIDR {
+		t.Fatalf("CRITICAL: missing HEVC in-band parameter sets or IDR in RTP stream! first NALs=%v", nalLog)
+	}
+}
+
+func TestIntelQSVAndHardwareLimits(t *testing.T) {
+	// 1. Verify simulated Intel-only UHD 730 host (i5-12400, NO NVIDIA GPU!) selects QSV + DXGI, NOT NVENC/GDI!
+	intelCaps := Capabilities{
+		FFmpegPath: FindFFmpeg(),
+		HasDDAGrab: true,
+		HasQSV:     true,
+		HasQSVHEVC: true,
+		HasHEVC:    true,
+		HasX264:    true,
+		HasOpus:    true,
+	}
+	if got := intelCaps.ToProtocol(); got.Backend != "qsv" || !got.HasHardwareEnc || !got.HasHEVC {
+		t.Fatalf("unexpected Intel capabilities DTO: %+v", got)
+	}
+
+	disp60 := protocol.DisplayInfo{
+		ID: 1, Width: 1920, Height: 1080, RefreshRate: 60, Primary: true,
+		AdapterIdx: 0, OutputIdx: 0, AdapterName: "Intel(R) UHD Graphics 730",
+	}
+	// Requesting impossible 90 FPS on a 60Hz monitor must be clamped to 60 FPS and pick hevc_qsv!
+	pipe := NewVideoPipeline(disp60, protocol.StreamConfig{
+		DisplayID: 1, FPS: 90, BitrateKbps: 100000, Codec: "h265", Profile: "office",
+	}, nil, nil)
+	cands := pipe.buildCandidates(intelCaps, 50000)
+	if len(cands) < 1 {
+		t.Fatal("expected QSV candidates")
+	}
+	cmd0 := strings.Join(cands[0].args, " ")
+	if !strings.Contains(cmd0, "hevc_qsv") || strings.Contains(cmd0, "nvenc") {
+		t.Fatalf("Intel-only host must pick hevc_qsv without nvenc: %s", cmd0)
+	}
+	if strings.Contains(cmd0, "framerate=90") || strings.Contains(cmd0, "-maxrate 100000k") {
+		t.Fatalf("expected 90fps/100M to be clamped for 60Hz QSV host: %s", cmd0)
+	}
+	t.Logf("Intel UHD 730 cand0: %s", cands[0].label)
+
+	// 2. Verify EffectiveLimits matrix across GPUs & monitor refresh rates
+	nvCaps := Capabilities{HasNVENC: true, HasNVENCHEVC: true, HasHEVC: true}
+	swCaps := Capabilities{HasX264: true}
+
+	if fps, br := intelCaps.EffectiveLimits(protocol.DisplayInfo{Width: 1920, Height: 1080, RefreshRate: 60}); fps != 60 || br != 50000 {
+		t.Fatalf("Intel 1080p@60Hz got (%d,%d), want (60,50000)", fps, br)
+	}
+	if fps, br := intelCaps.EffectiveLimits(protocol.DisplayInfo{Width: 1920, Height: 1080, RefreshRate: 100}); fps != 100 || br != 50000 {
+		t.Fatalf("Intel 1080p@100Hz got (%d,%d), want (100,50000)", fps, br)
+	}
+	if fps, _ := intelCaps.EffectiveLimits(protocol.DisplayInfo{Width: 3840, Height: 2160, RefreshRate: 120}); fps != 60 {
+		t.Fatalf("Intel 4K@120Hz should cap to 60fps, got %d", fps)
+	}
+	if fps, br := nvCaps.EffectiveLimits(protocol.DisplayInfo{Width: 1920, Height: 1080, RefreshRate: 144}); fps != 144 || br != 100000 {
+		t.Fatalf("NVENC 1080p@144Hz got (%d,%d), want (144,100000)", fps, br)
+	}
+	if fps, br := swCaps.EffectiveLimits(protocol.DisplayInfo{Width: 3840, Height: 2160, RefreshRate: 60}); fps != 30 || br != 20000 {
+		t.Fatalf("x264 4K@60Hz got (%d,%d), want (30,20000)", fps, br)
+	}
+
+	// 3. Real Intel QSV HEVC + passthrough + dump_extra RTP test on this machine's Intel iGPU
+	if intelCaps.FFmpegPath != "" && probeHardwareEncoder(intelCaps.FFmpegPath, "hevc_qsv") {
+		udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer udpConn.Close()
+		port := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, intelCaps.FFmpegPath,
+			"-hide_banner", "-loglevel", "error",
+			"-fflags", "nobuffer", "-flags", "low_delay",
+			"-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60",
+			"-frames:v", "15",
+			"-pix_fmt", "nv12",
+			"-fps_mode", "passthrough",
+			"-c:v", "hevc_qsv", "-preset", "veryfast", "-scenario", "displayremoting",
+			"-async_depth", "1", "-low_delay_brc", "1", "-bf", "0", "-refs", "1",
+			"-profile:v", "main", "-g", "300", "-forced_idr", "1",
+			"-global_quality", "20", "-maxrate", "25000k", "-bufsize", "4000k",
+			"-bsf:v", "dump_extra", "-max_delay", "0", "-flush_packets", "1",
+			"-payload_type", "98", "-f", "rtp", fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", port),
+		)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+
+		_ = udpConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		buf := make([]byte, 2048)
+		var pkts, frames int
+		for {
+			n, err := udpConn.Read(buf)
+			if err != nil {
+				break
+			}
+			var pkt rtp.Packet
+			if pkt.Unmarshal(buf[:n]) == nil {
+				pkts++
+				if pkt.Marker {
+					frames++
+				}
+				if frames >= 10 {
+					break
+				}
+			}
+		}
+		cancel()
+		<-done
+		t.Logf("Real Intel QSV HEVC passthrough RTP: %d packets, %d frames", pkts, frames)
+		if frames < 5 {
+			t.Fatalf("expected >= 5 QSV HEVC RTP frames, got %d", frames)
+		}
+	}
+}
