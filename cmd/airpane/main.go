@@ -24,7 +24,6 @@ import (
 
 func main() {
 	winapi.EnablePerMonitorDPI()
-	updater.CleanupOldBinary()
 
 	// Unified multi-role flags (single AirPane.exe powers daemon, Hub UI, remote session, and dual-pane files!)
 	hubURL := flag.String("hub", "", "内部参数：启动一体化主工作台子窗口")
@@ -32,6 +31,7 @@ func main() {
 	filesMode := flag.Bool("files", false, "以双栏高速文件传输窗口启动")
 	headless := flag.Bool("headless", false, "无界面纯命令行被控常驻模式")
 	tray := flag.Bool("tray", false, "开机静默隐入系统托盘（0 WebView2 内存常驻）")
+	waitPID := flag.Int("wait-pid", 0, "内部参数：更新重启时等待旧进程退出后再接管")
 
 	// Host daemon overrides
 	port := flag.Int("port", 0, "覆盖本机被控监听端口 (默认 9477)")
@@ -51,6 +51,12 @@ func main() {
 	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
 
 	flag.Parse()
+
+	if *waitPID > 0 {
+		winapi.WaitForProcessExit(*waitPID, 8*time.Second)
+		time.Sleep(250 * time.Millisecond)
+	}
+	updater.CleanupOldBinary()
 
 	// Role 1: Ephemeral Unified Hub Window (exits completely on close -> 100% WebView2 RAM reclaimed!)
 	if *hubURL != "" {

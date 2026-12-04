@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -85,15 +84,16 @@ func TestCheckMockReleasesAndVerifyPE(t *testing.T) {
 	}
 }
 
-func TestBuildRelaunchScriptWaitsForOldPID(t *testing.T) {
-	ps := buildRelaunchScript(`C:\Users\O'Brien\AirPane.exe`, 4242)
-	if !strings.Contains(ps, "Get-Process -Id 4242") {
-		t.Fatalf("expected PID wait in relaunch script, got: %s", ps)
+func TestBuildRelaunchCommandPassesWaitPID(t *testing.T) {
+	name, args := buildRelaunchCommand(`C:\Users\O'Brien\AirPane.exe`, 4242)
+	if name != `C:\Users\O'Brien\AirPane.exe` {
+		t.Fatalf("unexpected exe name: %q", name)
 	}
-	if !strings.Contains(ps, `C:\Users\O''Brien\AirPane.exe`) {
-		t.Fatalf("expected single-quote escaping in relaunch script, got: %s", ps)
+	if len(args) != 2 || args[0] != "--wait-pid" || args[1] != "4242" {
+		t.Fatalf("expected [--wait-pid 4242], got %v", args)
 	}
-	if !strings.Contains(ps, "Start-Process -FilePath") {
-		t.Fatalf("expected Start-Process in relaunch script, got: %s", ps)
+	_, noArgs := buildRelaunchCommand(`C:\AirPane.exe`, 0)
+	if len(noArgs) != 0 {
+		t.Fatalf("expected no args for pid=0, got %v", noArgs)
 	}
 }

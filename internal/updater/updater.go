@@ -497,30 +497,18 @@ func verifyPEAndHash(filePath, expectedSHA string, actualSum []byte) error {
 	return nil
 }
 
-func buildRelaunchScript(exePath string, oldPID int) string {
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-	waitOld := ""
+func buildRelaunchCommand(exePath string, oldPID int) (string, []string) {
 	if oldPID > 0 {
-		waitOld = fmt.Sprintf(
-			`$deadline = (Get-Date).AddSeconds(6); `+
-				`while ((Get-Date) -lt $deadline) { `+
-				`if (-not (Get-Process -Id %d -ErrorAction SilentlyContinue)) { break } `+
-				`Start-Sleep -Milliseconds 150 `+
-				`}; `,
-			oldPID,
-		)
+		return exePath, []string{"--wait-pid", strconv.Itoa(oldPID)}
 	}
-	return fmt.Sprintf(
-		`%sStart-Sleep -Milliseconds 250; Start-Process -FilePath '%s' -WorkingDirectory '%s'`,
-		waitOld, esc(exePath), esc(filepath.Dir(exePath)),
-	)
+	return exePath, nil
 }
 
 func spawnDetachedRelaunch(exePath string, oldPID int) error {
-	ps := buildRelaunchScript(exePath, oldPID)
-	encoded := winapi.EncodePowerShellUTF16Base64(ps)
-	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
-	// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000 | 0x00000200 | 0x00000008}
+	name, args := buildRelaunchCommand(exePath, oldPID)
+	cmd := exec.Command(name, args...)
+	cmd.Dir = filepath.Dir(exePath)
+	// CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS (spawned outside daemon's Job Object)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200 | 0x00000008}
 	return cmd.Start()
 }

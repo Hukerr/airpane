@@ -275,6 +275,31 @@ func IsProcessAlive(pid int) bool {
 	return r != 0 && code == stillActiveExitCode
 }
 
+// WaitForProcessExit blocks until the process with the given PID terminates or timeout elapses.
+// Used during pure-Go self-update handoff so the new AirPane.exe starts cleanly after the old
+// instance releases its singleton mutex and listening ports.
+func WaitForProcessExit(pid int, timeout time.Duration) {
+	if pid <= 0 {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err == nil && h != 0 {
+		defer windows.CloseHandle(h)
+		_, _ = windows.WaitForSingleObject(h, uint32(timeout.Milliseconds()))
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !IsProcessAlive(pid) {
+			return
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+}
+
 // RemoveDirWithRetry removes a directory with retries so Edge WebView2 child processes have time
 // to release profile file locks after window teardown, preventing %TEMP%\AirPane disk bloat.
 func RemoveDirWithRetry(dir string, attempts int, delay time.Duration) {

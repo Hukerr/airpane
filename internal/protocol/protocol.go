@@ -1,7 +1,7 @@
 package protocol
 
 const (
-	Version              = "0.3.0-beta"
+	Version              = "0.3.1-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
