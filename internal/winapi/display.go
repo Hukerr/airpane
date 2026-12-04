@@ -201,6 +201,50 @@ func enumDXGIOutputs() map[string]dxgiMapping {
 	return res
 }
 
+// EnumAllDXGIAdapterNames enumerates all DXGI hardware/render adapters on the machine,
+// including discrete GPUs (such as NVIDIA Optimus dGPUs) that have no monitor directly attached.
+func EnumAllDXGIAdapterNames() []string {
+	var names []string
+	if procCreateDXGIFactory1.Find() != nil {
+		return names
+	}
+	var factory uintptr
+	hr, _, _ := procCreateDXGIFactory1.Call(
+		uintptr(unsafe.Pointer(&iidIDXGIFactory1)),
+		uintptr(unsafe.Pointer(&factory)),
+	)
+	if hr != 0 || factory == 0 {
+		return names
+	}
+	defer comRelease(factory)
+
+	for adapterIdx := 0; adapterIdx < 16; adapterIdx++ {
+		var adapter uintptr
+		hr, _, _ := syscall.SyscallN(
+			comVTableMethod(factory, 12), // IDXGIFactory1::EnumAdapters1
+			factory,
+			uintptr(adapterIdx),
+			uintptr(unsafe.Pointer(&adapter)),
+		)
+		if uint32(hr) == dxgiErrorNotFound || hr != 0 || adapter == 0 {
+			break
+		}
+		var aDesc dxgiAdapterDesc1
+		hrDesc, _, _ := syscall.SyscallN(
+			comVTableMethod(adapter, 10), // IDXGIAdapter1::GetDesc1
+			adapter,
+			uintptr(unsafe.Pointer(&aDesc)),
+		)
+		if hrDesc == 0 {
+			if n := windows.UTF16ToString(aDesc.Description[:]); n != "" {
+				names = append(names, n)
+			}
+		}
+		comRelease(adapter)
+	}
+	return names
+}
+
 var (
 	enumDispMu     sync.Mutex
 	enumDispOnce   sync.Once
@@ -238,7 +282,7 @@ func enumDisplayMonitorProc(hMonitor uintptr, hdc uintptr, lprc uintptr, dwData 
 			w = int(dm.DmPelsWidth)
 			h = int(dm.DmPelsHeight)
 		}
-		if dm.DmDisplayFrequency > 0 {
+		if dm.DmDisplayFrequency >= 24 {
 			refresh = int(dm.DmDisplayFrequency)
 		}
 	}

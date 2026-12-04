@@ -4,6 +4,9 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,14 +77,16 @@ type daemonController struct {
 	upd        *updater.Manager
 	childJob   *winapi.ProcessJob
 	hubAPIBase string
+	hubToken   string
 	quitCh     chan struct{}
 	quitOnce   sync.Once
 	httpCli    *http.Client
 	pingCli    *http.Client
 
-	hubMu  sync.Mutex
-	hubCmd *exec.Cmd
-	hubPID int
+	hubLaunchMu sync.Mutex
+	hubMu       sync.Mutex
+	hubCmd      *exec.Cmd
+	hubPID      int
 
 	launchMu   sync.Mutex // serializes session & files spawns to prevent duplicate race clicks
 	sessMu     sync.Mutex
@@ -91,17 +96,63 @@ type daemonController struct {
 }
 
 func normalizeHostAddr(raw string) string {
-	a := strings.TrimSpace(raw)
-	a = strings.TrimPrefix(a, "http://")
-	a = strings.TrimPrefix(a, "https://")
-	a = strings.TrimRight(a, "/")
-	if a == "" {
-		return ""
+	return protocol.NormalizeHostAddr(raw)
+}
+
+func generateHubToken() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return uuid.NewString()
 	}
-	if !strings.Contains(a, ":") {
-		a = fmt.Sprintf("%s:%d", a, protocol.DefaultHTTPPort)
+	return hex.EncodeToString(b[:])
+}
+
+type daemonIPCInfo struct {
+	URL   string `json:"url"`
+	Token string `json:"token"`
+	PID   int    `json:"pid"`
+}
+
+func daemonIPCFilePath() string {
+	return filepath.Join(os.TempDir(), "AirPane", "daemon.ipc")
+}
+
+func writeDaemonIPCInfo(info daemonIPCInfo) {
+	p := daemonIPCFilePath()
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	if b, err := json.Marshal(info); err == nil {
+		tmp := p + ".tmp"
+		if os.WriteFile(tmp, b, 0o600) == nil {
+			_ = os.Rename(tmp, p)
+		}
 	}
-	return strings.ToLower(a)
+}
+
+// WakeExistingDaemon wakes an already-running AirPane daemon's Hub window using the authenticated
+// loopback IPC file (works reliably even when TCP port 9477 had a conflict!).
+func WakeExistingDaemon() bool {
+	b, err := os.ReadFile(daemonIPCFilePath())
+	if err != nil {
+		return false
+	}
+	var info daemonIPCInfo
+	if json.Unmarshal(b, &info) != nil || info.URL == "" || !winapi.IsProcessAlive(info.PID) {
+		return false
+	}
+	req, err := http.NewRequest(http.MethodPost, info.URL+"/api/hub/wake", nil)
+	if err != nil {
+		return false
+	}
+	if info.Token != "" {
+		req.Header.Set("X-AirPane-Hub-Token", info.Token)
+	}
+	cli := &http.Client{Timeout: 800 * time.Millisecond, Transport: winapi.NewDirectLANTransport()}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func sessionWindowKey(addr string, popout bool, dispID int) string {
@@ -173,30 +224,38 @@ func (d *daemonController) triggerQuit() {
 }
 
 func (d *daemonController) openOrFocusHub() {
+	// Serialize Hub open/focus so tray double-clicks or concurrent wakes NEVER spawn 2 Hub windows on wv2-hub!
+	d.hubLaunchMu.Lock()
+	defer d.hubLaunchMu.Unlock()
+
 	d.hubMu.Lock()
-	if d.hubCmd != nil && d.hubPID != 0 {
-		pid := d.hubPID
-		d.hubMu.Unlock()
-		if winapi.FocusWindowByPID(pid) {
+	existingPID := d.hubPID
+	d.hubMu.Unlock()
+
+	if existingPID != 0 && winapi.IsProcessAlive(existingPID) {
+		if focusPIDWithRetry(existingPID) {
 			return
 		}
-		d.hubMu.Lock()
+		// Still alive (e.g. WebView2 still initializing its HWND) — do NOT spawn a duplicate!
+		if winapi.IsProcessAlive(existingPID) {
+			return
+		}
 	}
 
 	exe, err := os.Executable()
 	if err != nil {
-		d.hubMu.Unlock()
 		return
 	}
 	cmd := exec.Command(exe, "--hub", d.hubAPIBase)
+	cmd.Env = append(os.Environ(), "AIRPANE_HUB_TOKEN="+d.hubToken)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
-		d.hubMu.Unlock()
 		return
 	}
 	if d.childJob != nil {
 		d.childJob.AssignPID(cmd.Process.Pid)
 	}
+	d.hubMu.Lock()
 	d.hubCmd = cmd
 	d.hubPID = cmd.Process.Pid
 	d.hubMu.Unlock()
@@ -214,6 +273,51 @@ func (d *daemonController) openOrFocusHub() {
 		debug.FreeOSMemory()
 		winapi.TrimWorkingSet()
 	}()
+}
+
+// gracefulCloseAllChildren sends WM_CLOSE to all running Hub/Session/Files windows and waits briefly
+// before daemon exit/update so WebView2 releases profile locks and active transfers clean up cleanly.
+func (d *daemonController) gracefulCloseAllChildren() {
+	var pids []int
+	d.hubMu.Lock()
+	if d.hubPID > 0 {
+		pids = append(pids, d.hubPID)
+	}
+	d.hubMu.Unlock()
+
+	d.sessMu.Lock()
+	for _, s := range d.outgoing {
+		if s.PID > 0 {
+			pids = append(pids, s.PID)
+		}
+	}
+	for _, f := range d.filesProcs {
+		if f.PID > 0 {
+			pids = append(pids, f.PID)
+		}
+	}
+	d.sessMu.Unlock()
+
+	for _, pid := range pids {
+		winapi.CloseWindowByPID(pid)
+	}
+	if len(pids) == 0 {
+		return
+	}
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		anyAlive := false
+		for _, pid := range pids {
+			if winapi.IsProcessAlive(pid) {
+				anyAlive = true
+				break
+			}
+		}
+		if !anyAlive {
+			return
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
 }
 
 func (d *daemonController) listOutgoing() []OutgoingSession {
@@ -310,7 +414,6 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 	args := []string{
 		"--session",
 		"--host", addr,
-		"--pin", req.PIN,
 		"--display", strconv.Itoa(dispID),
 		"--name", alias,
 	}
@@ -334,6 +437,8 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 	}
 
 	cmd := exec.Command(exe, args...)
+	// Pass PIN and Hub token via env vars (not CLI args) so other local processes cannot inspect them!
+	cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+req.PIN, "AIRPANE_HUB_TOKEN="+d.hubToken)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return OutgoingSession{}, false, err
@@ -403,13 +508,13 @@ func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool
 	args := []string{
 		"--files",
 		"--host", normAddr,
-		"--pin", pin,
 		"--name", alias,
 	}
 	if remoteDir != "" {
 		args = append(args, "--dir", remoteDir)
 	}
 	cmd := exec.Command(exe, args...)
+	cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+pin)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return false, err
@@ -456,6 +561,8 @@ func (d *daemonController) focusSession(id string) bool {
 func (d *daemonController) closeSession(id string) {
 	d.sessMu.Lock()
 	cmd := d.sessCmds[id]
+	delete(d.outgoing, id)
+	delete(d.sessCmds, id)
 	d.sessMu.Unlock()
 	gracefulCloseProcess(cmd)
 }
@@ -464,12 +571,18 @@ func (d *daemonController) closeSessionsByAddr(addr string) {
 	norm := normalizeHostAddr(addr)
 	d.sessMu.Lock()
 	var cmds []*exec.Cmd
+	var ids []string
 	for id, s := range d.outgoing {
 		if norm == "" || strings.EqualFold(normalizeHostAddr(s.Addr), norm) {
+			ids = append(ids, id)
 			if c := d.sessCmds[id]; c != nil {
 				cmds = append(cmds, c)
 			}
 		}
+	}
+	for _, id := range ids {
+		delete(d.outgoing, id)
+		delete(d.sessCmds, id)
 	}
 	d.sessMu.Unlock()
 	for _, c := range cmds {
@@ -480,13 +593,16 @@ func (d *daemonController) closeSessionsByAddr(addr string) {
 func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, checkAuth bool) ProbeResult {
 	addr := normalizeHostAddr(rawAddr)
 	if addr == "" {
-		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "请输入有效的 IP:端口 地址"}
+		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "请输入有效的 IP:端口 地址（例如 192.168.1.10:9477）"}
 	}
 	base := "http://" + addr
 
 	// Step 1: Fast unauthenticated /api/ping for reachability & RTT
 	t0 := time.Now()
-	pReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/ping", nil)
+	pReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/ping", nil)
+	if err != nil {
+		return ProbeResult{Online: false, Error: err.Error(), ErrorCode: "invalid", ErrorHint: "请输入有效的 IP:端口 地址"}
+	}
 	cli := d.httpCli
 	if !checkAuth {
 		cli = d.pingCli
@@ -519,14 +635,21 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 		RTTMs:    rttMs,
 		Hostname: pingData.Hostname,
 		Version:  pingData.Version,
+		AuthOK:   !pingData.PINReq,
 		NeedPIN:  pingData.PINReq && pin == "",
 	}
-	if !checkAuth {
+	if !checkAuth && pingData.PINReq {
 		return res
 	}
 
-	// Step 2: Authenticated /api/info
-	iReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/info", nil)
+	// Step 2: Authenticated /api/info (also run when host requires no PIN so hardware info & preview work immediately!)
+	iReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/info", nil)
+	if err != nil {
+		res.Error = err.Error()
+		res.ErrorCode = "invalid"
+		res.ErrorHint = "地址格式无效"
+		return res
+	}
 	if pin != "" {
 		iReq.Header.Set("X-AirPane-PIN", pin)
 	}
@@ -540,6 +663,17 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 	}
 	defer iResp.Body.Close()
 
+	if iResp.StatusCode == http.StatusTooManyRequests {
+		msgBytes, _ := io.ReadAll(io.LimitReader(iResp.Body, 256))
+		res.AuthOK = false
+		res.NeedPIN = true
+		res.ErrorCode = "rate_limited"
+		res.ErrorHint = strings.TrimSpace(string(msgBytes))
+		if res.ErrorHint == "" {
+			res.ErrorHint = "PIN 错误次数过多，请稍后再试"
+		}
+		return res
+	}
 	if iResp.StatusCode == http.StatusUnauthorized {
 		res.AuthOK = false
 		res.NeedPIN = true
@@ -605,6 +739,11 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 
 // RunDaemon starts the unified single-app AirPane pure-Go resident daemon (zero WebView2 when in tray).
 func RunDaemon(srv *host.Server, startInTray bool) error {
+	return RunDaemonEx(srv, startInTray, nil)
+}
+
+// RunDaemonEx starts the resident daemon and preserves relaunchArgs across in-app self-updates.
+func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -619,14 +758,19 @@ func RunDaemon(srv *host.Server, startInTray bool) error {
 	}
 
 	// Clean up any orphaned wv2-sess-* / wv2-files-* temp folders left over from past crashes/kills
-	go winapi.CleanupStaleWebViewDirs(filepath.Join(os.TempDir(), "AirPane"))
+	wv2Base := filepath.Join(os.TempDir(), "AirPane")
+	go winapi.CleanupStaleWebViewDirs(wv2Base)
+
+	upd := updater.NewManager()
+	upd.SetRelaunchArgs(relaunchArgs)
 
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
 		srv:        srv,
 		devices:    LoadDeviceStore(),
-		upd:        updater.NewManager(),
+		upd:        upd,
 		childJob:   job,
+		hubToken:   generateHubToken(),
 		quitCh:     make(chan struct{}),
 		httpCli:    &http.Client{Timeout: 4500 * time.Millisecond, Transport: lanTr},
 		pingCli:    &http.Client{Timeout: 1800 * time.Millisecond, Transport: lanTr},
@@ -634,18 +778,36 @@ func RunDaemon(srv *host.Server, startInTray bool) error {
 		sessCmds:   make(map[string]*exec.Cmd),
 		filesProcs: make(map[string]*filesWindowEntry),
 	}
+	defer ctrl.gracefulCloseAllChildren()
 
-	// Loopback-only Hub IPC HTTP server
+	// Loopback-only Hub IPC HTTP server (protected by per-run random X-AirPane-Hub-Token)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	ctrl.hubAPIBase = fmt.Sprintf("http://%s", ln.Addr().String())
+	writeDaemonIPCInfo(daemonIPCInfo{URL: ctrl.hubAPIBase, Token: ctrl.hubToken, PID: os.Getpid()})
+	defer os.Remove(daemonIPCFilePath())
+
 	hubMux := http.NewServeMux()
 	ctrl.registerAPI(hubMux)
-	ipcSrv := &http.Server{Handler: hubMux, ReadHeaderTimeout: 10 * time.Second}
+	ipcSrv := &http.Server{Handler: ctrl.wrapIPC(hubMux), ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = ipcSrv.Serve(ln) }()
 	defer ipcSrv.Close()
+
+	// Periodically reap orphaned WebView2 temp directories during 24/7 uptime
+	go func() {
+		tk := time.NewTicker(10 * time.Minute)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctrl.quitCh:
+				return
+			case <-tk.C:
+				winapi.CleanupStaleWebViewDirs(wv2Base)
+			}
+		}
+	}()
 
 	// Duplicate AirPane.exe launch pokes host /api/local/show-panel -> opens/focuses unified Hub!
 	srv.SetOnShowPanel(ctrl.openOrFocusHub)
@@ -695,30 +857,96 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (d *daemonController) wrapIPC(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				http.Error(w, "internal daemon error", http.StatusInternalServerError)
+			}
+		}()
+		if d.hubToken != "" {
+			got := r.Header.Get("X-AirPane-Hub-Token")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(d.hubToken)) != 1 {
+				http.Error(w, "unauthorized ipc request", http.StatusForbidden)
+				return
+			}
+		}
+		// Require POST for all mutating endpoints (except explicit read-only GET routes)
+		switch r.URL.Path {
+		case "/api/hub/state", "/api/hub/thumbnail", "/api/hub/update/status", "/api/hub/prefs":
+		default:
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (d *daemonController) registerAPI(mux *http.ServeMux) {
+	mux.HandleFunc("/api/hub/wake", func(w http.ResponseWriter, r *http.Request) {
+		go d.openOrFocusHub()
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/hub/prefs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			writeJSON(w, map[string]any{"ok": true, "prefs": protocol.LoadUIPrefs()})
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var patch map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		prefs, err := protocol.PatchUIPrefs(patch)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "prefs": prefs})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "prefs": prefs})
+	})
+
 	mux.HandleFunc("/api/hub/state", func(w http.ResponseWriter, r *http.Request) {
 		force := r.URL.Query().Get("refresh") == "1"
 		writeJSON(w, map[string]any{
-			"host":     d.srv.Snapshot(force),
-			"devices":  d.devices.List(),
-			"outgoing": d.listOutgoing(),
+			"host":            d.srv.Snapshot(force),
+			"devices":         d.devices.List(),
+			"outgoing":        d.listOutgoing(),
+			"prefs":           protocol.LoadUIPrefs(),
+			"current_version": protocol.Version,
 		})
 	})
 
 	mux.HandleFunc("/api/hub/discover", func(w http.ResponseWriter, r *http.Request) {
 		snap := d.srv.Snapshot(false)
+		selfIPs := make(map[string]bool)
+		if snap.LANIP != "" {
+			selfIPs[snap.LANIP] = true
+		}
+		for _, ip := range snap.LANIPs {
+			selfIPs[ip] = true
+		}
+
 		found := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 900*time.Millisecond)
 		live := make([]protocol.DiscoveryPacket, 0, len(found))
 		now := time.Now().Unix()
 		matchedSavedIDs := make(map[string]bool)
 
 		for _, h := range found {
-			// Exclude THIS PC from remote peer list (this PC is shown under "本机被控")
-			if strings.EqualFold(h.Hostname, snap.Hostname) && h.Port == snap.Port {
-				continue
-			}
-			if h.MAC != "" && snap.LANMAC != "" && strings.EqualFold(h.MAC, snap.LANMAC) && h.Port == snap.Port {
-				continue
+			// Exclude THIS PC by exact MAC or local NIC IP membership (never hide another PC with same hostname!)
+			if h.Port == snap.Port {
+				if h.MAC != "" && snap.LANMAC != "" && strings.EqualFold(h.MAC, snap.LANMAC) {
+					continue
+				}
+				if h.IP != "" && selfIPs[h.IP] {
+					continue
+				}
 			}
 			live = append(live, h)
 			// Refresh known saved device metadata if already saved
@@ -763,6 +991,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() { _ = recover() }()
 				res := d.probeHost(r.Context(), sv.Addr, sv.PIN, sv.PIN != "")
 				pMu.Lock()
 				probes[sv.ID] = res
@@ -794,19 +1023,20 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/thumbnail", func(w http.ResponseWriter, r *http.Request) {
-		addr := strings.TrimSpace(r.URL.Query().Get("addr"))
+		addr := normalizeHostAddr(r.URL.Query().Get("addr"))
 		pin := r.URL.Query().Get("pin")
 		disp := r.URL.Query().Get("display")
 		force := r.URL.Query().Get("force")
 		if addr == "" {
-			http.Error(w, "missing addr", http.StatusBadRequest)
+			http.Error(w, "invalid addr", http.StatusBadRequest)
 			return
 		}
-		if !strings.Contains(addr, ":") {
-			addr = fmt.Sprintf("%s:%d", addr, protocol.DefaultHTTPPort)
-		}
 		u := fmt.Sprintf("http://%s/api/thumbnail?display=%s&force=%s", addr, url.QueryEscape(disp), url.QueryEscape(force))
-		req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
+		if err != nil {
+			http.Error(w, "invalid thumbnail url", http.StatusBadRequest)
+			return
+		}
 		if pin != "" {
 			req.Header.Set("X-AirPane-PIN", pin)
 		}
@@ -844,7 +1074,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			return
 		}
 		if req.ID != "" {
-			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite); ok {
+			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount); ok {
 				writeJSON(w, map[string]any{"ok": true, "device": updated, "devices": d.devices.List()})
 				return
 			}
@@ -981,10 +1211,16 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/host/privacy", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Enabled bool `json:"enabled"`
+			Enabled     bool `json:"enabled"`
+			DurationSec int  `json:"duration_sec"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := d.srv.SetPrivacyScreen(req.Enabled); err != nil {
+		var autoOff time.Duration
+		if req.Enabled && req.DurationSec > 0 {
+			sec := min(req.DurationSec, 300)
+			autoOff = time.Duration(sec) * time.Second
+		}
+		if err := d.srv.SetPrivacyScreenWithTimer(req.Enabled, autoOff); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -1013,8 +1249,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			Enable bool `json:"enable"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		err := winapi.RequestInstallElevatedTask(req.Enable)
 		d.srv.InvalidateTaskCache()
-		if err := winapi.RequestInstallElevatedTask(req.Enable); err != nil {
+		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -1024,20 +1261,14 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/hub/host/firewall", func(w http.ResponseWriter, r *http.Request) {
 		snap := d.srv.Snapshot(false)
 		cfg := d.srv.ConfigStore().Get()
-		exe, _ := os.Executable()
-		safeExe := strings.ReplaceAll(exe, "'", "''")
 		activePort := snap.Port
 		if activePort <= 0 {
 			activePort = cfg.Port
 		}
-		ps := fmt.Sprintf(
-			`Remove-NetFirewallRule -DisplayName 'AirPane Host*' -ErrorAction SilentlyContinue; `+
-				`New-NetFirewallRule -DisplayName 'AirPane Host TCP' -Direction Inbound -Protocol TCP -LocalPort %d,%d -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null; `+
-				`New-NetFirewallRule -DisplayName 'AirPane Host UDP Discover' -Direction Inbound -Protocol UDP -LocalPort %d,%d -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null; `+
-				`New-NetFirewallRule -DisplayName 'AirPane Host WebRTC' -Direction Inbound -Program '%s' -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null`,
-			cfg.Port, activePort, cfg.DiscoverPort, protocol.DefaultWebRTCUDPPort, safeExe,
-		)
-		if err := winapi.RunElevatedPowerShell(ps); err != nil {
+		if err := winapi.RequestConfigureFirewall(
+			[]int{cfg.Port, activePort},
+			[]int{cfg.DiscoverPort, protocol.DefaultWebRTCUDPPort},
+		); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -1077,7 +1308,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/host/caps-reprobe", func(w http.ResponseWriter, r *http.Request) {
-		_ = capture.DetectCapabilities()
+		_ = capture.ReprobeCapabilities()
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(true)})
 	})
 
@@ -1114,11 +1345,13 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			URL string `json:"url"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if !strings.HasPrefix(req.URL, "https://github.com/Hukerr/airpane") {
+		u, err := url.Parse(strings.TrimSpace(req.URL))
+		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") ||
+			(u.Path != "/Hukerr/airpane" && !strings.HasPrefix(u.Path, "/Hukerr/airpane/")) {
 			http.Error(w, "url not allowed", http.StatusBadRequest)
 			return
 		}
-		cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", req.URL)
+		cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", u.String())
 		if cmd.Start() == nil {
 			go func() { _ = cmd.Wait() }()
 		}

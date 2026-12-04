@@ -3,12 +3,14 @@
 package winapi
 
 import (
-	"encoding/base64"
+	"bytes"
 	"encoding/binary"
+	"encoding/xml"
 	"fmt"
 	"hash/fnv"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -35,6 +37,7 @@ var (
 	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
 	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
 	procGetExitCodeProcess       = modKernel32.NewProc("GetExitCodeProcess")
+	procShellExecuteExW          = modShell32.NewProc("ShellExecuteExW")
 )
 
 const (
@@ -48,6 +51,9 @@ const (
 	processTerminate        = 0x0001
 	processQueryLimitedInfo = 0x1000
 	stillActiveExitCode     = 259
+
+	seeMaskNoCloseProcess = 0x00000040
+	errUserCancelled      = 1223
 )
 
 // SingleInstanceGuard holds a Win32 named mutex to guarantee only one Host daemon runs.
@@ -434,66 +440,273 @@ func (j *ProcessJob) Close() {
 	}
 }
 
-// EncodePowerShellUTF16Base64 encodes a PowerShell script for -EncodedCommand so it is
-// 100% immune to quote escaping, variable expansion ($var), spaces, and Chinese file paths.
-func EncodePowerShellUTF16Base64(script string) string {
-	u16 := utf16.Encode([]rune(script))
-	raw := make([]byte, len(u16)*2)
-	for i, v := range u16 {
-		binary.LittleEndian.PutUint16(raw[i*2:i*2+2], v)
-	}
-	return base64.StdEncoding.EncodeToString(raw)
+// Win32 SHELLEXECUTEINFOW (amd64 exact layout: 112 bytes)
+type shellExecuteInfoW struct {
+	cbSize         uint32
+	fMask          uint32
+	hwnd           uintptr
+	lpVerb         *uint16
+	lpFile         *uint16
+	lpParameters   *uint16
+	lpDirectory    *uint16
+	nShow          int32
+	_pad0          uint32
+	hInstApp       uintptr
+	lpIDList       uintptr
+	lpClass        *uint16
+	hkeyClass      uintptr
+	dwHotKey       uint32
+	_pad1          uint32
+	hIconOrMonitor uintptr
+	hProcess       uintptr
 }
 
-// RunElevatedPowerShell launches an elevated PowerShell command via UAC using -EncodedCommand.
-func RunElevatedPowerShell(script string) error {
-	encoded := EncodePowerShellUTF16Base64(script)
-	launch := fmt.Sprintf(
-		`Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','%s'`,
-		encoded,
-	)
-	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", launch)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-	if err := cmd.Start(); err != nil {
+// ShellExecuteRunAs launches an executable with native Windows UAC elevation ("runas")
+// via shell32!ShellExecuteExW — completely avoiding PowerShell or cmd.exe wrappers.
+func ShellExecuteRunAs(exe, params string, wait bool) error {
+	verbPtr, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	filePtr, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	var paramPtr *uint16
+	if params != "" {
+		paramPtr, err = windows.UTF16PtrFromString(params)
+		if err != nil {
+			return err
+		}
+	}
+	var dirPtr *uint16
+	if filepath.IsAbs(exe) {
+		dirPtr, _ = windows.UTF16PtrFromString(filepath.Dir(exe))
+	}
+
+	sei := shellExecuteInfoW{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		fMask:        seeMaskNoCloseProcess,
+		lpVerb:       verbPtr,
+		lpFile:       filePtr,
+		lpParameters: paramPtr,
+		lpDirectory:  dirPtr,
+		nShow:        swHide,
+	}
+	r, _, lastErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		if lastErr == windows.Errno(errUserCancelled) {
+			return fmt.Errorf("已取消管理员授权 (UAC)")
+		}
+		return fmt.Errorf("管理员授权启动失败: %w", lastErr)
+	}
+	if sei.hProcess != 0 {
+		hProc := windows.Handle(sei.hProcess)
+		defer windows.CloseHandle(hProc)
+		if wait {
+			_, _ = windows.WaitForSingleObject(hProc, 30000)
+			var exitCode uint32
+			if err := windows.GetExitCodeProcess(hProc, &exitCode); err == nil && exitCode != 0 {
+				return fmt.Errorf("提权操作返回异常退出码 (%d)", exitCode)
+			}
+		}
+	}
 	return nil
+}
+
+func formatUniquePorts(ports []int) string {
+	seen := make(map[int]bool, len(ports))
+	var out []string
+	for _, p := range ports {
+		if p < 1 || p > 65535 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, strconv.Itoa(p))
+	}
+	return strings.Join(out, ",")
+}
+
+func parsePortList(csv string) ([]int, error) {
+	var out []int
+	seen := make(map[int]bool)
+	for _, part := range strings.Split(csv, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		p, err := strconv.Atoi(s)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("无效端口号: %q", s)
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// RequestConfigureFirewall prompts once for native UAC elevation on AirPane.exe itself
+// and applies inbound TCP/UDP/program firewall rules via netsh.exe (zero PowerShell).
+func RequestConfigureFirewall(tcpPorts, udpPorts []int) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	tcpCSV := formatUniquePorts(tcpPorts)
+	udpCSV := formatUniquePorts(udpPorts)
+	if tcpCSV == "" && udpCSV == "" {
+		return fmt.Errorf("没有可放行的有效端口")
+	}
+	args := fmt.Sprintf("--apply-firewall-tcp=%s --apply-firewall-udp=%s", tcpCSV, udpCSV)
+	return ShellExecuteRunAs(exePath, args, true)
+}
+
+// ApplyFirewallRulesLocal runs inside the UAC-elevated AirPane.exe helper to configure
+// Windows Defender Firewall rules directly via netsh.exe for AirPane itself.
+func ApplyFirewallRulesLocal(tcpPortsCSV, udpPortsCSV string) error {
+	tcpPorts, err := parsePortList(tcpPortsCSV)
+	if err != nil {
+		return err
+	}
+	udpPorts, err := parsePortList(udpPortsCSV)
+	if err != nil {
+		return err
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+
+	runNetsh := func(args ...string) error {
+		cmd := exec.Command("netsh.exe", args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("netsh %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+
+	for _, oldRule := range []string{"AirPane Host TCP", "AirPane Host UDP Discover", "AirPane Host WebRTC", "AirPane Host"} {
+		_ = runNetsh("advfirewall", "firewall", "delete", "rule", "name="+oldRule)
+	}
+	if tcpStr := formatUniquePorts(tcpPorts); tcpStr != "" {
+		if err := runNetsh("advfirewall", "firewall", "add", "rule",
+			"name=AirPane Host TCP", "dir=in", "action=allow", "protocol=TCP",
+			"localport="+tcpStr, "profile=any"); err != nil {
+			return err
+		}
+	}
+	if udpStr := formatUniquePorts(udpPorts); udpStr != "" {
+		if err := runNetsh("advfirewall", "firewall", "add", "rule",
+			"name=AirPane Host UDP Discover", "dir=in", "action=allow", "protocol=UDP",
+			"localport="+udpStr, "profile=any"); err != nil {
+			return err
+		}
+	}
+	return runNetsh("advfirewall", "firewall", "add", "rule",
+		"name=AirPane Host WebRTC", "dir=in", "action=allow",
+		"program="+exePath, "profile=any")
 }
 
 const scheduledTaskName = "AirPaneHostResident"
 
 // IsElevatedTaskInstalled checks whether the high-privilege Windows Scheduled Task watchdog exists.
 func IsElevatedTaskInstalled() bool {
-	cmd := exec.Command("schtasks", "/Query", "/TN", scheduledTaskName)
+	cmd := exec.Command("schtasks.exe", "/Query", "/TN", scheduledTaskName)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	return cmd.Run() == nil
 }
 
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+// buildScheduledTaskXML builds a UTF-16LE (with BOM) Windows Task Scheduler 1.2 XML definition
+// supporting Chinese paths, battery operation, unlimited runtime, and 1-minute crash auto-restart.
+func buildScheduledTaskXML(exePath, workDir, userID string) []byte {
+	doc := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>%s</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>--tray</Arguments>
+      <WorkingDirectory>%s</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+`, xmlEscape(userID), xmlEscape(userID), xmlEscape(exePath), xmlEscape(workDir))
+
+	u16 := utf16.Encode([]rune(doc))
+	raw := make([]byte, 2+len(u16)*2)
+	raw[0], raw[1] = 0xFF, 0xFE // UTF-16LE BOM
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(raw[2+i*2:2+i*2+2], v)
+	}
+	return raw
+}
+
 // RequestInstallElevatedTask registers or removes the high-privilege Windows Scheduled Task
-// that boots AirPane.exe --tray with Admin privileges (zero UAC on every login) + 1-min crash restart.
+// natively via ShellExecuteExW("runas", "schtasks.exe", ...) without any PowerShell script.
 func RequestInstallElevatedTask(enable bool) error {
+	if !enable {
+		if !IsElevatedTaskInstalled() {
+			return nil
+		}
+		return ShellExecuteRunAs("schtasks.exe", fmt.Sprintf(`/Delete /TN "%s" /F`, scheduledTaskName), true)
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	var ps string
-	if enable {
-		safeExe := strings.ReplaceAll(exePath, "'", "''")
-		safeDir := strings.ReplaceAll(filepath.Dir(exePath), "'", "''")
-		// Clean redundant HKCU Run entry ONLY inside the elevated script AFTER task registration succeeds
-		ps = fmt.Sprintf(
-			`$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; `+
-				`$act = New-ScheduledTaskAction -Execute '%s' -Argument '--tray' -WorkingDirectory '%s'; `+
-				`$trig = New-ScheduledTaskTrigger -AtLogOn -User $user; `+
-				`$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; `+
-				`$prin = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; `+
-				`Register-ScheduledTask -TaskName '%s' -Action $act -Trigger $trig -Settings $set -Principal $prin -Force | Out-Null; `+
-				`Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'AirPaneHost' -ErrorAction SilentlyContinue`,
-			safeExe, safeDir, scheduledTaskName,
-		)
-	} else {
-		ps = fmt.Sprintf(`Unregister-ScheduledTask -TaskName '%s' -Confirm:$false -ErrorAction SilentlyContinue`, scheduledTaskName)
+	u, err := user.Current()
+	if err != nil || strings.TrimSpace(u.Username) == "" {
+		return fmt.Errorf("无法获取当前 Windows 用户名: %w", err)
 	}
-	return RunElevatedPowerShell(ps)
+
+	tmpDir := filepath.Join(os.TempDir(), "AirPane")
+	_ = os.MkdirAll(tmpDir, 0o755)
+	xmlPath := filepath.Join(tmpDir, fmt.Sprintf("task_register_%d.xml", os.Getpid()))
+	if err := os.WriteFile(xmlPath, buildScheduledTaskXML(exePath, filepath.Dir(exePath), u.Username), 0o600); err != nil {
+		return err
+	}
+	defer os.Remove(xmlPath)
+
+	if err := ShellExecuteRunAs("schtasks.exe", fmt.Sprintf(`/Create /TN "%s" /XML "%s" /F`, scheduledTaskName, xmlPath), true); err != nil {
+		return err
+	}
+	// Clean redundant HKCU Run entry natively via Windows registry ONLY after elevated task succeeded
+	_ = SetAutostart(false)
+	return nil
 }

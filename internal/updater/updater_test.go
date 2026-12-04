@@ -82,17 +82,21 @@ func TestCheckMockReleasesAndVerifyPE(t *testing.T) {
 	if err := verifyPEAndHash(tmp, "0000000000000000000000000000000000000000000000000000000000000000", sum[:]); err == nil {
 		t.Fatal("expected verifyPEAndHash to fail on mismatched hash")
 	}
+	// Short digest must NOT panic on [:12] slice bounds!
+	if err := verifyPEAndHash(tmp, "deadbeef", sum[:]); err == nil {
+		t.Fatal("expected verifyPEAndHash to fail cleanly on short mismatched hash")
+	}
 }
 
 func TestBuildRelaunchCommandPassesWaitPID(t *testing.T) {
-	name, args := buildRelaunchCommand(`C:\Users\O'Brien\AirPane.exe`, 4242)
+	name, args := buildRelaunchCommand(`C:\Users\O'Brien\AirPane.exe`, 4242, []string{"--tray"})
 	if name != `C:\Users\O'Brien\AirPane.exe` {
 		t.Fatalf("unexpected exe name: %q", name)
 	}
-	if len(args) != 2 || args[0] != "--wait-pid" || args[1] != "4242" {
-		t.Fatalf("expected [--wait-pid 4242], got %v", args)
+	if len(args) != 3 || args[0] != "--wait-pid" || args[1] != "4242" || args[2] != "--tray" {
+		t.Fatalf("expected [--wait-pid 4242 --tray], got %v", args)
 	}
-	_, noArgs := buildRelaunchCommand(`C:\AirPane.exe`, 0)
+	_, noArgs := buildRelaunchCommand(`C:\AirPane.exe`, 0, nil)
 	if len(noArgs) != 0 {
 		t.Fatalf("expected no args for pid=0, got %v", noArgs)
 	}

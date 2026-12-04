@@ -64,18 +64,23 @@ func Run(opts LaunchOptions) error {
 		label = opts.HostAddr
 	}
 	// OS-level window singleton guard: prevent duplicate control windows for the same host (or popout host+display)
+	var sessGuard *winapi.SingleInstanceGuard
 	if normHost := normalizeClientAddr(opts.HostAddr); normHost != "" {
 		key := "main:" + normHost
 		if opts.Popout {
 			key = fmt.Sprintf("pop:%s:%d", normHost, max(1, opts.DisplayID))
 		}
 		if guard, ok, _ := winapi.AcquireSingleInstance("Local\\AirPaneSess_" + winapi.SanitizeMutexKey(key)); !ok {
-			if !winapi.FocusWindowByTitleSubstring("AirPane · " + label) {
+			if opts.Popout {
+				if !winapi.FocusWindowByTitleSubstring(fmt.Sprintf("独立副屏 #%d", max(1, opts.DisplayID))) {
+					winapi.FocusWindowByTitleSubstring("AirPane · " + label)
+				}
+			} else if !winapi.FocusWindowByTitleSubstring("AirPane · " + label) {
 				winapi.FocusWindowByTitleSubstring("AirPane · " + normHost)
 			}
 			return nil
-		} else if guard != nil {
-			defer guard.Release()
+		} else {
+			sessGuard = guard
 		}
 	}
 	title := "AirPane 控制端 · 局域网极速远控"
@@ -92,6 +97,10 @@ func Run(opts LaunchOptions) error {
 		dataPath = filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-sess-%d", os.Getpid()))
 		defer winapi.RemoveDirWithRetry(dataPath, 8, 200*time.Millisecond)
 	}
+	// Release singleton mutex BEFORE RemoveDirWithRetry (LIFO defer) so re-opening within 1.6s NEVER fails!
+	if sessGuard != nil {
+		defer sessGuard.Release()
+	}
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
@@ -107,16 +116,20 @@ func Run(opts LaunchOptions) error {
 	if w == nil {
 		return fmt.Errorf("初始化 WebView2 失败，请确认 Windows 已安装 Microsoft Edge WebView2 Runtime")
 	}
-	defer w.Destroy()
 
-	var uiAlive atomic.Bool
-	uiAlive.Store(true)
+	var uiMu sync.RWMutex
+	uiAlive := true
 	safeEval := func(js string) {
-		if !uiAlive.Load() {
+		uiMu.RLock()
+		defer uiMu.RUnlock()
+		if !uiAlive {
 			return
 		}
 		w.Dispatch(func() {
-			if uiAlive.Load() {
+			uiMu.RLock()
+			alive := uiAlive
+			uiMu.RUnlock()
+			if alive {
 				w.Eval(js)
 			}
 		})
@@ -131,6 +144,8 @@ func Run(opts LaunchOptions) error {
 	var connMu sync.RWMutex
 	activeHostURL := ""
 	activePIN := ""
+	var viewOnlyFlag atomic.Bool
+	viewOnlyFlag.Store(opts.ViewOnly)
 	httpClient := &http.Client{Timeout: 8 * time.Second, Transport: winapi.NewDirectLANTransport()}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -159,6 +174,9 @@ func Run(opts LaunchOptions) error {
 	// Watch local clipboard (BOTH text AND screenshot images!) in primary client window only when connected
 	if !opts.Popout {
 		isConnected := func() bool {
+			if viewOnlyFlag.Load() {
+				return false
+			}
 			connMu.RLock()
 			ok := activeHostURL != ""
 			connMu.RUnlock()
@@ -197,7 +215,33 @@ func Run(opts LaunchOptions) error {
 		return map[string]any{
 			"config":  cfgStore.Get(),
 			"options": opts,
+			"prefs":   protocol.LoadUIPrefs(),
 		}
+	})
+	_ = w.Bind("clientSaveUIPrefs", func(patchJSON string) map[string]any {
+		var patch map[string]any
+		if err := json.Unmarshal([]byte(patchJSON), &patch); err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		p, err := protocol.PatchUIPrefs(patch)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error(), "prefs": p}
+		}
+		return map[string]any{"ok": true, "prefs": p}
+	})
+	_ = w.Bind("clientSetViewOnly", func(on bool) {
+		viewOnlyFlag.Store(on)
+	})
+	_ = w.Bind("clientSyncDevicePIN", func(hostAddr, newPIN string) {
+		if opts.DaemonAPIBase == "" || strings.TrimSpace(hostAddr) == "" {
+			return
+		}
+		go func() {
+			_ = postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/devices/save", opts.DaemonToken, map[string]any{
+				"addr": normalizeClientAddr(hostAddr),
+				"pin":  strings.TrimSpace(newPIN),
+			})
+		}()
 	})
 	_ = w.Bind("clientSaveConfig", func(hostAddr, hostMAC, pin string, fps, bitrateKbps, maxHeight int, codec, profile string, hookHotkeys, hardwareCursor, autoConnect bool) error {
 		return cfgStore.Save(ClientConfig{
@@ -259,30 +303,31 @@ func Run(opts LaunchOptions) error {
 		w.Terminate()
 	})
 	_ = w.Bind("clientOpenDualFiles", func(hostAddr, pin, alias string) error {
-		if opts.DaemonAPIBase != "" {
-			if err := postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/launch-files", map[string]any{
-				"addr":  hostAddr,
-				"pin":   pin,
-				"alias": alias,
-				"dir":   "desktop",
-			}); err == nil {
-				return nil
+		go func() {
+			if opts.DaemonAPIBase != "" {
+				if err := postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/launch-files", opts.DaemonToken, map[string]any{
+					"addr":  hostAddr,
+					"pin":   pin,
+					"alias": alias,
+					"dir":   "desktop",
+				}); err == nil {
+					return
+				}
 			}
-		}
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		cmd := exec.Command(exe,
-			"--files",
-			"--host", hostAddr,
-			"--pin", pin,
-			"--name", alias,
-		)
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		go func() { _ = cmd.Wait() }()
+			exe, err := os.Executable()
+			if err != nil {
+				return
+			}
+			cmd := exec.Command(exe,
+				"--files",
+				"--host", hostAddr,
+				"--name", alias,
+			)
+			cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+pin)
+			if err := cmd.Start(); err == nil {
+				go func() { _ = cmd.Wait() }()
+			}
+		}()
 		return nil
 	})
 	_ = w.Bind("clientApplyClipboard", func(text string) error {
@@ -337,58 +382,53 @@ func Run(opts LaunchOptions) error {
 		}()
 	})
 	_ = w.Bind("clientOpenMonitorWindow", func(hostAddr, pin string, displayID int) error {
-		if opts.DaemonAPIBase != "" {
-			if err := postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/launch-session", map[string]any{
-				"addr":       hostAddr,
-				"pin":        pin,
-				"alias":      opts.Alias,
-				"display_id": displayID,
-				"popout":     true,
-				"muted":      true,
-			}); err == nil {
-				return nil
+		go func() {
+			if opts.DaemonAPIBase != "" {
+				if err := postDaemonJSON(httpClient, opts.DaemonAPIBase+"/api/hub/launch-session", opts.DaemonToken, map[string]any{
+					"addr":       hostAddr,
+					"pin":        pin,
+					"alias":      opts.Alias,
+					"display_id": displayID,
+					"popout":     true,
+					"muted":      true,
+				}); err == nil {
+					return
+				}
 			}
-		}
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		cmd := exec.Command(exe,
-			"--session",
-			"--host", hostAddr,
-			"--pin", pin,
-			"--display", strconv.Itoa(displayID),
-			"--popout",
-			"--muted",
-		)
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		go func() { _ = cmd.Wait() }()
+			exe, err := os.Executable()
+			if err != nil {
+				return
+			}
+			cmd := exec.Command(exe,
+				"--session",
+				"--host", hostAddr,
+				"--display", strconv.Itoa(displayID),
+				"--popout",
+				"--muted",
+			)
+			cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+pin)
+			if err := cmd.Start(); err == nil {
+				go func() { _ = cmd.Wait() }()
+			}
+		}()
 		return nil
 	})
 
 	w.Navigate("http://" + uiLn.Addr().String() + "/")
 	w.Run()
-	uiAlive.Store(false)
+	// Stop all JS dispatches BEFORE destroying WebView2 so background goroutines can never race w.Destroy()
+	uiMu.Lock()
+	uiAlive = false
+	uiMu.Unlock()
+	w.Destroy()
 	return nil
 }
 
 func normalizeClientAddr(raw string) string {
-	a := strings.TrimSpace(raw)
-	a = strings.TrimPrefix(a, "http://")
-	a = strings.TrimPrefix(a, "https://")
-	a = strings.TrimRight(a, "/")
-	if a == "" {
-		return ""
-	}
-	if !strings.Contains(a, ":") {
-		a = fmt.Sprintf("%s:%d", a, protocol.DefaultHTTPPort)
-	}
-	return strings.ToLower(a)
+	return protocol.NormalizeHostAddr(raw)
 }
 
-func postDaemonJSON(cli *http.Client, endpoint string, body map[string]any) error {
+func postDaemonJSON(cli *http.Client, endpoint, token string, body map[string]any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -398,6 +438,9 @@ func postDaemonJSON(cli *http.Client, endpoint string, body map[string]any) erro
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("X-AirPane-Hub-Token", token)
+	}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return err
@@ -405,6 +448,16 @@ func postDaemonJSON(cli *http.Client, endpoint string, body map[string]any) erro
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("daemon HTTP %d", resp.StatusCode)
+	}
+	var res struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err == nil && !res.OK {
+		if res.Error != "" {
+			return fmt.Errorf("daemon rejected: %s", res.Error)
+		}
+		return fmt.Errorf("daemon returned ok=false")
 	}
 	return nil
 }

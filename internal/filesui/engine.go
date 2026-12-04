@@ -22,8 +22,17 @@ import (
 	"github.com/google/uuid"
 
 	"airpane/internal/protocol"
+	"airpane/internal/transfer"
 	"airpane/internal/winapi"
 )
+
+// QueueState bundles the capped task list with monotonic completion counters so destination-pane
+// auto-refresh keeps working even after more than maxCompletedHistory (60) completed transfers.
+type QueueState struct {
+	Tasks              []TransferTask `json:"tasks"`
+	CompletedUploads   uint64         `json:"completed_uploads"`
+	CompletedDownloads uint64         `json:"completed_downloads"`
+}
 
 // DirListing is returned by both local and remote directory browse operations.
 type DirListing struct {
@@ -77,22 +86,27 @@ type Engine struct {
 	client   *http.Client
 	metaCli  *http.Client
 
-	mu       sync.RWMutex
-	order    []string
-	tasks    map[string]*TransferTask
-	cancels  map[string]context.CancelFunc
-	pending  []*queuedJob
-	wakeCh   chan struct{}
-	stopCh   chan struct{}
-	closed   atomic.Bool
-	onChange func()
+	mu                 sync.RWMutex
+	order              []string
+	tasks              map[string]*TransferTask
+	cancels            map[string]context.CancelFunc
+	pending            []*queuedJob
+	completedUploads   uint64
+	completedDownloads uint64
+	wakeCh             chan struct{}
+	stopCh             chan struct{}
+	closed             atomic.Bool
+	onChange           func()
 }
 
 const maxCompletedHistory = 60
 
 func NewEngine(hostAddr, pin string, onChange func()) *Engine {
+	norm := protocol.NormalizeHostAddr(hostAddr)
 	base := strings.TrimRight(strings.TrimSpace(hostAddr), "/")
-	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+	if norm != "" {
+		base = "http://" + norm
+	} else if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "http://" + base
 	}
 	lanTr := winapi.NewDirectLANTransport()
@@ -115,11 +129,21 @@ func NewEngine(hostAddr, pin string, onChange func()) *Engine {
 }
 
 func (e *Engine) Close() {
+	e.mu.Lock()
 	if e.closed.Swap(true) {
+		e.mu.Unlock()
 		return
 	}
-	e.CancelAll()
+	for id, cancel := range e.cancels {
+		cancel()
+		if t, ok := e.tasks[id]; ok && (t.Status == "queued" || t.Status == "running") {
+			t.Status = "canceled"
+			t.SpeedBps = 0
+		}
+	}
+	e.mu.Unlock()
 	close(e.stopCh)
+	e.notify()
 }
 
 func (e *Engine) signalWorker() {
@@ -191,6 +215,10 @@ func (e *Engine) HasActiveTasks() bool {
 }
 
 func (e *Engine) Snapshot() []TransferTask {
+	return e.QueueSnapshot().Tasks
+}
+
+func (e *Engine) QueueSnapshot() QueueState {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	out := make([]TransferTask, 0, len(e.order))
@@ -199,7 +227,11 @@ func (e *Engine) Snapshot() []TransferTask {
 			out = append(out, *t)
 		}
 	}
-	return out
+	return QueueState{
+		Tasks:              out,
+		CompletedUploads:   e.completedUploads,
+		CompletedDownloads: e.completedDownloads,
+	}
 }
 
 func localQuickPlaces() map[string]string {
@@ -212,9 +244,22 @@ func localQuickPlaces() map[string]string {
 	}
 }
 
+func isVirtualDrivesDir(dir string) bool {
+	d := strings.TrimSpace(dir)
+	return d == "__drives__" || d == "此电脑 (全部磁盘)" || d == "此电脑"
+}
+
+func normalizeLocalDriveInput(dir string) string {
+	d := strings.TrimSpace(dir)
+	if len(d) == 2 && ((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) && d[1] == ':' {
+		return strings.ToUpper(d[:1]) + `:\`
+	}
+	return d
+}
+
 func resolveLocalAlias(dir string) string {
 	kf := winapi.GetKnownUserFolders()
-	switch dir {
+	switch strings.TrimSpace(dir) {
 	case "", "desktop":
 		return kf.Desktop
 	case "downloads":
@@ -224,12 +269,12 @@ func resolveLocalAlias(dir string) string {
 	case "home":
 		return kf.Home
 	default:
-		return dir
+		return normalizeLocalDriveInput(dir)
 	}
 }
 
 func (e *Engine) ListLocal(dir string) (DirListing, error) {
-	if dir == "__drives__" {
+	if isVirtualDrivesDir(dir) {
 		var out []protocol.FileEntry
 		for ch := 'A'; ch <= 'Z'; ch++ {
 			root := fmt.Sprintf("%c:\\", ch)
@@ -242,7 +287,7 @@ func (e *Engine) ListLocal(dir string) (DirListing, error) {
 			}
 		}
 		return DirListing{
-			Dir:     "此电脑 (全部磁盘)",
+			Dir:     "__drives__",
 			Parent:  "",
 			Places:  localQuickPlaces(),
 			Entries: out,
@@ -259,15 +304,28 @@ func (e *Engine) ListLocal(dir string) (DirListing, error) {
 	}
 	out := make([]protocol.FileEntry, 0, len(entries))
 	for _, entry := range entries {
+		full := filepath.Join(absDir, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
+		isDir := entry.IsDir()
+		size := info.Size()
+		if info.Mode()&os.ModeSymlink != 0 {
+			st, stErr := os.Stat(full)
+			if stErr != nil {
+				continue
+			}
+			isDir = st.IsDir()
+			if !isDir {
+				size = st.Size()
+			}
+		}
 		out = append(out, protocol.FileEntry{
 			Name:    entry.Name(),
-			Path:    filepath.Join(absDir, entry.Name()),
-			IsDir:   entry.IsDir(),
-			Size:    info.Size(),
+			Path:    full,
+			IsDir:   isDir,
+			Size:    size,
 			ModTime: info.ModTime().Unix(),
 		})
 	}
@@ -290,6 +348,9 @@ func (e *Engine) ListLocal(dir string) (DirListing, error) {
 }
 
 func (e *Engine) MkdirLocal(dir, name string) (string, error) {
+	if isVirtualDrivesDir(dir) {
+		return "", fmt.Errorf("不能在“此电脑”视图中新建文件夹")
+	}
 	name = strings.TrimSpace(name)
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:*?"<>|`) {
 		return "", fmt.Errorf("文件夹名称不合法")
@@ -299,16 +360,26 @@ func (e *Engine) MkdirLocal(dir, name string) (string, error) {
 		return "", err
 	}
 	target := filepath.Join(absDir, name)
-	if err := os.MkdirAll(target, 0o755); err != nil {
+	if err := os.Mkdir(target, 0o755); err != nil {
+		if os.IsExist(err) {
+			return "", fmt.Errorf("同名文件夹已存在")
+		}
 		return "", err
 	}
 	return target, nil
 }
 
 func (e *Engine) OpenLocalDir(dir string) error {
+	if isVirtualDrivesDir(dir) {
+		return fmt.Errorf("请先进入具体磁盘或文件夹")
+	}
 	absDir, err := filepath.Abs(resolveLocalAlias(dir))
 	if err != nil {
 		return err
+	}
+	st, err := os.Stat(absDir)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("目标不是有效的文件夹")
 	}
 	cmd := exec.Command("explorer.exe", absDir)
 	if err := cmd.Start(); err != nil {
@@ -319,8 +390,12 @@ func (e *Engine) OpenLocalDir(dir string) error {
 }
 
 func (e *Engine) ListRemote(dir string) (DirListing, error) {
+	return e.ListRemoteWithContext(context.Background(), dir)
+}
+
+func (e *Engine) ListRemoteWithContext(ctx context.Context, dir string) (DirListing, error) {
 	u := e.hostBase + "/api/files/list?dir=" + url.QueryEscape(dir)
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return DirListing{}, err
 	}
@@ -339,6 +414,10 @@ func (e *Engine) ListRemote(dir string) (DirListing, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
 		return DirListing{}, fmt.Errorf("PIN 码错误，请在主界面更新该设备的连接 PIN 码后重试")
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return DirListing{}, fmt.Errorf("%s", strings.TrimSpace(string(b)))
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -387,7 +466,7 @@ func (e *Engine) OpenRemoteDir(dir string) error {
 }
 
 func (e *Engine) EnqueueUploads(localPaths []string, remoteTargetDir string) []TransferTask {
-	if e.closed.Load() {
+	if isVirtualDrivesDir(remoteTargetDir) {
 		return nil
 	}
 	var added []TransferTask
@@ -421,6 +500,11 @@ func (e *Engine) EnqueueUploads(localPaths []string, remoteTargetDir string) []T
 			remoteDir: remoteTargetDir,
 		}
 		e.mu.Lock()
+		if e.closed.Load() {
+			e.mu.Unlock()
+			cancel()
+			return added
+		}
 		e.order = append(e.order, id)
 		e.tasks[id] = t
 		e.cancels[id] = cancel
@@ -428,13 +512,15 @@ func (e *Engine) EnqueueUploads(localPaths []string, remoteTargetDir string) []T
 		e.mu.Unlock()
 		added = append(added, *t)
 	}
-	e.signalWorker()
-	e.notify()
+	if len(added) > 0 {
+		e.signalWorker()
+		e.notify()
+	}
 	return added
 }
 
 func (e *Engine) EnqueueDownloads(items []RemoteItem, localTargetDir string) []TransferTask {
-	if e.closed.Load() {
+	if isVirtualDrivesDir(localTargetDir) {
 		return nil
 	}
 	absLocal, err := filepath.Abs(resolveLocalAlias(localTargetDir))
@@ -448,6 +534,10 @@ func (e *Engine) EnqueueDownloads(items []RemoteItem, localTargetDir string) []T
 		}
 		id := uuid.NewString()[:8]
 		ctx, cancel := context.WithCancel(context.Background())
+		total := item.Size
+		if item.IsDir {
+			total = 0
+		}
 		t := &TransferTask{
 			ID:         id,
 			Name:       item.Name,
@@ -456,7 +546,7 @@ func (e *Engine) EnqueueDownloads(items []RemoteItem, localTargetDir string) []T
 			Status:     "queued",
 			SrcPath:    item.Path,
 			DstPath:    absLocal,
-			TotalBytes: item.Size,
+			TotalBytes: total,
 			FilesTotal: 1,
 			CreatedAt:  time.Now().Unix(),
 		}
@@ -468,6 +558,11 @@ func (e *Engine) EnqueueDownloads(items []RemoteItem, localTargetDir string) []T
 			localDstDir: absLocal,
 		}
 		e.mu.Lock()
+		if e.closed.Load() {
+			e.mu.Unlock()
+			cancel()
+			return added
+		}
 		e.order = append(e.order, id)
 		e.tasks[id] = t
 		e.cancels[id] = cancel
@@ -475,8 +570,10 @@ func (e *Engine) EnqueueDownloads(items []RemoteItem, localTargetDir string) []T
 		e.mu.Unlock()
 		added = append(added, *t)
 	}
-	e.signalWorker()
-	e.notify()
+	if len(added) > 0 {
+		e.signalWorker()
+		e.notify()
+	}
 	return added
 }
 
@@ -572,6 +669,11 @@ func (e *Engine) workerLoop() {
 				job.task.DoneBytes = job.task.TotalBytes
 			}
 			job.task.FilesDone = job.task.FilesTotal
+			if job.task.Direction == "upload" {
+				e.completedUploads++
+			} else {
+				e.completedDownloads++
+			}
 		}
 		e.pruneHistoryLocked()
 		e.mu.Unlock()
@@ -599,18 +701,22 @@ func (pm *progressMeter) add(n int64) {
 	if dt >= 0.15 {
 		bps := float64(pm.cumBytes-pm.lastBytes) / dt
 		pm.engine.mu.Lock()
-		pm.task.DoneBytes = pm.cumBytes
-		if pm.task.SpeedBps == 0 {
-			pm.task.SpeedBps = bps
-		} else {
-			pm.task.SpeedBps = pm.task.SpeedBps*0.5 + bps*0.5
+		if pm.task.Status == "running" {
+			pm.task.DoneBytes = pm.cumBytes
+			if pm.task.SpeedBps == 0 {
+				pm.task.SpeedBps = bps
+			} else {
+				pm.task.SpeedBps = pm.task.SpeedBps*0.5 + bps*0.5
+			}
 		}
 		pm.engine.mu.Unlock()
 		pm.lastTick = now
 		pm.lastBytes = pm.cumBytes
 	} else {
 		pm.engine.mu.Lock()
-		pm.task.DoneBytes = pm.cumBytes
+		if pm.task.Status == "running" {
+			pm.task.DoneBytes = pm.cumBytes
+		}
 		pm.engine.mu.Unlock()
 	}
 }
@@ -635,6 +741,7 @@ func (e *Engine) runUploadJob(job *queuedJob) error {
 		size     int64
 	}
 	var files []uploadEntry
+	var subDirs []string
 	var totalBytes int64
 
 	info, err := os.Stat(job.localPath)
@@ -648,17 +755,25 @@ func (e *Engine) runUploadJob(job *queuedJob) error {
 		rootName := filepath.Base(job.localPath)
 		err = filepath.WalkDir(job.localPath, func(p string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				return nil
+				return walkErr
 			}
 			if job.ctx.Err() != nil {
 				return job.ctx.Err()
 			}
+			if d.Type()&os.ModeSymlink != 0 {
+				// Skip symlinks / Windows directory junctions to avoid cycles or handle-open errors
+				return nil
+			}
 			if d.IsDir() {
+				relDir, relErr := filepath.Rel(job.localPath, p)
+				if relErr == nil && relDir != "" && relDir != "." {
+					subDirs = append(subDirs, filepath.ToSlash(filepath.Join(rootName, relDir)))
+				}
 				return nil
 			}
 			fi, err := d.Info()
 			if err != nil {
-				return nil
+				return err
 			}
 			relFromRoot, _ := filepath.Rel(job.localPath, filepath.Dir(p))
 			relSub := rootName
@@ -672,9 +787,20 @@ func (e *Engine) runUploadJob(job *queuedJob) error {
 		if err != nil {
 			return err
 		}
-		if len(files) == 0 {
-			// Empty folder: create it on remote side
-			return e.MkdirRemote(job.remoteDir, rootName)
+		// Ensure root folder and any empty subfolders exist on the remote host too
+		if len(files) == 0 || len(subDirs) > 0 {
+			_ = e.MkdirRemote(job.remoteDir, rootName)
+			for _, rel := range subDirs {
+				parts := strings.Split(rel, "/")
+				curDir := job.remoteDir
+				for _, seg := range parts {
+					_ = e.MkdirRemote(curDir, seg)
+					curDir = filepath.Join(curDir, seg)
+				}
+			}
+			if len(files) == 0 {
+				return nil
+			}
 		}
 	}
 
@@ -692,18 +818,31 @@ func (e *Engine) runUploadJob(job *queuedJob) error {
 		if err != nil {
 			return err
 		}
+		// Re-stat right after open so mid-transfer file size edits never abort net/http ContentLength!
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		exactSize := st.Size()
+		var body io.Reader
+		if exactSize == 0 {
+			body = http.NoBody
+		} else {
+			body = &meteredReader{r: io.LimitReader(f, exactSize), meter: meter}
+		}
 		u := fmt.Sprintf("%s/api/files/upload?dir=%s&rel=%s&name=%s",
 			e.hostBase,
 			url.QueryEscape(job.remoteDir),
 			url.QueryEscape(fItem.relDir),
 			url.QueryEscape(filepath.Base(fItem.fullPath)),
 		)
-		req, err := http.NewRequestWithContext(job.ctx, http.MethodPost, u, &meteredReader{r: f, meter: meter})
+		req, err := http.NewRequestWithContext(job.ctx, http.MethodPost, u, body)
 		if err != nil {
 			_ = f.Close()
 			return err
 		}
-		req.ContentLength = fItem.size
+		req.ContentLength = exactSize
 		req.Header.Set("X-AirPane-PIN", e.pin)
 		req.Header.Set("Content-Type", "application/octet-stream")
 
@@ -726,23 +865,80 @@ func (e *Engine) runUploadJob(job *queuedJob) error {
 	return nil
 }
 
-func uniqueLocalPath(dir, name string) string {
-	target := filepath.Join(dir, name)
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return target
+// validateDownloadSegment strictly rejects path traversal, separators, drive prefixes, and illegal names
+// supplied by a remote host so downloaded files/folders can NEVER escape job.localDstDir.
+func validateDownloadSegment(name string) (string, error) {
+	raw := strings.TrimSpace(name)
+	if raw == "" || raw == "." || raw == ".." || strings.ContainsAny(raw, `/\`) {
+		return "", fmt.Errorf("远端返回了非法文件名（疑似路径穿越）: %q", name)
 	}
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
+	clean := transfer.SanitizeFilename(raw)
+	if clean == "" || clean == "." || clean == ".." {
+		return "", fmt.Errorf("远端文件名不合法: %q", name)
+	}
+	return clean, nil
+}
+
+func safeJoinContained(baseAbs, seg string) (string, error) {
+	clean, err := validateDownloadSegment(seg)
+	if err != nil {
+		return "", err
+	}
+	joined := filepath.Join(baseAbs, clean)
+	absJoined, err := filepath.Abs(joined)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(baseAbs, absJoined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("远端路径越界，已拒绝写入: %q", seg)
+	}
+	return absJoined, nil
+}
+
+func reserveUniqueLocalFile(dir, name string) (string, error) {
+	clean, err := validateDownloadSegment(name)
+	if err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(clean)
+	stem := strings.TrimSuffix(clean, ext)
+	tryReserve := func(cand string) (string, bool, error) {
+		f, err := os.OpenFile(cand, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_ = f.Close()
+			return cand, true, nil
+		}
+		if os.IsExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if p, ok, err := tryReserve(filepath.Join(dir, clean)); err != nil || ok {
+		return p, err
+	}
 	for i := 1; i < 10000; i++ {
 		cand := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
-			return cand
+		if p, ok, err := tryReserve(cand); err != nil || ok {
+			return p, err
 		}
 	}
-	return target
+	fallback := filepath.Join(dir, fmt.Sprintf("%s (%s)%s", stem, uuid.NewString()[:8], ext))
+	p, ok, err := tryReserve(fallback)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("无法为下载文件分配唯一路径: %s", clean)
+	}
+	return p, nil
 }
 
 func (e *Engine) runDownloadJob(job *queuedJob) error {
+	absRoot, err := filepath.Abs(job.localDstDir)
+	if err != nil {
+		return err
+	}
 	type dlEntry struct {
 		remotePath string
 		localDir   string
@@ -753,21 +949,25 @@ func (e *Engine) runDownloadJob(job *queuedJob) error {
 	var totalBytes int64
 
 	if !job.remoteItem.IsDir {
+		cleanName, err := validateDownloadSegment(job.remoteItem.Name)
+		if err != nil {
+			return err
+		}
 		files = append(files, dlEntry{
 			remotePath: job.remoteItem.Path,
-			localDir:   job.localDstDir,
-			name:       job.remoteItem.Name,
+			localDir:   absRoot,
+			name:       cleanName,
 			size:       job.remoteItem.Size,
 		})
 		totalBytes = job.remoteItem.Size
 	} else {
-		// Recursively collect remote folder entries
+		// Recursively collect remote folder entries with strict containment & context cancellation
 		var walkRemote func(remoteDir, localSub string) error
 		walkRemote = func(remoteDir, localSub string) error {
 			if job.ctx.Err() != nil {
 				return job.ctx.Err()
 			}
-			listing, err := e.ListRemote(remoteDir)
+			listing, err := e.ListRemoteWithContext(job.ctx, remoteDir)
 			if err != nil {
 				return err
 			}
@@ -776,14 +976,22 @@ func (e *Engine) runDownloadJob(job *queuedJob) error {
 			}
 			for _, ent := range listing.Entries {
 				if ent.IsDir {
-					if err := walkRemote(ent.Path, filepath.Join(localSub, ent.Name)); err != nil {
+					nextSub, err := safeJoinContained(localSub, ent.Name)
+					if err != nil {
+						return err
+					}
+					if err := walkRemote(ent.Path, nextSub); err != nil {
 						return err
 					}
 				} else {
+					cleanName, err := validateDownloadSegment(ent.Name)
+					if err != nil {
+						return err
+					}
 					files = append(files, dlEntry{
 						remotePath: ent.Path,
 						localDir:   localSub,
-						name:       ent.Name,
+						name:       cleanName,
 						size:       ent.Size,
 					})
 					totalBytes += ent.Size
@@ -791,7 +999,10 @@ func (e *Engine) runDownloadJob(job *queuedJob) error {
 			}
 			return nil
 		}
-		rootLocal := filepath.Join(job.localDstDir, job.remoteItem.Name)
+		rootLocal, err := safeJoinContained(absRoot, job.remoteItem.Name)
+		if err != nil {
+			return err
+		}
 		if err := walkRemote(job.remoteItem.Path, rootLocal); err != nil {
 			return err
 		}
@@ -829,18 +1040,40 @@ func (e *Engine) runDownloadJob(job *queuedJob) error {
 			_ = resp.Body.Close()
 			return fmt.Errorf("下载失败 (%d): %s", resp.StatusCode, strings.TrimSpace(string(b)))
 		}
-		dst := uniqueLocalPath(fItem.localDir, fItem.name)
-		out, err := os.Create(dst)
+		dst, err := reserveUniqueLocalFile(fItem.localDir, fItem.name)
 		if err != nil {
 			_ = resp.Body.Close()
 			return err
 		}
-		_, copyErr := io.CopyBuffer(out, &meteredReader{r: resp.Body, meter: meter}, buf)
-		_ = out.Close()
+		partPath := fmt.Sprintf("%s.%s.airpane.part", dst, uuid.NewString()[:8])
+		out, err := os.OpenFile(partPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			_ = os.Remove(dst)
+			_ = resp.Body.Close()
+			return err
+		}
+		written, copyErr := io.CopyBuffer(out, &meteredReader{r: resp.Body, meter: meter}, buf)
+		closeErr := out.Close()
 		_ = resp.Body.Close()
 		if copyErr != nil {
+			_ = os.Remove(partPath)
 			_ = os.Remove(dst)
 			return copyErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(partPath)
+			_ = os.Remove(dst)
+			return closeErr
+		}
+		if resp.ContentLength >= 0 && written != resp.ContentLength {
+			_ = os.Remove(partPath)
+			_ = os.Remove(dst)
+			return fmt.Errorf("下载不完整：期望 %d 字节，实际接收 %d 字节", resp.ContentLength, written)
+		}
+		if err := os.Rename(partPath, dst); err != nil {
+			_ = os.Remove(partPath)
+			_ = os.Remove(dst)
+			return err
 		}
 		e.mu.Lock()
 		job.task.FilesDone = idx + 1

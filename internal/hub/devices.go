@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"airpane/internal/protocol"
 )
 
 // SavedDevice stores a remembered/favorite LAN host PC in %APPDATA%\AirPane\devices.json.
@@ -54,6 +56,9 @@ func LoadDeviceStore() *DeviceStore {
 		var list []SavedDevice
 		if json.Unmarshal(data, &list) == nil {
 			for _, d := range list {
+				if norm := protocol.NormalizeHostAddr(d.Addr); norm != "" {
+					d.Addr = norm
+				}
 				if d.ID == "" {
 					d.ID = normalizeDeviceID(d)
 				}
@@ -72,6 +77,9 @@ func normalizeDeviceID(d SavedDevice) string {
 	}
 	if h := strings.ToLower(strings.TrimSpace(d.Hostname)); h != "" {
 		return "host:" + h
+	}
+	if a := protocol.NormalizeHostAddr(d.Addr); a != "" {
+		return "addr:" + a
 	}
 	return "addr:" + strings.ToLower(strings.TrimSpace(d.Addr))
 }
@@ -100,27 +108,41 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Try to match an existing entry by ID, MAC, Hostname, or Addr so DHCP IP changes don't duplicate cards!
+	if norm := protocol.NormalizeHostAddr(in.Addr); norm != "" {
+		in.Addr = norm
+	}
+
+	// Match existing device in strict priority passes (1. ID -> 2. MAC -> 3. Hostname -> 4. normalized Addr)
+	// so randomized Go map iteration can never let a stale DHCP IP overwrite an exact MAC match!
 	var matchKey string
 	if in.ID != "" {
 		if _, ok := s.devices[in.ID]; ok {
 			matchKey = in.ID
 		}
 	}
-	if matchKey == "" {
-		inMAC := strings.ToLower(strings.TrimSpace(in.MAC))
-		inHost := strings.ToLower(strings.TrimSpace(in.Hostname))
-		inAddr := strings.ToLower(strings.TrimSpace(in.Addr))
+	inMAC := strings.ToLower(strings.TrimSpace(in.MAC))
+	inHost := strings.ToLower(strings.TrimSpace(in.Hostname))
+	inAddr := protocol.NormalizeHostAddr(in.Addr)
+
+	if matchKey == "" && inMAC != "" {
 		for k, ex := range s.devices {
-			if inMAC != "" && strings.EqualFold(ex.MAC, inMAC) {
+			if strings.EqualFold(ex.MAC, inMAC) {
 				matchKey = k
 				break
 			}
-			if inHost != "" && strings.EqualFold(ex.Hostname, inHost) {
+		}
+	}
+	if matchKey == "" && inHost != "" {
+		for k, ex := range s.devices {
+			if strings.EqualFold(ex.Hostname, inHost) {
 				matchKey = k
 				break
 			}
-			if inAddr != "" && strings.EqualFold(ex.Addr, inAddr) {
+		}
+	}
+	if matchKey == "" && inAddr != "" {
+		for k, ex := range s.devices {
+			if strings.EqualFold(protocol.NormalizeHostAddr(ex.Addr), inAddr) {
 				matchKey = k
 				break
 			}
@@ -187,8 +209,8 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	return cur
 }
 
-// Patch updates explicit user-editable fields (alias, pin, favorite, addr, mac).
-func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool) (SavedDevice, bool) {
+// Patch updates explicit user-editable fields and optional freshly probed hardware metadata.
+func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int) (SavedDevice, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.devices[id]
@@ -202,13 +224,29 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 		cur.PIN = strings.TrimSpace(*pin)
 	}
 	if addr != nil && strings.TrimSpace(*addr) != "" {
-		cur.Addr = strings.TrimSpace(*addr)
+		if norm := protocol.NormalizeHostAddr(*addr); norm != "" {
+			cur.Addr = norm
+		} else {
+			cur.Addr = strings.TrimSpace(*addr)
+		}
 	}
 	if mac != nil {
 		cur.MAC = strings.TrimSpace(*mac)
 	}
 	if favorite != nil {
 		cur.Favorite = *favorite
+	}
+	if strings.TrimSpace(hostname) != "" {
+		cur.Hostname = strings.TrimSpace(hostname)
+	}
+	if strings.TrimSpace(gpu) != "" {
+		cur.GPU = strings.TrimSpace(gpu)
+	}
+	if strings.TrimSpace(backendLabel) != "" {
+		cur.BackendLabel = strings.TrimSpace(backendLabel)
+	}
+	if displayCount > 0 {
+		cur.DisplayCount = displayCount
 	}
 	s.devices[id] = cur
 	s.saveLocked()
@@ -229,6 +267,9 @@ func (s *DeviceStore) saveLocked() {
 	}
 	_ = os.MkdirAll(filepath.Dir(s.path), 0o755)
 	if b, err := json.MarshalIndent(list, "", "  "); err == nil {
-		_ = os.WriteFile(s.path, b, 0o600)
+		tmp := s.path + ".tmp"
+		if os.WriteFile(tmp, b, 0o600) == nil {
+			_ = os.Rename(tmp, s.path)
+		}
 	}
 }

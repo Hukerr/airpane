@@ -11,7 +11,9 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -60,6 +62,9 @@ func ReadClipboardText() (string, bool) {
 	if avail == 0 {
 		return "", false
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	if !openClipboardRetry() {
 		return "", false
 	}
@@ -109,6 +114,9 @@ func WriteClipboardText(text string) error {
 	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
 	copy(dst, u16)
 	procGlobalUnlock.Call(hMem)
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if !openClipboardRetry() {
 		procGlobalFree.Call(hMem)
@@ -275,7 +283,18 @@ func hashImagePixels(img image.Image) [32]byte {
 	binary.LittleEndian.PutUint32(hdr[4:8], uint32(b.Dy()))
 	_, _ = h.Write(hdr[:])
 	if nrgba, ok := img.(*image.NRGBA); ok {
-		_, _ = h.Write(nrgba.Pix)
+		w, ht := b.Dx(), b.Dy()
+		row := make([]byte, w*4)
+		for y := 0; y < ht; y++ {
+			srcRow := nrgba.Pix[y*nrgba.Stride : y*nrgba.Stride+w*4]
+			for x := 0; x < w*4; x += 4 {
+				row[x+0] = srcRow[x+0]
+				row[x+1] = srcRow[x+1]
+				row[x+2] = srcRow[x+2]
+				row[x+3] = 255 // match DecodeDIBToImage alpha normalization so transparent PNGs never echo-loop
+			}
+			_, _ = h.Write(row)
+		}
 	} else {
 		row := make([]byte, b.Dx()*4)
 		for y := b.Min.Y; y < b.Max.Y; y++ {
@@ -296,34 +315,43 @@ func hashImagePixels(img image.Image) [32]byte {
 	return sum
 }
 
-// readClipboardImageDecoded copies CF_DIB and immediately releases the global Windows clipboard
-// (< 0.5ms lock!) before running CPU decoding and PNG compression.
+func copyClipboardDIBBytes() []byte {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !openClipboardRetry() {
+		return nil
+	}
+	defer procCloseClipboard.Call()
+
+	hData, _, _ := procGetClipboardData.Call(cfDIB)
+	if hData == 0 {
+		return nil
+	}
+	sz, _, _ := procGlobalSize.Call(hData)
+	// Cap at 64MB raw DIB (~4K RGBA is ~33MB)
+	if sz < 40 || sz > 64*1024*1024 {
+		return nil
+	}
+	ptr, _, _ := procGlobalLock.Call(hData)
+	if ptr == 0 {
+		return nil
+	}
+	defer procGlobalUnlock.Call(hData)
+
+	dibCopy := make([]byte, sz)
+	copy(dibCopy, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), sz))
+	return dibCopy
+}
+
+// readClipboardImageDecoded copies CF_DIB on a locked OS thread and immediately releases the global
+// Windows clipboard (< 0.5ms lock!) before running CPU decoding and PNG compression.
 func readClipboardImageDecoded() ([]byte, [32]byte, bool) {
 	avail, _, _ := procIsClipboardFormatAvailable.Call(cfDIB)
 	if avail == 0 {
 		return nil, [32]byte{}, false
 	}
-	if !openClipboardRetry() {
-		return nil, [32]byte{}, false
-	}
-
-	var dibCopy []byte
-	hData, _, _ := procGetClipboardData.Call(cfDIB)
-	if hData != 0 {
-		sz, _, _ := procGlobalSize.Call(hData)
-		// Cap at 64MB raw DIB (~4K RGBA is ~33MB)
-		if sz >= 40 && sz <= 64*1024*1024 {
-			ptr, _, _ := procGlobalLock.Call(hData)
-			if ptr != 0 {
-				dibCopy = make([]byte, sz)
-				copy(dibCopy, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), sz))
-				procGlobalUnlock.Call(hData)
-			}
-		}
-	}
-	// Release system clipboard IMMEDIATELY so other Windows apps are never blocked during PNG encoding!
-	procCloseClipboard.Call()
-
+	dibCopy := copyClipboardDIBBytes()
 	if len(dibCopy) == 0 {
 		return nil, [32]byte{}, false
 	}
@@ -370,6 +398,9 @@ func writeDecodedImageToClipboard(img image.Image) error {
 	copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(dib)), dib)
 	procGlobalUnlock.Call(hMem)
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	if !openClipboardRetry() {
 		procGlobalFree.Call(hMem)
 		return windows.ERROR_ACCESS_DENIED
@@ -388,6 +419,8 @@ func writeDecodedImageToClipboard(img image.Image) error {
 // ClipboardSync watches the local Windows clipboard for BOTH text and screenshot images,
 // suppressing echoes when ApplyRemoteText / ApplyRemoteImage is called.
 type ClipboardSync struct {
+	writeMu      sync.Mutex
+	applying     atomic.Bool
 	mu           sync.Mutex
 	lastTextHash [32]byte
 	lastImgHash  [32]byte
@@ -405,19 +438,26 @@ func NewClipboardSync() *ClipboardSync {
 
 func (c *ClipboardSync) ApplyRemote(text string) error {
 	h := sha256.Sum256([]byte(text))
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	c.mu.Lock()
 	if h == c.lastTextHash {
 		c.mu.Unlock()
 		return nil
 	}
-	c.lastTextHash = h
 	c.mu.Unlock()
+
+	c.applying.Store(true)
+	defer c.applying.Store(false)
 
 	if err := WriteClipboardText(text); err != nil {
 		return err
 	}
 	seq, _, _ := procGetClipboardSequenceNumber.Call()
 	c.mu.Lock()
+	c.lastTextHash = h
+	c.lastImgHash = [32]byte{}
 	c.lastSeq = uint32(seq)
 	c.mu.Unlock()
 	return nil
@@ -430,19 +470,26 @@ func (c *ClipboardSync) ApplyRemoteImage(pngBytes []byte) error {
 	}
 	// Hash canonical decoded pixels (not PNG container bytes) so re-encoding never causes echo loops!
 	h := hashImagePixels(img)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	c.mu.Lock()
 	if h == c.lastImgHash {
 		c.mu.Unlock()
 		return nil
 	}
-	c.lastImgHash = h
 	c.mu.Unlock()
+
+	c.applying.Store(true)
+	defer c.applying.Store(false)
 
 	if err := writeDecodedImageToClipboard(img); err != nil {
 		return err
 	}
 	seq, _, _ := procGetClipboardSequenceNumber.Call()
 	c.mu.Lock()
+	c.lastImgHash = h
+	c.lastTextHash = [32]byte{}
 	c.lastSeq = uint32(seq)
 	c.mu.Unlock()
 	return nil
@@ -460,6 +507,9 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if c.applying.Load() {
+				continue
+			}
 			seq, _, _ := procGetClipboardSequenceNumber.Call()
 			c.mu.Lock()
 			changed := uint32(seq) != c.lastSeq
@@ -480,6 +530,7 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 					dup := h == c.lastTextHash
 					if !dup {
 						c.lastTextHash = h
+						c.lastImgHash = [32]byte{}
 					}
 					c.mu.Unlock()
 					if !dup {
@@ -496,6 +547,7 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 					dup := pixelHash == c.lastImgHash
 					if !dup {
 						c.lastImgHash = pixelHash
+						c.lastTextHash = [32]byte{}
 					}
 					c.mu.Unlock()
 					if !dup {

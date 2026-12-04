@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -24,6 +25,7 @@ var (
 	procTranslateMessage    = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW    = modUser32.NewProc("DispatchMessageW")
 	procPostMessageW        = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage     = modUser32.NewProc("PostQuitMessage")
 	procRegisterWindowMsgW  = modUser32.NewProc("RegisterWindowMessageW")
 	procShowWindow          = modUser32.NewProc("ShowWindow")
 	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
@@ -50,6 +52,7 @@ const (
 	wmApp           = 0x8000
 	wmTrayCallback  = wmApp + 11
 	wmClose         = 0x0010
+	wmCancelMode    = 0x001F
 	wmLButtonUp     = 0x0202
 	wmLButtonDblClk = 0x0203
 	wmRButtonUp     = 0x0205
@@ -364,10 +367,18 @@ func (t *SystemTray) Stop() {
 			activeTray = nil
 		}
 		activeTrayMu.Unlock()
+		// Cancel any open modal TrackPopupMenu first so WM_CLOSE / WM_QUIT is never dropped!
+		if hwnd := t.hwnd.Load(); hwnd != 0 {
+			procPostMessageW.Call(hwnd, wmCancelMode, 0, 0)
+			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		}
 		if tid := t.threadID.Load(); tid != 0 {
 			procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
 		}
-		<-t.done
+		select {
+		case <-t.done:
+		case <-time.After(2 * time.Second):
+		}
 	})
 }
 
@@ -375,6 +386,11 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	activeTrayMu.RLock()
 	t := activeTray
 	activeTrayMu.RUnlock()
+
+	if msg == wmClose {
+		procPostQuitMessage.Call(0)
+		return 0
+	}
 
 	if t != nil && t.taskbarCreatedId != 0 && msg == t.taskbarCreatedId {
 		// Re-add system tray icon automatically after explorer.exe restarts!
@@ -387,7 +403,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	if msg == wmTrayCallback {
 		if t != nil {
 			switch uint32(lParam) {
-			case wmLButtonDblClk, wmLButtonUp:
+			case wmLButtonUp:
 				if t.cbs.OnOpen != nil {
 					go t.cbs.OnOpen()
 				}

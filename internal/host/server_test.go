@@ -436,3 +436,110 @@ func TestPrivacyScreenAndThumbnailE2E(t *testing.T) {
 		t.Fatal("privacy screen should be disabled")
 	}
 }
+
+func TestHostSecurityRateLimitCORSAndAllowControl(t *testing.T) {
+	tmp := t.TempDir()
+	cfgStore := LoadConfigStore(filepath.Join(tmp, "host.json"))
+	if err := cfgStore.Update(func(c *Config) {
+		c.Port = 0
+		c.DiscoverPort = 0
+		c.PIN = "654321"
+		c.AllowControl = false
+		c.ReceiveDir = filepath.Join(tmp, "recv")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(cfgStore)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer srv.Stop()
+	baseURL := "http://" + addr
+
+	// 1. CORS must reject public internet origins and allow loopback/LAN origins
+	for _, tc := range []struct {
+		origin string
+		want   string
+	}{
+		{"https://evil.example", ""},
+		{"http://127.0.0.1:51234", "http://127.0.0.1:51234"},
+		{"http://192.168.10.2:9477", "http://192.168.10.2:9477"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/ping", nil)
+		req.Header.Set("Origin", tc.origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("CORS test %q failed: %v", tc.origin, err)
+		}
+		got := resp.Header.Get("Access-Control-Allow-Origin")
+		resp.Body.Close()
+		if got != tc.want {
+			t.Errorf("Origin %q -> ACAO=%q, want %q", tc.origin, got, tc.want)
+		}
+	}
+
+	// 2. AllowControl=false must gate all mutating endpoints with 403 while permitting read-only endpoints
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		want   int
+	}{
+		{http.MethodGet, "/api/info", "", http.StatusOK},
+		{http.MethodGet, "/api/files/list?dir=received", "", http.StatusOK},
+		{http.MethodPost, "/api/files/upload?name=blocked.txt", "data", http.StatusForbidden},
+		{http.MethodPost, "/api/files/mkdir", `{"dir":"received","name":"blocked"}`, http.StatusForbidden},
+		{http.MethodPost, "/api/files/open", "", http.StatusForbidden},
+		{http.MethodPost, "/api/privacy", `{"enabled":true}`, http.StatusForbidden},
+		{http.MethodPost, "/api/clipboard/image", "not-png", http.StatusForbidden},
+	} {
+		req, _ := http.NewRequest(tc.method, baseURL+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("X-AirPane-PIN", "654321")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("AllowControl test %s %s failed: %v", tc.method, tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("AllowControl=false %s %s = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+	}
+
+	// 3. Empty PIN probes do NOT trigger lockout; 5 wrong non-empty PINs DO trigger HTTP 429
+	for i := 0; i < 6; i++ {
+		resp, err := http.Get(baseURL + "/api/info")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("empty PIN probe #%d expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/info", nil)
+		req.Header.Set("X-AirPane-PIN", "000000")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong PIN #%d expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+	reqLocked, _ := http.NewRequest(http.MethodGet, baseURL+"/api/info", nil)
+	reqLocked.Header.Set("X-AirPane-PIN", "654321")
+	respLocked, err := http.DefaultClient.Do(reqLocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respLocked.Body.Close()
+	if respLocked.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("6th attempt after 5 wrong PINs expected 429 lockout, got %d", respLocked.StatusCode)
+	}
+}

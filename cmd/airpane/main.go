@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -49,18 +50,31 @@ func main() {
 	muted := flag.Bool("muted", false, "初始静音启动")
 	remoteDir := flag.String("dir", "", "双栏文件传输的远端初始目录")
 	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
+	applyFirewallTCP := flag.String("apply-firewall-tcp", "", "内部参数：提权配置本机 TCP 防火墙放行端口")
+	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
 
 	flag.Parse()
 
-	if *waitPID > 0 {
-		winapi.WaitForProcessExit(*waitPID, 8*time.Second)
-		time.Sleep(250 * time.Millisecond)
+	// Role 0: One-shot UAC-elevated firewall helper (runs netsh.exe directly, zero PowerShell)
+	if *applyFirewallTCP != "" || *applyFirewallUDP != "" {
+		if err := winapi.ApplyFirewallRulesLocal(*applyFirewallTCP, *applyFirewallUDP); err != nil {
+			log.Fatalf("配置 Windows 防火墙规则失败: %v", err)
+		}
+		return
 	}
-	updater.CleanupOldBinary()
+
+	// Read secrets passed from daemon via short-lived env vars and immediately clear them from process env
+	envPIN := os.Getenv("AIRPANE_SESSION_PIN")
+	_ = os.Unsetenv("AIRPANE_SESSION_PIN")
+	if *pin == "" && envPIN != "" {
+		*pin = envPIN
+	}
+	hubToken := os.Getenv("AIRPANE_HUB_TOKEN")
+	_ = os.Unsetenv("AIRPANE_HUB_TOKEN")
 
 	// Role 1: Ephemeral Unified Hub Window (exits completely on close -> 100% WebView2 RAM reclaimed!)
 	if *hubURL != "" {
-		if err := hub.RunHubWindow(*hubURL); err != nil {
+		if err := hub.RunHubWindow(*hubURL, hubToken); err != nil {
 			log.Fatalf("AirPane 主界面启动失败: %v", err)
 		}
 		return
@@ -80,6 +94,7 @@ func main() {
 			Muted:         *muted,
 			AutoConn:      *hostAddr != "",
 			DaemonAPIBase: *daemonAPI,
+			DaemonToken:   hubToken,
 		}
 		if err := client.Run(opts); err != nil {
 			log.Fatalf("AirPane 远控会话启动失败: %v", err)
@@ -102,25 +117,50 @@ func main() {
 	}
 
 	// Role 4 (Default): Single-instance lightweight pure-Go daemon + Tray + On-demand Unified Hub
-	cfgStore := host.LoadConfigStore(*configPath)
+	if *waitPID > 0 {
+		winapi.WaitForProcessExit(*waitPID, 12*time.Second)
+		time.Sleep(250 * time.Millisecond)
+	}
 
 	if *configPath == "" {
-		guard, acquired, _ := winapi.AcquireSingleInstance("Local\\AirPaneAppSingleton")
+		var guard *winapi.SingleInstanceGuard
+		acquired := false
+		maxAttempts := 1
+		if *waitPID > 0 {
+			maxAttempts = 25 // up to 5s retry after self-update so old daemon teardown never leaves 0 instances!
+		}
+		for i := 0; i < maxAttempts; i++ {
+			guard, acquired, _ = winapi.AcquireSingleInstance("Local\\AirPaneAppSingleton")
+			if acquired {
+				break
+			}
+			if i+1 < maxAttempts {
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
 		if !acquired {
 			// Another AirPane daemon is already running! Focus or reopen its Hub window immediately.
 			if !*tray && !*headless {
 				winapi.AllowAnyForegroundWindow()
-				p := cfgStore.Get().Port
-				c := &http.Client{Timeout: 800 * time.Millisecond, Transport: winapi.NewDirectLANTransport()}
-				resp, err := c.Post(fmt.Sprintf("http://127.0.0.1:%d/api/local/show-panel", p), "application/json", nil)
-				if err == nil {
-					_ = resp.Body.Close()
+				if !hub.WakeExistingDaemon() {
+					cfgStore := host.LoadConfigStore("")
+					p := cfgStore.Get().Port
+					c := &http.Client{Timeout: 800 * time.Millisecond, Transport: winapi.NewDirectLANTransport()}
+					resp, err := c.Post(fmt.Sprintf("http://127.0.0.1:%d/api/local/show-panel", p), "application/json", nil)
+					if err == nil {
+						_ = resp.Body.Close()
+					}
 				}
 			}
 			return
 		}
 		defer guard.Release()
 	}
+
+	// Only clean up old self-update artifacts AFTER acquiring the daemon singleton lock!
+	updater.CleanupOldBinary()
+
+	cfgStore := host.LoadConfigStore(*configPath)
 
 	if *port > 0 || *pin != "" {
 		_ = cfgStore.Update(func(c *host.Config) {
@@ -152,7 +192,17 @@ func main() {
 		return
 	}
 
-	if err := hub.RunDaemon(srv, *tray); err != nil {
+	var relaunchArgs []string
+	if *tray {
+		relaunchArgs = append(relaunchArgs, "--tray")
+	}
+	if *port > 0 {
+		relaunchArgs = append(relaunchArgs, "--port", strconv.Itoa(*port))
+	}
+	if *configPath != "" {
+		relaunchArgs = append(relaunchArgs, "--config", *configPath)
+	}
+	if err := hub.RunDaemonEx(srv, *tray, relaunchArgs); err != nil {
 		log.Fatalf("AirPane 启动失败: %v", err)
 	}
 }

@@ -1,11 +1,92 @@
 package protocol
 
+import (
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
 const (
-	Version              = "0.3.1-beta"
+	Version              = "0.3.2-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
 )
+
+// NormalizeHostAddr canonicalizes a user- or discovery-supplied host address into a safe
+// lowercase "host:port" (or "[ipv6]:port") string, defaulting to port 9477.
+// Returns "" for malformed/empty/whitespace/invalid-port inputs so callers never panic or SSRF.
+func NormalizeHostAddr(raw string) string {
+	a := strings.TrimSpace(raw)
+	if a == "" {
+		return ""
+	}
+	// Normalize common fullwidth Chinese punctuation typed on IME keyboards
+	a = strings.ReplaceAll(a, "：", ":")
+	a = strings.ReplaceAll(a, "。", ".")
+
+	low := strings.ToLower(a)
+	switch {
+	case strings.HasPrefix(low, "http://"):
+		a = a[len("http://"):]
+	case strings.HasPrefix(low, "https://"):
+		a = a[len("https://"):]
+	}
+	if idx := strings.IndexAny(a, "/?#"); idx >= 0 {
+		a = a[:idx]
+	}
+	if strings.ContainsAny(a, " \t\r\n@\\") {
+		return ""
+	}
+	a = strings.TrimSpace(a)
+	if a == "" {
+		return ""
+	}
+
+	var host, portStr string
+	if strings.HasPrefix(a, "[") {
+		if strings.Contains(a, "]:") {
+			h, p, err := net.SplitHostPort(a)
+			if err != nil {
+				return ""
+			}
+			host, portStr = h, p
+		} else if strings.HasSuffix(a, "]") {
+			host = strings.TrimSuffix(strings.TrimPrefix(a, "["), "]")
+			portStr = strconv.Itoa(DefaultHTTPPort)
+		} else {
+			return ""
+		}
+	} else if strings.Count(a, ":") == 1 {
+		h, p, err := net.SplitHostPort(a)
+		if err != nil {
+			return ""
+		}
+		host, portStr = h, p
+	} else if strings.Count(a, ":") > 1 {
+		if net.ParseIP(a) == nil {
+			return ""
+		}
+		host = a
+		portStr = strconv.Itoa(DefaultHTTPPort)
+	} else {
+		host = a
+		portStr = strconv.Itoa(DefaultHTTPPort)
+	}
+
+	host = strings.ToLower(strings.TrimSpace(host))
+	port, err := strconv.Atoi(strings.TrimSpace(portStr))
+	if host == "" || err != nil || port < 1 || port > 65535 {
+		return ""
+	}
+	out := net.JoinHostPort(host, strconv.Itoa(port))
+	u, err := url.Parse("http://" + out)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return out
+}
 
 // HostCapabilities describes the host's real hardware-probed video encoding capabilities
 // and safe physical limits used by both host clamping and client UI option gating.

@@ -49,6 +49,7 @@ type LaunchOptions struct {
 	Muted         bool
 	AutoConn      bool
 	DaemonAPIBase string
+	DaemonToken   string
 }
 
 type ConfigStore struct {
@@ -126,5 +127,9 @@ func (s *ConfigStore) Save(cfg ClientConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, b, 0o600)
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
 }

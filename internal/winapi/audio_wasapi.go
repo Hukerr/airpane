@@ -39,13 +39,19 @@ func CaptureWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channe
 }
 
 func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels int), dst io.Writer) error {
+	needUninit := true
 	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
-		// S_FALSE (1) or RPC_E_CHANGED_MODE can happen if COM was already initialized on this thread
-		if oleErr, ok := err.(*ole.OleError); !ok || (oleErr.Code() != 1 && oleErr.Code() != 0x80010106) {
+		// S_FALSE (1) means already initialized in MTA (still paired with CoUninitialize);
+		// RPC_E_CHANGED_MODE (0x80010106) means already STA — MUST NOT call CoUninitialize!
+		if oleErr, ok := err.(*ole.OleError); ok && oleErr.Code() == 0x80010106 {
+			needUninit = false
+		} else if !ok || oleErr.Code() != 1 {
 			return fmt.Errorf("CoInitializeEx: %w", err)
 		}
 	}
-	defer ole.CoUninitialize()
+	if needUninit {
+		defer ole.CoUninitialize()
+	}
 
 	var mmde *wca.IMMDeviceEnumerator
 	if err := wca.CoCreateInstance(wca.CLSID_MMDeviceEnumerator, 0, wca.CLSCTX_ALL, wca.IID_IMMDeviceEnumerator, &mmde); err != nil {
@@ -58,6 +64,9 @@ func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels i
 		return fmt.Errorf("GetDefaultAudioEndpoint: %w", err)
 	}
 	defer mmd.Release()
+
+	var activeDevID string
+	_ = mmd.GetId(&activeDevID)
 
 	var ac *wca.IAudioClient
 	if err := mmd.Activate(wca.IID_IAudioClient, wca.CLSCTX_ALL, nil, &ac); err != nil {
@@ -75,6 +84,9 @@ func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels i
 	channels := int(wfx.NChannels)
 	bits := int(wfx.WBitsPerSample)
 	blockAlign := int(wfx.NBlockAlign)
+	if sampleRate <= 0 || channels <= 0 || bits < 16 || blockAlign < channels*(bits/8) {
+		return fmt.Errorf("invalid WASAPI mix format: rate=%d ch=%d bits=%d align=%d", sampleRate, channels, bits, blockAlign)
+	}
 	// Inspect WAVEFORMATEX.WFormatTag + WAVEFORMATEXTENSIBLE.SubFormat (C offset 24) to distinguish
 	// IEEE float32 vs 32-bit/24-bit/16-bit integer PCM (prevents static on 32-bit int USB DACs!).
 	const (
@@ -141,6 +153,7 @@ func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels i
 	silenceStart := time.Now()
 	var silenceFramesSent int64
 	lastRealAudioAt := time.Time{}
+	lastDevCheckAt := time.Now()
 
 	ticker := time.NewTicker(pollMs * time.Millisecond)
 	defer ticker.Stop()
@@ -150,6 +163,20 @@ func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels i
 		case <-ctx.Done():
 			return nil
 		case now := <-ticker.C:
+			// Periodically detect Windows default output switch (e.g. headphones/Bluetooth plugged in)
+			// so superviseLoop seamlessly re-acquires the newly active endpoint instead of streaming silence!
+			if activeDevID != "" && now.Sub(lastDevCheckAt) >= 1200*time.Millisecond {
+				lastDevCheckAt = now
+				var curDef *wca.IMMDevice
+				if err := mmde.GetDefaultAudioEndpoint(wca.ERender, wca.EConsole, &curDef); err == nil && curDef != nil {
+					var newID string
+					_ = curDef.GetId(&newID)
+					curDef.Release()
+					if newID != "" && newID != activeDevID {
+						return fmt.Errorf("default audio endpoint changed")
+					}
+				}
+			}
 			gotFrames := false
 			for {
 				var packetFrames uint32
@@ -223,7 +250,65 @@ func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels i
 	}
 }
 
+func clampAudioUnit(v float32) int16 {
+	if v > 1.0 {
+		v = 1.0
+	} else if v < -1.0 {
+		v = -1.0
+	}
+	return int16(v * 32767.0)
+}
+
 func convertToS16LE(src, dst []byte, frames, inCh, outCh, bits int, isFloat32 bool) {
+	if frames <= 0 || inCh <= 0 || outCh <= 0 {
+		return
+	}
+	bytesPerSample := bits / 8
+	if bytesPerSample <= 0 || len(src) < frames*inCh*bytesPerSample || len(dst) < frames*outCh*2 {
+		clear(dst)
+		return
+	}
+
+	readSampleNorm := func(frame, ch int) float32 {
+		off := (frame*inCh + ch) * bytesPerSample
+		switch {
+		case isFloat32 && bits == 32:
+			return math.Float32frombits(binary.LittleEndian.Uint32(src[off : off+4]))
+		case bits == 32:
+			return float32(int32(binary.LittleEndian.Uint32(src[off:off+4]))) / 2147483648.0
+		case bits == 24:
+			v := int32(src[off])<<8 | int32(src[off+1])<<16 | int32(src[off+2])<<24
+			return float32(v) / 2147483648.0
+		case bits == 16:
+			return float32(int16(binary.LittleEndian.Uint16(src[off:off+2]))) / 32768.0
+		default:
+			return 0
+		}
+	}
+
+	// Proper 5.1 / 7.1 surround downmix to stereo so Center dialogue & surrounds are preserved!
+	if inCh >= 6 && outCh == 2 {
+		const centerGain float32 = 0.7071
+		const surroundGain float32 = 0.5
+		for f := 0; f < frames; f++ {
+			fl := readSampleNorm(f, 0)
+			fr := readSampleNorm(f, 1)
+			fc := readSampleNorm(f, 2)
+			sl := readSampleNorm(f, 4)
+			sr := readSampleNorm(f, 5)
+			l := fl + fc*centerGain + sl*surroundGain
+			r := fr + fc*centerGain + sr*surroundGain
+			if inCh >= 8 {
+				l += readSampleNorm(f, 6) * surroundGain
+				r += readSampleNorm(f, 7) * surroundGain
+			}
+			dstOff := f * 4
+			binary.LittleEndian.PutUint16(dst[dstOff:dstOff+2], uint16(clampAudioUnit(l)))
+			binary.LittleEndian.PutUint16(dst[dstOff+2:dstOff+4], uint16(clampAudioUnit(r)))
+		}
+		return
+	}
+
 	if isFloat32 && bits == 32 {
 		for f := 0; f < frames; f++ {
 			for c := 0; c < outCh; c++ {
@@ -233,14 +318,8 @@ func convertToS16LE(src, dst []byte, frames, inCh, outCh, bits int, isFloat32 bo
 				}
 				off := (f*inCh + srcCh) * 4
 				val := math.Float32frombits(binary.LittleEndian.Uint32(src[off : off+4]))
-				if val > 1.0 {
-					val = 1.0
-				} else if val < -1.0 {
-					val = -1.0
-				}
-				s := int16(val * 32767.0)
 				dstOff := (f*outCh + c) * 2
-				binary.LittleEndian.PutUint16(dst[dstOff:dstOff+2], uint16(s))
+				binary.LittleEndian.PutUint16(dst[dstOff:dstOff+2], uint16(clampAudioUnit(val)))
 			}
 		}
 		return

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -15,6 +16,7 @@ var (
 	procUnhookWindowsHookEx = modUser32.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx      = modUser32.NewProc("CallNextHookEx")
 	procGetMessageW         = modUser32.NewProc("GetMessageW")
+	procPeekMessageW        = modUser32.NewProc("PeekMessageW")
 	procPostThreadMessageW  = modUser32.NewProc("PostThreadMessageW")
 	procGetAsyncKeyState    = modUser32.NewProc("GetAsyncKeyState")
 	procGetCurrentThreadId  = modKernel32.NewProc("GetCurrentThreadId")
@@ -22,6 +24,7 @@ var (
 
 const (
 	whKeyboardLL = 13
+	pmNoRemove   = 0x0000
 	wmQuit       = 0x0012
 	wmKeyDown    = 0x0100
 	wmKeyUp      = 0x0101
@@ -93,11 +96,12 @@ type HotkeyHook struct {
 	enabled    atomic.Bool
 	gameMode   atomic.Bool
 	cbs        HookCallbacks
-	threadID   atomic.Uint32
-	eventCh    chan func()
-	heldLocal  map[uint16]bool
-	stopOnce   sync.Once
-	done       chan struct{}
+	threadID        atomic.Uint32
+	eventCh         chan func()
+	heldLocal       map[uint16]bool
+	heldIntercepted map[uint16]bool
+	stopOnce        sync.Once
+	done            chan struct{}
 }
 
 var (
@@ -119,10 +123,11 @@ func StartHotkeyHook(targetHWND uintptr, cbs HookCallbacks) *HotkeyHook {
 		hookCB = syscall.NewCallback(llKeyboardProc)
 	})
 	h := &HotkeyHook{
-		cbs:       cbs,
-		eventCh:   make(chan func(), 128),
-		heldLocal: make(map[uint16]bool),
-		done:      make(chan struct{}),
+		cbs:             cbs,
+		eventCh:         make(chan func(), 128),
+		heldLocal:       make(map[uint16]bool),
+		heldIntercepted: make(map[uint16]bool),
+		done:            make(chan struct{}),
 	}
 	h.targetHWND.Store(targetHWND)
 
@@ -146,6 +151,10 @@ func StartHotkeyHook(targetHWND uintptr, cbs HookCallbacks) *HotkeyHook {
 		tid, _, _ := procGetCurrentThreadId.Call()
 		h.threadID.Store(uint32(tid))
 
+		var m winMsg
+		// Force Win32 thread message queue creation BEFORE signaling ready so Stop() can never race!
+		procPeekMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, pmNoRemove)
+
 		hhook, _, _ := procSetWindowsHookExW.Call(whKeyboardLL, hookCB, 0, 0)
 		close(ready)
 		if hhook == 0 {
@@ -153,7 +162,6 @@ func StartHotkeyHook(targetHWND uintptr, cbs HookCallbacks) *HotkeyHook {
 		}
 		defer procUnhookWindowsHookEx.Call(hhook)
 
-		var m winMsg
 		for {
 			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 			if int32(r) <= 0 {
@@ -197,9 +205,20 @@ func (h *HotkeyHook) Stop() {
 		}
 		activeHookMu.Unlock()
 		if tid := h.threadID.Load(); tid != 0 {
-			procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
+			for i := 0; i < 10; i++ {
+				procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
+				select {
+				case <-h.done:
+					close(h.eventCh)
+					return
+				case <-time.After(120 * time.Millisecond):
+				}
+			}
 		}
-		<-h.done
+		select {
+		case <-h.done:
+		case <-time.After(500 * time.Millisecond):
+		}
 		close(h.eventCh)
 	})
 }
@@ -218,12 +237,6 @@ func llKeyboardProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return r
 	}
 
-	hwnd := h.targetHWND.Load()
-	if hwnd == 0 || !IsWindowForeground(hwnd) {
-		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
-		return r
-	}
-
 	info := (*kbdLLHookStruct)(unsafe.Pointer(lParam))
 	down := wParam == wmKeyDown || wParam == wmSysKeyDown
 	up := wParam == wmKeyUp || wParam == wmSysKeyUp
@@ -233,11 +246,43 @@ func llKeyboardProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	vk := uint16(info.VkCode)
+	hwnd := h.targetHWND.Load()
+	fg := hwnd != 0 && IsWindowForeground(hwnd)
+
+	// Always release previously intercepted keys on key-up even if focus, Alt/Ctrl, or enabled toggled,
+	// preventing stuck LWin/Tab/F4/Esc keys on the remote PC or unintended local Start Menu pops!
+	if up && h.heldIntercepted[vk] {
+		delete(h.heldIntercepted, vk)
+		if h.connected.Load() && h.cbs.OnKey != nil {
+			k := InterceptedKey{
+				VK:       vk,
+				Scan:     uint16(info.ScanCode),
+				Down:     false,
+				Extended: (info.Flags & llkhfExtended) != 0,
+			}
+			cb := h.cbs.OnKey
+			h.enqueue(func() { cb(k) })
+		}
+		return 1
+	}
+
+	if !fg {
+		// Clear local shortcut latch on focus loss so future normal typing of 's'/'g'/'t' never loses KeyUp!
+		if len(h.heldLocal) > 0 {
+			clear(h.heldLocal)
+		}
+		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return r
+	}
+
 	altDown := (info.Flags&llkhfAltDown) != 0 || isKeyDown(vkMenu)
 	ctrlDown := isKeyDown(vkControl)
 
 	// Only intercept AirPane shortcuts & remote system hotkeys when an active session is connected
 	if !h.connected.Load() {
+		if len(h.heldLocal) > 0 {
+			clear(h.heldLocal)
+		}
 		r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 		return r
 	}
@@ -303,6 +348,9 @@ func llKeyboardProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	if shouldIntercept {
+		if down {
+			h.heldIntercepted[vk] = true
+		}
 		if h.cbs.OnKey != nil {
 			k := InterceptedKey{
 				VK:       vk,

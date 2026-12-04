@@ -26,9 +26,11 @@ var (
 	procGetStockObject          = modGdi32.NewProc("GetStockObject")
 	procSetBkMode               = modGdi32.NewProc("SetBkMode")
 	procSetTextColor            = modGdi32.NewProc("SetTextColor")
-	procCreateFontW             = modGdi32.NewProc("CreateFontW")
-	procSelectObject            = modGdi32.NewProc("SelectObject")
-	procDeleteObject            = modGdi32.NewProc("DeleteObject")
+	procCreateFontW              = modGdi32.NewProc("CreateFontW")
+	procSelectObject             = modGdi32.NewProc("SelectObject")
+	procDeleteObject             = modGdi32.NewProc("DeleteObject")
+	procRegisterHotKey           = modUser32.NewProc("RegisterHotKey")
+	procUnregisterHotKey         = modUser32.NewProc("UnregisterHotKey")
 )
 
 const (
@@ -48,7 +50,16 @@ const (
 	swpShowWindow         = 0x0040
 	wmPaint               = 0x000F
 	wmEraseBkgnd          = 0x0014
+	wmDisplayChange       = 0x007E
+	wmHotKey              = 0x0312
 	wmUserKeepTop         = 0x0400 + 77
+	wmUserRebuild         = 0x0400 + 78
+	modAlt                = 0x0001
+	modControl            = 0x0002
+	modShift              = 0x0004
+	modNoRepeat           = 0x4000
+	vkP                   = 0x50
+	privacyEscapeHotkeyID = 0xA19E
 	blackBrush            = 4
 	transparentBk         = 1
 	dtRight               = 0x00000002
@@ -96,6 +107,12 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmEraseBkgnd:
 		return 1
+	case wmDisplayChange:
+		curTid, _, _ := procGetCurrentThreadId.Call()
+		if curTid != 0 {
+			procPostThreadMessageW.Call(curTid, wmUserRebuild, 0, 0)
+		}
+		return 0
 	case wmPaint:
 		var ps paintStruct
 		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -108,11 +125,11 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			// Subtle dimmed privacy indicator in bottom-right corner
 			procSetBkMode.Call(hdc, transparentBk)
 			procSetTextColor.Call(hdc, 0x00343438) // subtle dark gray (BGR)
+			var oldFont uintptr
 			if f := getPrivacyFont(); f != 0 {
-				oldFont, _, _ := procSelectObject.Call(hdc, f)
-				defer procSelectObject.Call(hdc, oldFont)
+				oldFont, _, _ = procSelectObject.Call(hdc, f)
 			}
-			label := windows.StringToUTF16("AirPane 隐私屏已开启 · 远控断开后自动恢复")
+			label := windows.StringToUTF16("AirPane 隐私屏已开启 · 按 Ctrl+Alt+Shift+P 可本机随时退出")
 			rc.Right -= 24
 			rc.Bottom -= 20
 			procDrawTextW.Call(
@@ -122,6 +139,9 @@ func privacyWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				uintptr(unsafe.Pointer(&rc)),
 				dtRight|dtBottom|dtSingleLine,
 			)
+			if oldFont != 0 {
+				procSelectObject.Call(hdc, oldFont)
+			}
 			procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		}
 		return 0
@@ -158,33 +178,32 @@ func ensurePrivacyWindowClass() (uintptr, error) {
 // to DXGI Desktop Duplication / DWM capture via WDA_EXCLUDEFROMCAPTURE (Win10 2004+ / Win11),
 // so the remote controller sees the real desktop and clicks straight through to real windows.
 type PrivacyScreen struct {
-	mu      sync.Mutex
-	active  atomic.Bool
-	tid     uint32
-	stopCh  chan struct{}
-	doneCh  chan struct{}
+	mu           sync.Mutex
+	active       atomic.Bool
+	tid          uint32
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	autoOffTimer *time.Timer
+	onEscape     func()
 }
 
 func NewPrivacyScreen() *PrivacyScreen {
 	return &PrivacyScreen{}
 }
 
+// SetOnEscape registers a callback invoked when the local user dismisses the privacy curtain
+// via the emergency Ctrl+Alt+Shift+P hotkey or when a timed preview auto-expires.
+func (p *PrivacyScreen) SetOnEscape(fn func()) {
+	p.mu.Lock()
+	p.onEscape = fn
+	p.mu.Unlock()
+}
+
 func (p *PrivacyScreen) Enabled() bool {
 	return p.active.Load()
 }
 
-func (p *PrivacyScreen) SetEnabled(enable bool) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if !enable {
-		p.stopLocked()
-		return nil
-	}
-	if p.active.Load() {
-		return nil
-	}
-
+func collectPrivacyRects() []rect {
 	displays, _ := EnumDisplays()
 	var rects []rect
 	for _, d := range displays {
@@ -207,6 +226,36 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 		}
 		rects = append(rects, rect{Left: int32(vx), Top: int32(vy), Right: int32(vx + vw), Bottom: int32(vy + vh)})
 	}
+	return rects
+}
+
+func (p *PrivacyScreen) SetEnabled(enable bool) error {
+	return p.SetEnabledFor(enable, 0)
+}
+
+// SetEnabledFor toggles the privacy curtain and optionally schedules a daemon-side auto-off timer
+// (used by "测试 5 秒" so closing the Hub window can NEVER leave the screen permanently black!).
+func (p *PrivacyScreen) SetEnabledFor(enable bool, autoOff time.Duration) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.autoOffTimer != nil {
+		p.autoOffTimer.Stop()
+		p.autoOffTimer = nil
+	}
+
+	if !enable {
+		p.stopLocked()
+		return nil
+	}
+	if p.active.Load() {
+		if autoOff > 0 {
+			p.scheduleAutoOffLocked(autoOff)
+		}
+		return nil
+	}
+
+	rects := collectPrivacyRects()
 
 	readyCh := make(chan error, 1)
 	stopCh := make(chan struct{})
@@ -239,37 +288,50 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 			hwnds = nil
 		}
 
-		for _, r := range rects {
-			w := int(r.Right - r.Left)
-			h := int(r.Bottom - r.Top)
-			hwnd, _, err := procCreateWindowExW.Call(
-				wsExTopMost|wsExToolWindow|wsExTransparent|wsExNoActivate|wsExLayered,
-				uintptr(unsafe.Pointer(className)),
-				uintptr(unsafe.Pointer(title)),
-				wsPopup,
-				uintptr(r.Left),
-				uintptr(r.Top),
-				uintptr(w),
-				uintptr(h),
-				0, 0, hInst, 0,
-			)
-			if hwnd == 0 {
-				destroyAll()
-				readyCh <- fmt.Errorf("创建隐私屏遮罩失败: %w", err)
-				return
+		createCurtains := func(rs []rect) error {
+			destroyAll()
+			for _, r := range rs {
+				w := int(r.Right - r.Left)
+				h := int(r.Bottom - r.Top)
+				hwnd, _, err := procCreateWindowExW.Call(
+					wsExTopMost|wsExToolWindow|wsExTransparent|wsExNoActivate|wsExLayered,
+					uintptr(unsafe.Pointer(className)),
+					uintptr(unsafe.Pointer(title)),
+					wsPopup,
+					uintptr(r.Left),
+					uintptr(r.Top),
+					uintptr(w),
+					uintptr(h),
+					0, 0, hInst, 0,
+				)
+				if hwnd == 0 {
+					destroyAll()
+					return fmt.Errorf("创建隐私屏遮罩失败: %w", err)
+				}
+				// CRITICAL: Apply WDA_EXCLUDEFROMCAPTURE BEFORE showing the window so capture never sees black!
+				okAff, _, affErr := procSetWindowDisplayAffinity.Call(hwnd, wdaExcludeFromCapture)
+				if okAff == 0 {
+					procDestroyWindow.Call(hwnd)
+					destroyAll()
+					return fmt.Errorf("当前 Windows 版本不支持免采集隐私屏 (需 Win10 2004+ / Win11): %v", affErr)
+				}
+				procSetLayeredWindowAttrs.Call(hwnd, 0, 255, lwaAlpha)
+				procSetWindowPos.Call(hwnd, hwndTopMost, uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(h), swpNoActivate|swpShowWindow)
+				procShowWindow.Call(hwnd, swShowNoActivate)
+				hwnds = append(hwnds, hwnd)
 			}
-			// CRITICAL: Apply WDA_EXCLUDEFROMCAPTURE BEFORE showing the window so capture never sees black!
-			okAff, _, affErr := procSetWindowDisplayAffinity.Call(hwnd, wdaExcludeFromCapture)
-			if okAff == 0 {
-				procDestroyWindow.Call(hwnd)
-				destroyAll()
-				readyCh <- fmt.Errorf("当前 Windows 版本不支持免采集隐私屏 (需 Win10 2004+ / Win11): %v", affErr)
-				return
-			}
-			procSetLayeredWindowAttrs.Call(hwnd, 0, 255, lwaAlpha)
-			procSetWindowPos.Call(hwnd, hwndTopMost, uintptr(r.Left), uintptr(r.Top), uintptr(w), uintptr(h), swpNoActivate|swpShowWindow)
-			procShowWindow.Call(hwnd, swShowNoActivate)
-			hwnds = append(hwnds, hwnd)
+			return nil
+		}
+
+		if err := createCurtains(rects); err != nil {
+			readyCh <- err
+			return
+		}
+
+		// Local emergency escape hotkey: Ctrl+Alt+Shift+P ALWAYS dismisses the black curtain!
+		hotkeyOK, _, _ := procRegisterHotKey.Call(0, privacyEscapeHotkeyID, modControl|modAlt|modShift|modNoRepeat, vkP)
+		if hotkeyOK != 0 {
+			defer procUnregisterHotKey.Call(0, privacyEscapeHotkeyID)
 		}
 
 		// Periodically re-assert topmost without stealing focus so taskbar/new popups never peek over curtain
@@ -290,22 +352,53 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 
 		readyCh <- nil
 
+		escaped := false
 		var m winMsg
 		for {
 			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 			if int32(r) <= 0 {
 				break
 			}
-			if m.Message == wmUserKeepTop {
+			switch m.Message {
+			case wmHotKey:
+				if m.WParam == privacyEscapeHotkeyID {
+					escaped = true
+					destroyAll()
+					goto doneLoop
+				}
+			case wmUserKeepTop:
 				for _, h := range hwnds {
 					procSetWindowPos.Call(h, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 				}
+				continue
+			case wmUserRebuild:
+				_ = createCurtains(collectPrivacyRects())
 				continue
 			}
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
+	doneLoop:
 		destroyAll()
+		if escaped {
+			p.mu.Lock()
+			p.active.Store(false)
+			if p.autoOffTimer != nil {
+				p.autoOffTimer.Stop()
+				p.autoOffTimer = nil
+			}
+			if p.stopCh == stopCh {
+				close(p.stopCh)
+				p.stopCh = nil
+			}
+			p.tid = 0
+			p.doneCh = nil
+			cb := p.onEscape
+			p.mu.Unlock()
+			if cb != nil {
+				go cb()
+			}
+		}
 	}()
 
 	if err := <-readyCh; err != nil {
@@ -317,11 +410,32 @@ func (p *PrivacyScreen) SetEnabled(enable bool) error {
 	p.stopCh = stopCh
 	p.doneCh = doneCh
 	p.active.Store(true)
+	if autoOff > 0 {
+		p.scheduleAutoOffLocked(autoOff)
+	}
 	return nil
 }
 
+func (p *PrivacyScreen) scheduleAutoOffLocked(d time.Duration) {
+	p.autoOffTimer = time.AfterFunc(d, func() {
+		p.mu.Lock()
+		p.autoOffTimer = nil
+		wasActive := p.active.Load()
+		p.stopLocked()
+		cb := p.onEscape
+		p.mu.Unlock()
+		if wasActive && cb != nil {
+			cb()
+		}
+	})
+}
+
 func (p *PrivacyScreen) stopLocked() {
-	if !p.active.Swap(false) {
+	if p.autoOffTimer != nil {
+		p.autoOffTimer.Stop()
+		p.autoOffTimer = nil
+	}
+	if !p.active.Load() {
 		return
 	}
 	if p.stopCh != nil {
@@ -329,15 +443,29 @@ func (p *PrivacyScreen) stopLocked() {
 		p.stopCh = nil
 	}
 	if p.tid != 0 {
-		procPostThreadMessageW.Call(uintptr(p.tid), wmQuit, 0, 0)
-		p.tid = 0
+		for i := 0; i < 4; i++ {
+			r, _, _ := procPostThreadMessageW.Call(uintptr(p.tid), wmQuit, 0, 0)
+			if r != 0 {
+				break
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
 	}
 	if p.doneCh != nil {
 		select {
 		case <-p.doneCh:
-		case <-time.After(1500 * time.Millisecond):
+			p.active.Store(false)
+			p.tid = 0
+			p.doneCh = nil
+		case <-time.After(2500 * time.Millisecond):
+			// Retry once more; keep active=true if the curtain thread still refused to tear down
+			if p.tid != 0 {
+				procPostThreadMessageW.Call(uintptr(p.tid), wmQuit, 0, 0)
+			}
 		}
-		p.doneCh = nil
+	} else {
+		p.active.Store(false)
+		p.tid = 0
 	}
 }
 

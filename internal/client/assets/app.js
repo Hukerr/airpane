@@ -39,6 +39,17 @@ function saveUIPrefs() {
   try {
     localStorage.setItem(UI_PREFS_KEY, JSON.stringify(uiPrefs));
   } catch (_) {}
+  try {
+    if (window.clientSaveUIPrefs) {
+      window.clientSaveUIPrefs(JSON.stringify({
+        theme: uiPrefs.theme === 'light' ? 'light' : 'dark',
+        accent: uiPrefs.accent || 'blue',
+        hud_auto_hide: uiPrefs.hudMode !== 'top-pin',
+        show_stats: !!state.showStats,
+        hardware_cursor: !!state.hardwareCursor,
+      }));
+    }
+  } catch (_) {}
 }
 
 let uiPrefs = loadUIPrefs();
@@ -48,6 +59,7 @@ const state = {
   hostAlias: '',
   hostMAC: '',
   pin: '',
+  pinEditedInOverlay: false,
   autoConnect: false,
   fromHub: false,
   viewOnly: false,
@@ -80,6 +92,8 @@ const state = {
   reconnectAttempt: 0,
   iceWatchdogTimer: null,
   hasConnectedOnce: false,
+  connGen: 0,
+  sigAbort: null,
   pc: null,
   fastDC: null,
   ctrlDC: null,
@@ -159,10 +173,45 @@ function showToast(msg) {
   t._timer = setTimeout(() => t.classList.remove('show'), 2200);
 }
 
+const ALLOWED_CURSORS = new Set([
+  'default', 'auto', 'none', 'pointer', 'text', 'move', 'wait', 'progress',
+  'crosshair', 'help', 'not-allowed', 'ns-resize', 'ew-resize', 'nwse-resize',
+  'nesw-resize', 'grab', 'grabbing', 'col-resize', 'row-resize', 'all-scroll',
+  'zoom-in', 'zoom-out', 'copy', 'alias', 'context-menu', 'cell', 'vertical-text', 'no-drop',
+]);
+
+const MODIFIER_CODES = new Set([
+  'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
+  'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight',
+]);
+
+function normalizeHostAddrJS(raw) {
+  let a = String(raw || '').trim()
+    .replace(/：/g, ':')
+    .replace(/。/g, '.')
+    .replace(/^https?:\/\//i, '')
+    .split(/[/?#]/)[0]
+    .trim();
+  if (!a || /[\s@\\]/.test(a)) return '';
+  if (a.startsWith('[')) {
+    const closeIdx = a.indexOf(']');
+    if (closeIdx <= 1) return '';
+    if (closeIdx === a.length - 1) return a + ':9477';
+    if (a[closeIdx + 1] !== ':') return '';
+    const p = Number(a.slice(closeIdx + 2));
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return '';
+    return a;
+  }
+  const idx = a.lastIndexOf(':');
+  if (idx === -1) return a + ':9477';
+  const host = a.slice(0, idx);
+  const p = Number(a.slice(idx + 1));
+  if (!host || !Number.isInteger(p) || p < 1 || p > 65535) return '';
+  return `${host}:${p}`;
+}
+
 function hostBaseURL() {
-  let a = state.hostAddr.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-  if (!a.includes(':')) a += ':9477';
-  return 'http://' + a;
+  return 'http://' + normalizeHostAddrJS(state.hostAddr);
 }
 
 /* ================= Apple UI Preferences & Customization Engine ================= */
@@ -430,12 +479,13 @@ function sendCtrl(obj) {
   }
 }
 
-function getNormCoords(clientX, clientY) {
+function getNormCoords(clientX, clientY, clampOutside = true) {
   const v = $('remoteVideo');
   const rect = v.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
   if (state.fitMode === 'fill' || state.fitMode === 'none') {
-    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
     return { x: nx, y: ny };
   }
   const vw = v.videoWidth || rect.width;
@@ -455,8 +505,13 @@ function getNormCoords(clientX, clientY) {
     offsetX = 0;
     offsetY = (rect.height - renderH) / 2;
   }
-  const nx = Math.max(0, Math.min(1, (clientX - rect.left - offsetX) / renderW));
-  const ny = Math.max(0, Math.min(1, (clientY - rect.top - offsetY) / renderH));
+  const rx = clientX - rect.left - offsetX;
+  const ry = clientY - rect.top - offsetY;
+  if (!clampOutside && (rx < 0 || rx > renderW || ry < 0 || ry > renderH)) {
+    return null;
+  }
+  const nx = Math.max(0, Math.min(1, rx / Math.max(1, renderW)));
+  const ny = Math.max(0, Math.min(1, ry / Math.max(1, renderH)));
   return { x: nx, y: ny };
 }
 
@@ -464,7 +519,7 @@ function applyCursorStyle() {
   const vp = $('viewport');
   if (state.hardwareCursor) {
     vp.classList.remove('hide-cursor');
-    vp.style.cursor = state.remoteCursorCSS || 'default';
+    vp.style.cursor = ALLOWED_CURSORS.has(state.remoteCursorCSS) ? state.remoteCursorCSS : 'default';
   } else {
     vp.style.cursor = '';
     vp.classList.add('hide-cursor');
@@ -569,15 +624,19 @@ window.__onDiscoveredHosts = (hosts) => {
     list.innerHTML = '<div class="empty-hint">未自动发现被控端，请确认被控端已运行 AirPane.exe 或直接输入 IP 地址</div>';
     return;
   }
-  list.innerHTML = hosts.map(h => `
-    <div class="host-card" data-addr="${escHtml(h.ip)}:${h.port}" data-mac="${escHtml(h.mac || '')}">
+  list.innerHTML = hosts.map(h => {
+    const port = Number(h.port) || 9477;
+    const dispCnt = Number(h.display_count) || 1;
+    return `
+    <div class="host-card" data-addr="${escHtml(h.ip)}:${port}" data-mac="${escHtml(h.mac || '')}">
       <div>
-        <div class="host-card-title">${escHtml(h.hostname || 'AirPane 被控端')} <span class="muted">(${h.display_count || 1} 块屏幕${h.backend_label ? ' · ' + escHtml(h.backend_label) : ''})</span></div>
-        <div class="host-card-meta">${escHtml(h.ip)}:${h.port} · ${escHtml(h.gpu || 'GPU')}${h.mac ? ' · MAC ' + escHtml(h.mac) : ''}</div>
+        <div class="host-card-title">${escHtml(h.hostname || 'AirPane 被控端')} <span class="muted">(${dispCnt} 块屏幕${h.backend_label ? ' · ' + escHtml(h.backend_label) : ''})</span></div>
+        <div class="host-card-meta">${escHtml(h.ip)}:${port} · ${escHtml(h.gpu || 'GPU')}${h.mac ? ' · MAC ' + escHtml(h.mac) : ''}</div>
       </div>
       <button class="btn btn-primary">选择</button>
     </div>
-  `).join('');
+  `;
+  }).join('');
   list.querySelectorAll('.host-card').forEach(el => {
     el.addEventListener('click', () => {
       $('inputHost').value = el.dataset.addr;
@@ -665,6 +724,13 @@ function friendlyConnectError(err) {
 }
 
 /* ================= WebRTC Connection Lifecycle ================= */
+function updateWindowTitle() {
+  if (!window.clientSetTitle) return;
+  const prefix = state.popout ? '独立副屏' : (state.viewOnly ? '观看模式' : '控制中');
+  const label = state.hostAlias || state.hostAddr;
+  window.clientSetTitle(`AirPane · ${label} · ${prefix} #${state.displayId}`);
+}
+
 async function connect(isReconnect = false) {
   const errBox = $('connectError');
   errBox.classList.add('hidden');
@@ -672,6 +738,11 @@ async function connect(isReconnect = false) {
   state.reconnectTimer = null;
   clearTimeout(state.iceWatchdogTimer);
   state.iceWatchdogTimer = null;
+  if (state.sigAbort) {
+    try { state.sigAbort.abort(); } catch (_) {}
+    state.sigAbort = null;
+  }
+  const myGen = ++state.connGen;
   state.videoPaused = false;
   state.pressedButtons.clear();
 
@@ -680,7 +751,10 @@ async function connect(isReconnect = false) {
     state.reconnectAttempt = 0;
     state.hasConnectedOnce = false;
     const prevHost = state.hostAddr;
-    state.hostAddr = $('inputHost').value.trim();
+    const rawHost = $('inputHost').value.trim();
+    const normHost = normalizeHostAddrJS(rawHost);
+    state.hostAddr = normHost;
+    if (normHost && normHost !== rawHost) $('inputHost').value = normHost;
     if (prevHost && prevHost !== state.hostAddr) {
       state.hostMAC = '';
       updateWakeBtn();
@@ -690,11 +764,20 @@ async function connect(isReconnect = false) {
     state.hardwareCursor = $('chkHardwareCursor').checked;
     state.autoConnect = $('chkAutoConnect').checked;
     state.codec = $('selInitCodec').value;
+  } else {
+    state.hostAddr = normalizeHostAddrJS(state.hostAddr);
   }
 
   if (!state.hostAddr) {
-    errBox.textContent = '请输入被控端地址（例如 192.168.1.100:9477）';
-    errBox.classList.remove('hidden');
+    const msg = '请输入合法的被控端地址（例如 192.168.1.100:9477）';
+    if (state.fromHub) {
+      $('connectView').classList.add('hidden');
+      $('stageView').classList.remove('hidden');
+      showConnOverlay('error', '地址格式无效', msg);
+    } else {
+      errBox.textContent = msg;
+      errBox.classList.remove('hidden');
+    }
     return;
   }
 
@@ -728,25 +811,29 @@ async function connect(isReconnect = false) {
     state.ctrlDC = ctrlDC;
 
     ctrlDC.onopen = () => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
       state.reconnectAttempt = 0;
       state.hasConnectedOnce = true;
       $('reconnectBanner').classList.add('hidden');
-      if (state.wantPrivacyOnConnect) {
+      if (state.wantPrivacyOnConnect && !state.viewOnly) {
         state.wantPrivacyOnConnect = false;
         sendCtrl({ t: 'privacy_screen', priv: true });
       }
       // Hide connection overlay shortly after control channel opens (or immediately when video paints)
       setTimeout(() => {
-        if (pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
+        if (myGen === state.connGen && pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
       }, 650);
       clearInterval(state.pingTimer);
       state.pingTimer = setInterval(() => {
         if (!document.hidden) sendCtrl({ t: 'ping', ts: Date.now() });
       }, 2000);
     };
-    ctrlDC.onmessage = (ev) => handleHostControl(ev.data);
+    ctrlDC.onmessage = (ev) => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      handleHostControl(ev.data);
+    };
 
     // Separate video & audio streams completely eliminate Chromium A/V lip-sync delay!
     const videoStream = new MediaStream();
@@ -756,14 +843,18 @@ async function connect(isReconnect = false) {
     videoEl.srcObject = videoStream;
     videoEl.muted = true;
     videoEl.onresize = () => {
+      if (myGen !== state.connGen) return;
       if (videoEl.videoWidth > 0) hideConnOverlay();
       updateStatsHUD();
     };
-    videoEl.onloadeddata = () => hideConnOverlay();
+    videoEl.onloadeddata = () => {
+      if (myGen === state.connGen) hideConnOverlay();
+    };
     audioEl.srcObject = audioStream;
     audioEl.muted = state.muted;
 
     pc.ontrack = (ev) => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
       if (ev.track.kind === 'video') {
         videoStream.addTrack(ev.track);
         if (ev.receiver) {
@@ -786,7 +877,7 @@ async function connect(isReconnect = false) {
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc !== state.pc) return;
+      if (myGen !== state.connGen || pc !== state.pc) return;
       if (pc.connectionState === 'connected') {
         clearTimeout(state.reconnectTimer);
         state.reconnectTimer = null;
@@ -795,10 +886,10 @@ async function connect(isReconnect = false) {
         state.reconnectAttempt = 0;
         state.hasConnectedOnce = true;
         $('reconnectBanner').classList.add('hidden');
-        if (state.fromHub) {
+        if (state.fromHub && videoEl.videoWidth === 0) {
           showConnOverlay('connecting', `已连上 ${targetLabel}`, '正在接收首帧超清画面...');
           setTimeout(() => {
-            if (pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
+            if (myGen === state.connGen && pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
           }, 900);
         } else {
           hideConnOverlay();
@@ -824,7 +915,9 @@ async function connect(isReconnect = false) {
     };
 
     const offer = await pc.createOffer();
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
     await pc.setLocalDescription(offer);
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
@@ -836,8 +929,10 @@ async function connect(isReconnect = false) {
         }
       };
     });
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
     const sigAbort = new AbortController();
+    state.sigAbort = sigAbort;
     const sigTimeout = setTimeout(() => sigAbort.abort(), 12000);
     let resp;
     try {
@@ -866,7 +961,9 @@ async function connect(isReconnect = false) {
       });
     } finally {
       clearTimeout(sigTimeout);
+      if (state.sigAbort === sigAbort) state.sigAbort = null;
     }
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
     if (resp.status === 401) {
       const e = new Error('PIN 码错误');
@@ -879,13 +976,22 @@ async function connect(isReconnect = false) {
     }
 
     const ans = await resp.json();
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
     await pc.setRemoteDescription({ type: ans.type, sdp: ans.sdp });
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+
+    if (state.pinEditedInOverlay) {
+      state.pinEditedInOverlay = false;
+      if (state.fromHub && window.clientSyncDevicePIN) {
+        window.clientSyncDevicePIN(state.hostAddr, state.pin);
+      }
+    }
 
     if (ans.host_mac) {
       state.hostMAC = ans.host_mac;
       updateWakeBtn();
     }
-    if (!state.popout && !isReconnect && window.clientSaveConfig) {
+    if (!state.fromHub && !state.popout && !isReconnect && window.clientSaveConfig) {
       await window.clientSaveConfig(
         state.hostAddr, state.hostMAC, state.pin, state.fps, state.bitrateKbps,
         state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
@@ -908,17 +1014,23 @@ async function connect(isReconnect = false) {
 
     $('connectView').classList.add('hidden');
     $('stageView').classList.remove('hidden');
-    $('reconnectBanner').classList.add('hidden');
-    if (!isReconnect && pc.connectionState !== 'connected') {
-      showConnOverlay('connecting', `正在建立直连通道`, `信令握手成功，正在打通 ${targetLabel} 音视频直连...`);
+    if (pc.connectionState !== 'connected') {
+      if (!isReconnect) {
+        showConnOverlay('connecting', `正在建立直连通道`, `信令握手成功，正在打通 ${targetLabel} 音视频直连...`);
+      }
       state.iceWatchdogTimer = setTimeout(() => {
-        if (pc === state.pc && pc.connectionState !== 'connected' && !state.hasConnectedOnce) {
+        if (myGen !== state.connGen || pc !== state.pc || pc.connectionState === 'connected') return;
+        if (!isReconnect && !state.hasConnectedOnce) {
           disconnect(false);
           showConnOverlay(
             'error',
             '视频直连通道超时',
             '信令握手已成功，但 10 秒内未能建立 WebRTC UDP 连接。请在被控端「本机被控」点击「一键配置防火墙」，确保专网与公网均已放行后重试。'
           );
+        } else if (!state.manualDisconnect) {
+          try { pc.close(); } catch (_) {}
+          if (state.pc === pc) state.pc = null;
+          scheduleReconnect();
         }
       }, 10000);
     }
@@ -940,21 +1052,19 @@ async function connect(isReconnect = false) {
       scheduleCloseHud(2000);
     }
 
+    if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
     if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
-    if (window.clientSetTitle) {
-      const prefix = state.popout ? '独立副屏' : (state.viewOnly ? '观看模式' : '控制中');
-      const label = state.hostAlias || state.hostAddr;
-      window.clientSetTitle(`AirPane · ${label} · ${prefix} #${state.displayId}`);
-    }
+    updateWindowTitle();
     $('viewport').focus();
   } catch (e) {
-    if (isReconnect && !state.manualDisconnect) {
+    if (myGen !== state.connGen) return;
+    if (isReconnect && !state.manualDisconnect && !(e && e.needPin)) {
       scheduleReconnect();
       return;
     }
     disconnect(false);
     const info = friendlyConnectError(e);
-    if (state.fromHub) {
+    if (state.fromHub || isReconnect || (e && e.needPin && !$('stageView').classList.contains('hidden'))) {
       $('connectView').classList.add('hidden');
       $('stageView').classList.remove('hidden');
       showConnOverlay('error', info.title, info.desc, { needPin: !!info.needPin });
@@ -963,8 +1073,10 @@ async function connect(isReconnect = false) {
       errBox.classList.remove('hidden');
     }
   } finally {
-    $('btnConnect').disabled = false;
-    $('btnConnect').textContent = '立即连接';
+    if (myGen === state.connGen) {
+      $('btnConnect').disabled = false;
+      $('btnConnect').textContent = '立即连接';
+    }
   }
 }
 
@@ -986,6 +1098,11 @@ function scheduleReconnect() {
 
 function disconnect(showLauncher = true) {
   state.manualDisconnect = true;
+  state.connGen++;
+  if (state.sigAbort) {
+    try { state.sigAbort.abort(); } catch (_) {}
+    state.sigAbort = null;
+  }
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
   clearTimeout(state.iceWatchdogTimer);
@@ -1145,7 +1262,7 @@ function handleHostControl(raw) {
       if (msg.err) showToast(msg.err);
       break;
     case 'cursor':
-      if (msg.txt) {
+      if (msg.txt && ALLOWED_CURSORS.has(msg.txt)) {
         state.remoteCursorCSS = msg.txt;
         if (state.hardwareCursor) applyCursorStyle();
       }
@@ -1164,6 +1281,13 @@ function handleHostControl(raw) {
 }
 
 /* ================= Multi-Monitor Bar & 2D Topology ================= */
+function updateHandleLabel() {
+  if (!$('handleLabel')) return;
+  const cur = getCurrentDisplay();
+  const base = cur ? `${cur.primary ? '主屏' : '屏幕'} ${Number(cur.id) || state.displayId}` : `屏 ${state.displayId}`;
+  $('handleLabel').textContent = state.viewOnly ? `观看 · ${base}` : base;
+}
+
 function switchToDisplay(id) {
   const exists = (state.displays || []).some(d => d.id === id);
   if (!exists || id === state.displayId) return;
@@ -1173,24 +1297,22 @@ function switchToDisplay(id) {
   if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
   if (!$('minimapModal').classList.contains('hidden')) renderMinimap();
   showToast(`已切换到屏幕 #${id}`);
-  if (window.clientSetTitle) {
-    window.clientSetTitle(`AirPane 控制端 · 屏 #${id} (${state.hostAddr})`);
-  }
+  updateWindowTitle();
 }
 
 function renderMonitorBar() {
   const bar = $('monitorBar');
-  bar.innerHTML = (state.displays || []).map(d => `
-    <div class="mon-chip ${d.id === state.displayId ? 'active' : ''}" title="${escHtml(d.label)} · ${escHtml(d.adapter_name || 'GPU')} (Ctrl+Alt+${d.id})">
-      <button class="mon-switch" data-id="${d.id}">${d.primary ? '主' : '屏'}${d.id}</button>
-      <button class="mon-pop" data-id="${d.id}" title="弹出独立窗口同时查看屏幕 #${d.id}">${SVG_POPOUT}</button>
+  bar.innerHTML = (state.displays || []).map(d => {
+    const id = Number(d.id) || 1;
+    return `
+    <div class="mon-chip ${id === state.displayId ? 'active' : ''}" title="${escHtml(d.label)} · ${escHtml(d.adapter_name || 'GPU')} (Ctrl+Alt+${id})">
+      <button class="mon-switch" data-id="${id}">${d.primary ? '主' : '屏'}${id}</button>
+      <button class="mon-pop" data-id="${id}" title="弹出独立窗口同时查看屏幕 #${id}">${SVG_POPOUT}</button>
     </div>
-  `).join('');
+  `;
+  }).join('');
 
-  if ($('handleLabel')) {
-    const cur = getCurrentDisplay();
-    $('handleLabel').textContent = cur ? `${cur.primary ? '主屏' : '屏幕'} ${cur.id}` : `屏 ${state.displayId}`;
-  }
+  updateHandleLabel();
 
   bar.querySelectorAll('.mon-switch').forEach(btn => {
     btn.addEventListener('click', () => switchToDisplay(Number(btn.dataset.id)));
@@ -1231,17 +1353,22 @@ function renderMinimap() {
   const oy = (ch - totalH * scale) / 2;
 
   canvas.innerHTML = ds.map(d => {
-    const left = Math.round(ox + (d.x - minX) * scale);
-    const top = Math.round(oy + (d.y - minY) * scale);
-    const w = Math.max(44, Math.round(d.width * scale) - 3);
-    const h = Math.max(30, Math.round(d.height * scale) - 3);
+    const id = Number(d.id) || 1;
+    const dw = Number(d.width) || 0;
+    const dh = Number(d.height) || 0;
+    const dx = Number(d.x) || 0;
+    const dy = Number(d.y) || 0;
+    const left = Math.round(ox + (dx - minX) * scale);
+    const top = Math.round(oy + (dy - minY) * scale);
+    const w = Math.max(44, Math.round(dw * scale) - 3);
+    const h = Math.max(30, Math.round(dh * scale) - 3);
     const gpuShort = (d.adapter_name || '').includes('NVIDIA') ? 'RTX' : ((d.adapter_name || '').includes('Intel') ? 'Intel' : 'GPU');
     return `
-      <div class="mm-screen ${d.id === state.displayId ? 'active' : ''}" data-id="${d.id}"
+      <div class="mm-screen ${id === state.displayId ? 'active' : ''}" data-id="${id}"
            style="left:${left}px;top:${top}px;width:${w}px;height:${h}px;" title="${escHtml(d.label)} · ${escHtml(d.adapter_name || '')}">
-        <button class="mm-pop" data-id="${d.id}" title="弹出独立窗口">${SVG_POPOUT}</button>
-        <div class="mm-title">${d.primary ? '主' : '屏'}${d.id}</div>
-        <div class="mm-sub">${d.width}×${d.height} · ${gpuShort}</div>
+        <button class="mm-pop" data-id="${id}" title="弹出独立窗口">${SVG_POPOUT}</button>
+        <div class="mm-title">${d.primary ? '主' : '屏'}${id}</div>
+        <div class="mm-sub">${dw}×${dh} · ${gpuShort}</div>
       </div>
     `;
   }).join('');
@@ -1295,22 +1422,27 @@ function updateWakeBtn() {
   }
 }
 
-function setStatsOverlayVisible(on) {
+function setStatsOverlayVisible(on, persist = true) {
   state.showStats = !!on;
   $('statsOverlay').classList.toggle('hidden', !state.showStats);
   $('btnStats').classList.toggle('active', state.showStats);
   if (state.showStats) {
     positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
   }
+  if (persist) saveUIPrefs();
   if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
 function toggleStatsOverlay() {
-  setStatsOverlayVisible(!state.showStats);
+  setStatsOverlayVisible(!state.showStats, true);
 }
 
 function openQuickText() {
+  if (state.viewOnly) {
+    showToast('当前为仅观看模式，已禁止操控');
+    return;
+  }
   closePopovers();
   sendCtrl({ t: 'release_all_keys' });
   $('quickTextBar').classList.remove('hidden');
@@ -1325,6 +1457,11 @@ function closeQuickText() {
 }
 
 function sendQuickText() {
+  if (state.viewOnly) {
+    closeQuickText();
+    showToast('当前为仅观看模式，已禁止操控');
+    return;
+  }
   const txt = $('quickTextInput').value;
   if (txt) {
     sendCtrl({ t: 'unicode_text', txt });
@@ -1486,9 +1623,7 @@ function updateViewOnlyBtn() {
   const txt = $('viewOnlyText');
   if (btn) btn.classList.toggle('active', state.viewOnly);
   if (txt) txt.textContent = state.viewOnly ? '仅观看' : '操控中';
-  if ($('handleLabel')) {
-    $('handleLabel').textContent = (state.viewOnly ? '观看 · 屏 ' : '屏 ') + state.displayId;
-  }
+  updateHandleLabel();
 }
 
 function updatePrivacyBtn() {
@@ -1498,17 +1633,33 @@ function updatePrivacyBtn() {
   if (txt) txt.textContent = state.privacyScreen ? '隐私中' : '隐私屏';
 }
 
+async function toggleFullscreenUI() {
+  if (!window.clientToggleFullscreen) return;
+  try {
+    const isFS = await window.clientToggleFullscreen();
+    $('btnFullscreen')?.classList.toggle('active', !!isFS);
+  } catch (_) {}
+}
+
 // Native Go callbacks
 window.__onNativeKey = (vk, scan, down, ext) => {
   if (!state.pc || state.viewOnly) return;
+  if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
   sendCtrl({ t: 'key', vk, sc: scan, dn: down, ext });
 };
 window.__onToggleGameMode = () => {
-  if (!state.pc) return;
+  if (!state.pc || state.viewOnly) {
+    if (state.pc && state.viewOnly) showToast('当前为仅观看模式，请先切换为操控中');
+    return;
+  }
   sendCtrl({ t: 'release_all_keys' });
   setGameMode(!state.gameMode);
 };
-window.__onToggleStats = () => { if (state.pc) toggleStatsOverlay(); };
+window.__onToggleStats = () => {
+  if (!state.pc) return;
+  sendCtrl({ t: 'release_all_keys' });
+  toggleStatsOverlay();
+};
 window.__onQuickText = () => {
   if (!state.pc) return;
   if ($('quickTextBar').classList.contains('hidden')) openQuickText();
@@ -1520,7 +1671,7 @@ window.__onSwitchDisplay = (id) => {
   switchToDisplay(id);
 };
 window.__onLocalClipboard = (txt) => {
-  if (!state.pc || state.popout) return;
+  if (!state.pc || state.popout || state.viewOnly) return;
   sendCtrl({ t: 'clipboard', txt });
 };
 window.__onClipToast = (msg) => showToast(msg);
@@ -1536,7 +1687,8 @@ function bindStageInput() {
       if (e.movementX || e.movementY) queueRelativeMouse(e.movementX, e.movementY);
       return;
     }
-    const p = getNormCoords(e.clientX, e.clientY);
+    const p = getNormCoords(e.clientX, e.clientY, true);
+    if (!p) return;
     queueAbsoluteMouse(p.x, p.y);
   });
 
@@ -1544,11 +1696,13 @@ function bindStageInput() {
     if (!state.pc || state.viewOnly) return;
     e.preventDefault();
     vp.focus();
-    state.pressedButtons.add(e.button);
     if (state.gameMode && document.pointerLockElement) {
+      state.pressedButtons.add(e.button);
       sendCtrl({ t: 'mouse_btn', btn: e.button, dn: true, hp: false });
     } else {
-      const p = getNormCoords(e.clientX, e.clientY);
+      const p = getNormCoords(e.clientX, e.clientY, false);
+      if (!p) return;
+      state.pressedButtons.add(e.button);
       sendCtrl({ t: 'mouse_btn', btn: e.button, dn: true, hp: true, x: p.x, y: p.y });
     }
   });
@@ -1559,7 +1713,11 @@ function bindStageInput() {
     if (state.gameMode && document.pointerLockElement) {
       sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: false });
     } else {
-      const p = getNormCoords(e.clientX, e.clientY);
+      const p = getNormCoords(e.clientX, e.clientY, true);
+      if (!p) {
+        sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: false });
+        return;
+      }
       sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: true, x: p.x, y: p.y });
     }
   });
@@ -1600,7 +1758,7 @@ function bindStageInput() {
 
     if (e.code === 'F11' && !state.gameMode) {
       e.preventDefault();
-      if (window.clientToggleFullscreen) window.clientToggleFullscreen();
+      toggleFullscreenUI();
       return;
     }
     if (state.viewOnly) return;
@@ -1612,14 +1770,15 @@ function bindStageInput() {
 
   window.addEventListener('keyup', (e) => {
     if (!state.pc || state.viewOnly) return;
-    if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+    const inInput = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
+    if (inInput && !MODIFIER_CODES.has(e.code)) return;
     if (e.code === 'F11' && !state.gameMode) {
       e.preventDefault();
       return;
     }
     const mapped = CODE_TO_VK[e.code];
     if (!mapped) return;
-    e.preventDefault();
+    if (!inInput) e.preventDefault();
     sendCtrl({ t: 'key', vk: mapped[0], dn: false, ext: mapped[1] });
   });
 
@@ -1631,6 +1790,10 @@ function bindStageInput() {
 
 /* ================= File Upload & Remote File Browser ================= */
 function uploadFiles(fileList) {
+  if (state.viewOnly) {
+    showToast('当前为仅观看模式，已禁止上传文件');
+    return;
+  }
   const files = Array.from(fileList || []);
   if (!files.length) return;
   let idx = 0;
@@ -1702,12 +1865,15 @@ async function loadRemoteFiles(dir) {
       list.innerHTML = '<div class="empty-hint">当前目录为空</div>';
       return;
     }
-    list.innerHTML = entries.map(e => `
-      <div class="file-item" data-path="${encodeURIComponent(e.path)}" data-dir="${e.is_dir}">
-        <span class="file-name">${e.is_dir ? SVG_FOLDER : SVG_FILE}<span>${escHtml(e.name)}</span></span>
-        <span class="file-size">${e.is_dir ? '文件夹' : formatSize(e.size)}</span>
+    list.innerHTML = entries.map(e => {
+      const isDir = Boolean(e.is_dir);
+      return `
+      <div class="file-item" data-path="${encodeURIComponent(e.path || '')}" data-dir="${isDir ? 'true' : 'false'}">
+        <span class="file-name">${isDir ? SVG_FOLDER : SVG_FILE}<span>${escHtml(e.name)}</span></span>
+        <span class="file-size">${isDir ? '文件夹' : formatSize(Number(e.size) || 0)}</span>
       </div>
-    `).join('');
+    `;
+    }).join('');
     list.querySelectorAll('.file-item').forEach(el => {
       el.addEventListener('click', () => {
         const p = decodeURIComponent(el.dataset.path);
@@ -1764,13 +1930,14 @@ function bindCustomizationUI() {
     state.hardwareCursor = e.target.checked;
     applyViewportStyle();
     sendCtrl({ t: 'set_stream', dm: !state.hardwareCursor });
+    saveUIPrefs();
     persistClientConfig();
     showToast(state.hardwareCursor ? '已开启本地零延迟光标' : '已切回视频内嵌远端光标');
   });
   $('chkStageHookHotkeys').addEventListener('change', (e) => {
     state.hookHotkeys = e.target.checked;
     updateHotkeyBtn();
-    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys);
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     persistClientConfig();
   });
   $('chkStageAudio').addEventListener('change', (e) => {
@@ -1888,7 +2055,7 @@ function bindCustomizationUI() {
 }
 
 function persistClientConfig() {
-  if (!state.popout && window.clientSaveConfig) {
+  if (!state.fromHub && !state.popout && window.clientSaveConfig) {
     window.clientSaveConfig(
       state.hostAddr, state.hostMAC, state.pin, state.fps, state.bitrateKbps,
       state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
@@ -1907,22 +2074,26 @@ async function init() {
 
   let dragDepth = 0;
   document.addEventListener('dragenter', (e) => {
-    if (!state.pc) return;
     e.preventDefault();
+    if (!state.pc || state.viewOnly) return;
     dragDepth++;
     $('dropOverlay').classList.remove('hidden');
   });
-  document.addEventListener('dragover', (e) => { if (state.pc) e.preventDefault(); });
+  document.addEventListener('dragover', (e) => { e.preventDefault(); });
   document.addEventListener('dragleave', (e) => {
-    if (!state.pc) return;
+    if (!state.pc || state.viewOnly) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) $('dropOverlay').classList.add('hidden');
   });
   document.addEventListener('drop', (e) => {
-    if (!state.pc) return;
     e.preventDefault();
     dragDepth = 0;
     $('dropOverlay').classList.add('hidden');
+    if (!state.pc) return;
+    if (state.viewOnly) {
+      showToast('当前为仅观看模式，已禁止上传文件');
+      return;
+    }
     if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
       uploadFiles(e.dataTransfer.files);
     }
@@ -1979,13 +2150,20 @@ async function init() {
     state.viewOnly = !state.viewOnly;
     if (state.viewOnly) {
       setGameMode(false);
+      closeQuickText();
       sendCtrl({ t: 'release_all_keys' });
     }
+    if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
     if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     updateViewOnlyBtn();
+    updateWindowTitle();
     showToast(state.viewOnly ? '已切换：仅观看模式（防误触键鼠）' : '已切换：完全操控模式');
   });
   $('btnPrivacyScreen').addEventListener('click', () => {
+    if (state.viewOnly) {
+      showToast('当前为仅观看模式，无法切换被控端隐私屏');
+      return;
+    }
     const next = !state.privacyScreen;
     sendCtrl({ t: 'privacy_screen', priv: next });
     showToast(next ? '正在开启被控端隐私屏（黑屏防窥）...' : '正在恢复被控端屏幕显示...');
@@ -1993,7 +2171,7 @@ async function init() {
   $('btnHotkeyHook').addEventListener('click', () => {
     state.hookHotkeys = !state.hookHotkeys;
     updateHotkeyBtn();
-    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys);
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     showToast(state.hookHotkeys ? '已开启系统热键发往被控端' : '已关闭系统热键拦截');
   });
   $('btnQuickText').addEventListener('click', () => {
@@ -2013,7 +2191,7 @@ async function init() {
     sendCtrl({ t: 'set_stream', aud: !state.muted });
   });
   $('btnFullscreen').addEventListener('click', () => {
-    if (window.clientToggleFullscreen) window.clientToggleFullscreen();
+    toggleFullscreenUI();
   });
   $('btnPinHud').addEventListener('click', () => {
     uiPrefs.hudMode = state.hudPinned ? 'top-auto' : 'top-pin';
@@ -2035,6 +2213,7 @@ async function init() {
       const nextPin = $('connPinInput').value.trim();
       $('inputPin').value = nextPin;
       state.pin = nextPin;
+      state.pinEditedInOverlay = true;
     }
     connect(false);
   };
@@ -2043,8 +2222,13 @@ async function init() {
     if (e.key === 'Enter') retryFromOverlay();
   });
   $('btnConnClose')?.addEventListener('click', () => {
-    disconnect(false);
-    if (window.clientCloseWindow) window.clientCloseWindow();
+    if (state.fromHub && window.clientCloseWindow) {
+      disconnect(false);
+      window.clientCloseWindow();
+      return;
+    }
+    hideConnOverlay();
+    disconnect(true);
   });
   $('btnDisconnect').addEventListener('click', () => {
     if (state.fromHub && window.clientCloseWindow) {
@@ -2056,6 +2240,10 @@ async function init() {
   });
 
   $('btnCombos').addEventListener('click', () => {
+    if (state.viewOnly) {
+      showToast('当前为仅观看模式，已禁止发送组合键');
+      return;
+    }
     const open = $('comboModal').classList.contains('hidden');
     closePopovers();
     if (open) {
@@ -2065,6 +2253,11 @@ async function init() {
   });
   document.querySelectorAll('.combo-item').forEach(btn => {
     btn.addEventListener('click', () => {
+      if (state.viewOnly) {
+        closePopovers();
+        showToast('当前为仅观看模式，已禁止发送组合键');
+        return;
+      }
       sendCtrl({ t: 'combo', txt: btn.dataset.combo });
       closePopovers();
       showToast('已发送组合键到被控端');
@@ -2106,8 +2299,12 @@ async function init() {
   $('btnFiles').addEventListener('click', async () => {
     if (window.clientOpenDualFiles) {
       closePopovers();
-      await window.clientOpenDualFiles(state.hostAddr, state.pin, state.hostAlias || state.hostAddr);
-      showToast('已打开双栏高速文件传输窗口');
+      try {
+        await window.clientOpenDualFiles(state.hostAddr, state.pin, state.hostAlias || state.hostAddr);
+        showToast('已打开双栏高速文件传输窗口');
+      } catch (e) {
+        showToast('打开文件传输窗口失败：' + e);
+      }
       return;
     }
     const open = $('fileDrawer').classList.contains('hidden');
@@ -2123,11 +2320,23 @@ async function init() {
     e.target.value = '';
   });
   $('btnOpenHostDir').addEventListener('click', async () => {
-    await fetch(`${hostBaseURL()}/api/files/open`, {
-      method: 'POST',
-      headers: { 'X-AirPane-PIN': state.pin },
-    });
-    showToast('已在被控端打开文件接收目录');
+    if (state.viewOnly) {
+      showToast('当前为仅观看模式，已禁止在被控端打开目录');
+      return;
+    }
+    try {
+      const resp = await fetch(`${hostBaseURL()}/api/files/open`, {
+        method: 'POST',
+        headers: { 'X-AirPane-PIN': state.pin },
+      });
+      if (!resp.ok) {
+        showToast('打开失败：' + ((await resp.text()) || ('HTTP ' + resp.status)));
+        return;
+      }
+      showToast('已在被控端打开文件接收目录');
+    } catch (e) {
+      showToast('打开失败：' + e.message);
+    }
   });
   $('btnDirUp').addEventListener('click', () => {
     if (state.parentDir) loadRemoteFiles(state.parentDir);
@@ -2142,6 +2351,20 @@ async function init() {
 
   try {
     const boot = await window.clientGetBootstrap();
+    if (boot && boot.prefs) {
+      const p = boot.prefs;
+      if (p.theme === 'light') uiPrefs.theme = 'light';
+      else if (p.theme === 'dark' && uiPrefs.theme !== 'oled') uiPrefs.theme = 'dark';
+      if (p.accent) uiPrefs.accent = p.accent;
+      if (typeof p.hud_auto_hide === 'boolean') {
+        if (!p.hud_auto_hide) uiPrefs.hudMode = 'top-pin';
+        else if (uiPrefs.hudMode === 'top-pin') uiPrefs.hudMode = 'top-auto';
+      }
+      if (typeof p.show_stats === 'boolean') {
+        setStatsOverlayVisible(p.show_stats, false);
+      }
+      applyUIPrefs();
+    }
     if (boot && boot.config) {
       $('inputHost').value = boot.config.host_addr || '';
       state.hostMAC = boot.config.host_mac || '';
@@ -2153,6 +2376,9 @@ async function init() {
       state.profile = boot.config.profile || 'office';
       state.hookHotkeys = boot.config.hook_hotkeys !== false;
       state.hardwareCursor = boot.config.hardware_cursor !== false;
+      if (boot.prefs && typeof boot.prefs.hardware_cursor === 'boolean') {
+        state.hardwareCursor = boot.prefs.hardware_cursor;
+      }
       state.autoConnect = !!boot.config.auto_connect;
       $('chkHookHotkeys').checked = state.hookHotkeys;
       $('chkHardwareCursor').checked = state.hardwareCursor;
@@ -2180,11 +2406,18 @@ async function init() {
       state.fromHub = !!o.AutoConn;
       state.viewOnly = !!o.ViewOnly;
       state.wantPrivacyOnConnect = !!o.PrivacyScreen;
+      if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
       if (o.Alias) state.hostAlias = o.Alias;
       if (o.Profile) state.profile = o.Profile;
       if (o.DisplayID > 0) state.displayId = o.DisplayID;
       if (o.AutoConn) {
-        // CRITICAL: Always override host & PIN directly (even empty PIN) so stale client.json PIN never leaks!
+        // CRITICAL: Always override host, PIN, MAC & stream defaults so stale standalone client.json never leaks into Hub sessions!
+        state.hostMAC = '';
+        state.codec = 'auto';
+        state.maxHeight = 0;
+        state.fps = 60;
+        state.bitrateKbps = state.profile === 'game' ? 40000 : 25000;
+        $('selInitCodec').value = state.codec;
         $('inputHost').value = o.HostAddr || '';
         $('inputPin').value = o.PIN || '';
         await connect(false);

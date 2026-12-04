@@ -6,10 +6,12 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -63,6 +66,12 @@ type DashboardSnapshot struct {
 	Sessions          []SessionSnapshot         `json:"sessions"`
 }
 
+type pinAttemptState struct {
+	failures    int
+	firstFailAt time.Time
+	lockedUntil time.Time
+}
+
 // Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, privacy screen, and WebRTC sessions.
 type Server struct {
 	cfgStore *ConfigStore
@@ -75,6 +84,11 @@ type Server struct {
 	sessions    map[string]*Session
 	onChange    func()
 	onShowPanel func()
+	stopping    atomic.Bool
+
+	// Per-IP PIN brute-force protection
+	pinRateMu sync.Mutex
+	pinRates  map[string]*pinAttemptState
 
 	// Cached hardware discovery to eliminate idle DXGI/NIC/schtasks polling
 	cacheMu        sync.RWMutex
@@ -110,14 +124,19 @@ type Server struct {
 
 func NewServer(cfgStore *ConfigStore) *Server {
 	cfg := cfgStore.Get()
-	return &Server{
+	s := &Server{
 		cfgStore: cfgStore,
 		transfer: transfer.NewManager(cfg.ReceiveDir),
 		audio:    capture.NewAudioBroadcaster(),
 		clipSync: winapi.NewClipboardSync(),
 		privacy:  winapi.NewPrivacyScreen(),
 		sessions: make(map[string]*Session),
+		pinRates: make(map[string]*pinAttemptState),
 	}
+	s.privacy.SetOnEscape(func() {
+		s.broadcastPrivacyUpdate()
+	})
+	return s
 }
 
 func (s *Server) SetOnChange(fn func()) {
@@ -133,6 +152,10 @@ func (s *Server) SetOnShowPanel(fn func()) {
 }
 
 func appendHostLog(msg string) {
+	// Never pollute the live user's %APPDATA%\AirPane\host.log during automated `go test` runs
+	if flag.Lookup("test.v") != nil {
+		return
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		return
@@ -244,29 +267,33 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	cfg := s.cfgStore.Get()
 	winapi.SetPreventSystemSleep(cfg.PreventSleep)
 
+	conflict := false
 	ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
 	if err != nil {
 		// Fall back in-memory without corrupting the saved port in host.json,
 		// and record portConflict so the UI alerts the user immediately.
-		s.portConflict = true
+		conflict = true
 		appendHostLog(fmt.Sprintf("TCP port %d already in use (%v); falling back to ephemeral port", cfg.Port, err))
 		ln, err = net.Listen("tcp4", "0.0.0.0:0")
 		if err != nil {
 			cancel()
 			return "", err
 		}
-	} else {
-		s.portConflict = false
 	}
+	s.mu.Lock()
 	s.listener = ln
 	s.boundPort = ln.Addr().(*net.TCPAddr).Port
+	s.portConflict = conflict
+	s.mu.Unlock()
 
 	// Bind single well-known UDP mux port (9479) for firewall-friendly WebRTC ICE.
 	// Falls back silently to ephemeral UDP ports if 9479 is occupied.
 	if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort}); err == nil {
+		s.mu.Lock()
 		s.udpMuxConn = udpConn
 		s.udpMux = webrtc.NewICEUDPMux(nil, udpConn)
 		s.webrtcUDPPort = protocol.DefaultWebRTCUDPPort
+		s.mu.Unlock()
 	} else {
 		appendHostLog(fmt.Sprintf("WebRTC UDP mux port %d unavailable (%v); using ephemeral UDP", protocol.DefaultWebRTCUDPPort, err))
 	}
@@ -279,11 +306,11 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/privacy", s.withRecovery(s.withCORS(s.withPIN(s.handlePrivacy))))
 	mux.HandleFunc("/api/signal/offer", s.withRecovery(s.withCORS(s.withPIN(s.handleOffer))))
 	mux.HandleFunc("/api/clipboard/image", s.withRecovery(s.withCORS(s.withPIN(s.handleClipboardImage))))
-	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleUpload))))
+	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withPIN(s.withControlRequired(s.transfer.HandleUpload)))))
 	mux.HandleFunc("/api/files/list", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleList))))
-	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleMkdir))))
+	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withPIN(s.withControlRequired(s.transfer.HandleMkdir)))))
 	mux.HandleFunc("/api/files/download", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleDownload))))
-	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleOpenFolder))))
+	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withPIN(s.withControlRequired(s.transfer.HandleOpenFolder)))))
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -326,9 +353,13 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 			Version:      protocol.Version,
 		}
 	}); err == nil {
+		s.mu.Lock()
 		s.discoverOK = true
+		s.mu.Unlock()
 	} else {
+		s.mu.Lock()
 		s.discoverOK = false
+		s.mu.Unlock()
 		appendHostLog(fmt.Sprintf("UDP discovery port %d unavailable (%v)", cfg.DiscoverPort, err))
 	}
 
@@ -359,14 +390,7 @@ func (s *Server) broadcastControl(msg protocol.ControlMessage) {
 	s.mu.RUnlock()
 }
 
-func (s *Server) SetPrivacyScreen(enable bool) error {
-	if s.privacy == nil {
-		return nil
-	}
-	if err := s.privacy.SetEnabled(enable); err != nil {
-		return err
-	}
-	// Broadcast updated privacy status to all connected remote controllers
+func (s *Server) broadcastPrivacyUpdate() {
 	s.mu.RLock()
 	active := make([]*Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
@@ -377,6 +401,23 @@ func (s *Server) SetPrivacyScreen(enable bool) error {
 		sess.pushStatus()
 	}
 	s.notifyStateChanged()
+}
+
+func (s *Server) SetPrivacyScreen(enable bool) error {
+	return s.SetPrivacyScreenWithTimer(enable, 0)
+}
+
+func (s *Server) SetPrivacyScreenWithTimer(enable bool, autoOff time.Duration) error {
+	if s.privacy == nil {
+		return nil
+	}
+	if enable && s.stopping.Load() {
+		return nil
+	}
+	if err := s.privacy.SetEnabledFor(enable, autoOff); err != nil {
+		return err
+	}
+	s.broadcastPrivacyUpdate()
 	return nil
 }
 
@@ -388,27 +429,33 @@ func (s *Server) PrivacyScreenEnabled() bool {
 }
 
 func (s *Server) Stop() {
+	s.stopping.Store(true)
 	winapi.SetPreventSystemSleep(false)
-	if s.privacy != nil {
-		s.privacy.Close()
+	// Shut down HTTP server FIRST so no concurrent /api/signal/offer can race on udpMux or sessions!
+	if s.httpServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.httpServer.Shutdown(ctx)
+		cancel()
 	}
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.DisconnectAll()
 	s.audio.Stop()
-	if s.udpMux != nil {
-		_ = s.udpMux.Close()
-		s.udpMux = nil
+	s.mu.Lock()
+	mux := s.udpMux
+	s.udpMux = nil
+	conn := s.udpMuxConn
+	s.udpMuxConn = nil
+	s.mu.Unlock()
+	if mux != nil {
+		_ = mux.Close()
 	}
-	if s.udpMuxConn != nil {
-		_ = s.udpMuxConn.Close()
-		s.udpMuxConn = nil
+	if conn != nil {
+		_ = conn.Close()
 	}
-	if s.httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.httpServer.Shutdown(ctx)
-		cancel()
+	if s.privacy != nil {
+		s.privacy.Close()
 	}
 }
 
@@ -471,9 +518,38 @@ func (s *Server) handleLocalShowPanel(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
+func isAllowedLANOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	h := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+		return true
+	}
+	return false
+}
+
 func (s *Server) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			if !isAllowedLANOrigin(origin) {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-AirPane-PIN, X-Filename")
 		if r.Method == http.MethodOptions {
@@ -484,18 +560,68 @@ func (s *Server) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) withControlRequired(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.cfgStore.Get().AllowControl {
+			http.Error(w, "被控端已关闭远程控制权限", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func remoteIPKey(remoteAddr string) string {
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return h
+	}
+	return remoteAddr
+}
+
 func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		expected := s.cfgStore.Get().PIN
 		if expected != "" {
+			ipKey := remoteIPKey(r.RemoteAddr)
+			now := time.Now()
+			s.pinRateMu.Lock()
+			st := s.pinRates[ipKey]
+			if st != nil && now.Before(st.lockedUntil) {
+				rem := int(time.Until(st.lockedUntil).Seconds()) + 1
+				s.pinRateMu.Unlock()
+				http.Error(w, fmt.Sprintf("PIN 错误次数过多，请 %d 秒后重试", rem), http.StatusTooManyRequests)
+				return
+			}
+			s.pinRateMu.Unlock()
+
 			got := r.Header.Get("X-AirPane-PIN")
 			if got == "" {
 				got = r.URL.Query().Get("pin")
 			}
 			if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+				// Count failed attempts only when a non-empty wrong PIN was supplied (avoid locking on initial probe)
+				if got != "" {
+					s.pinRateMu.Lock()
+					st := s.pinRates[ipKey]
+					if st == nil || now.Sub(st.firstFailAt) > 60*time.Second {
+						st = &pinAttemptState{firstFailAt: now}
+						s.pinRates[ipKey] = st
+					}
+					st.failures++
+					if st.failures >= 5 {
+						st.lockedUntil = now.Add(30 * time.Second)
+						st.failures = 0
+					}
+					if len(s.pinRates) > 256 {
+						clear(s.pinRates)
+					}
+					s.pinRateMu.Unlock()
+				}
 				http.Error(w, "PIN 码错误", http.StatusUnauthorized)
 				return
 			}
+			s.pinRateMu.Lock()
+			delete(s.pinRates, ipKey)
+			s.pinRateMu.Unlock()
 		}
 		next(w, r)
 	}
@@ -599,6 +725,10 @@ func (s *Server) handlePrivacy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.cfgStore.Get().AllowControl {
+		http.Error(w, "被控端已关闭远程控制权限", http.StatusForbidden)
+		return
+	}
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -619,6 +749,10 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.stopping.Load() {
+		http.Error(w, "host shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	var req protocol.SignalOfferRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
@@ -631,11 +765,20 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if s.stopping.Load() || sess.IsClosed() {
+		s.mu.Unlock()
+		sess.Close()
+		http.Error(w, "session closed during handshake", http.StatusServiceUnavailable)
+		return
+	}
 	wasEmpty := len(s.sessions) == 0
 	s.sessions[sess.ID] = sess
 	s.mu.Unlock()
-	if wasEmpty && s.cfgStore.Get().AutoPrivacyScreen {
+	if wasEmpty && s.cfgStore.Get().AutoPrivacyScreen && s.hasActiveSessions() {
 		_ = s.SetPrivacyScreen(true)
+		if !s.hasActiveSessions() {
+			_ = s.SetPrivacyScreen(false)
+		}
 		resp.Active.PrivacyScreen = s.PrivacyScreenEnabled()
 	}
 	s.notifyStateChanged()
@@ -659,6 +802,10 @@ func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(data)
 	case http.MethodPost:
+		if !s.cfgStore.Get().AllowControl {
+			http.Error(w, "被控端已关闭远程控制权限", http.StatusForbidden)
+			return
+		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
 		if err != nil || len(data) < 16 {
 			http.Error(w, "invalid image payload", http.StatusBadRequest)
@@ -687,6 +834,9 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 	for _, sess := range s.sessions {
 		sessions = append(sessions, sess.Snapshot())
 	}
+	portConflict := s.portConflict
+	discoverOK := s.discoverOK
+	webrtcUDPPort := s.webrtcUDPPort
 	s.mu.RUnlock()
 
 	ip, mac := s.getLANInfoCached(forceRefresh)
@@ -697,9 +847,9 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		LANMAC:            mac,
 		Port:              s.activePort(),
 		ExpectedPort:      cfg.Port,
-		PortConflict:      s.portConflict,
-		DiscoverOK:        s.discoverOK,
-		WebRTCUDPPort:     s.webrtcUDPPort,
+		PortConflict:      portConflict,
+		DiscoverOK:        discoverOK,
+		WebRTCUDPPort:     webrtcUDPPort,
 		PIN:               cfg.PIN,
 		ReceiveDir:        cfg.ReceiveDir,
 		AllowControl:      cfg.AllowControl,
@@ -771,10 +921,20 @@ func (s *Server) ConfigStore() *ConfigStore {
 }
 
 func (s *Server) activePort() int {
-	if s.boundPort > 0 {
-		return s.boundPort
+	s.mu.RLock()
+	bp := s.boundPort
+	s.mu.RUnlock()
+	if bp > 0 {
+		return bp
 	}
 	return s.cfgStore.Get().Port
+}
+
+func (s *Server) currentUDPMux() ice.UDPMux {
+	s.mu.RLock()
+	m := s.udpMux
+	s.mu.RUnlock()
+	return m
 }
 
 func (s *Server) TransferManager() *transfer.Manager {

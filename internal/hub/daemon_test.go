@@ -192,3 +192,90 @@ func TestCleanupStaleWebViewDirs(t *testing.T) {
 		t.Fatalf("wv2-hub dir must NOT be removed: %v", err)
 	}
 }
+
+func TestDaemonMalformedAddrNoPINAndTokenAuth(t *testing.T) {
+	noPINSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "OPEN-HOST",
+				"version":  protocol.Version,
+				"pin_req":  false,
+			})
+		case "/api/info":
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "OPEN-HOST",
+				Version:  protocol.Version,
+				Displays: []protocol.DisplayInfo{{ID: 1, Width: 1920, Height: 1080}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer noPINSrv.Close()
+
+	ctrl := &daemonController{
+		devices: &DeviceStore{
+			path:    filepath.Join(t.TempDir(), "devices.json"),
+			devices: make(map[string]SavedDevice),
+		},
+		hubToken:   "secret-hub-token-test",
+		httpCli:    &http.Client{Timeout: 2 * time.Second},
+		pingCli:    &http.Client{Timeout: 2 * time.Second},
+		outgoing:   make(map[string]*OutgoingSession),
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+	}
+
+	// 1. Malformed addresses must NEVER panic in probeHost
+	for _, bad := range []string{"", "   ", "192.168.1.5\tbad", "evil@127.0.0.1:9477", "192.168.1.5:99999"} {
+		res := ctrl.probeHost(context.Background(), bad, "", false)
+		if res.Online {
+			t.Errorf("malformed addr %q unexpectedly reported Online=true: %+v", bad, res)
+		}
+	}
+
+	// 2. Host with empty PIN (pin_req: false) must report AuthOK=true and populate Info
+	openRes := ctrl.probeHost(context.Background(), strings.TrimPrefix(noPINSrv.URL, "http://"), "", false)
+	if !openRes.Online || !openRes.AuthOK || openRes.NeedPIN || openRes.Info == nil || openRes.Info.Hostname != "OPEN-HOST" {
+		t.Fatalf("no-PIN host probe failed: %+v", openRes)
+	}
+
+	// 3. wrapIPC must enforce X-AirPane-Hub-Token and reject GET on mutating routes
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	guarded := ctrl.wrapIPC(inner)
+
+	reqNoTok := httptest.NewRequest(http.MethodGet, "/api/hub/state", nil)
+	recNoTok := httptest.NewRecorder()
+	guarded.ServeHTTP(recNoTok, reqNoTok)
+	if recNoTok.Code != http.StatusForbidden {
+		t.Fatalf("missing hub token expected 403, got %d", recNoTok.Code)
+	}
+
+	reqBadTok := httptest.NewRequest(http.MethodPost, "/api/hub/quit", nil)
+	reqBadTok.Header.Set("X-AirPane-Hub-Token", "wrong")
+	recBadTok := httptest.NewRecorder()
+	guarded.ServeHTTP(recBadTok, reqBadTok)
+	if recBadTok.Code != http.StatusForbidden {
+		t.Fatalf("wrong hub token expected 403, got %d", recBadTok.Code)
+	}
+
+	reqGetMut := httptest.NewRequest(http.MethodGet, "/api/hub/quit", nil)
+	reqGetMut.Header.Set("X-AirPane-Hub-Token", "secret-hub-token-test")
+	recGetMut := httptest.NewRecorder()
+	guarded.ServeHTTP(recGetMut, reqGetMut)
+	if recGetMut.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET on mutating IPC route expected 405, got %d", recGetMut.Code)
+	}
+
+	reqValid := httptest.NewRequest(http.MethodPost, "/api/hub/quit", nil)
+	reqValid.Header.Set("X-AirPane-Hub-Token", "secret-hub-token-test")
+	recValid := httptest.NewRecorder()
+	guarded.ServeHTTP(recValid, reqValid)
+	if recValid.Code != http.StatusOK {
+		t.Fatalf("valid token POST expected 200, got %d", recValid.Code)
+	}
+}

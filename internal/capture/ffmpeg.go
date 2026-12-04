@@ -146,8 +146,9 @@ func (c Capabilities) EffectiveLimits(disp protocol.DisplayInfo) (maxFPS int, ma
 }
 
 var (
-	capsOnce sync.Once
-	capsVal  Capabilities
+	capsMu     sync.Mutex
+	capsProbed bool
+	capsVal    Capabilities
 )
 
 // FindFFmpeg locates ffmpeg.exe next to the current binary, on PATH, or in common Windows folders.
@@ -187,139 +188,170 @@ func probeHardwareEncoder(ffmpegPath, enc string) bool {
 		"-f", "null", "-",
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	return cmd.Run() == nil
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	AssignChildProcess(cmd)
+	return cmd.Wait() == nil
+}
+
+func runBoundedOutput(ffmpegPath string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
 }
 
 // DetectCapabilities probes FFmpeg once and caches its REAL hardware-verified encoders and filters.
 func DetectCapabilities() Capabilities {
-	capsOnce.Do(func() {
-		p := FindFFmpeg()
-		capsVal.FFmpegPath = p
-		if p == "" {
+	capsMu.Lock()
+	if capsProbed {
+		v := capsVal
+		capsMu.Unlock()
+		return v
+	}
+	capsMu.Unlock()
+	return ReprobeCapabilities()
+}
+
+// ReprobeCapabilities re-runs real hardware encoder probing (e.g. after installing FFmpeg or switching GPU drivers).
+func ReprobeCapabilities() Capabilities {
+	capsMu.Lock()
+	defer capsMu.Unlock()
+
+	var c Capabilities
+	p := FindFFmpeg()
+	c.FFmpegPath = p
+	if p == "" {
+		capsVal = c
+		capsProbed = true
+		return c
+	}
+
+	var encText string
+	if out, err := runBoundedOutput(p, 5*time.Second, "-hide_banner", "-encoders"); err == nil {
+		encText = out
+		c.HasX264 = strings.Contains(encText, "libx264")
+		c.HasOpus = strings.Contains(encText, "libopus")
+	}
+	if out, err := runBoundedOutput(p, 5*time.Second, "-hide_banner", "-filters"); err == nil {
+		c.HasDDAGrab = strings.Contains(out, "ddagrab")
+	}
+
+	// Enumerate ALL DXGI adapters (including Optimus discrete GPUs with no attached monitor!)
+	hasNvidiaGPU, hasAmdGPU, hasIntelGPU := false, false, false
+	adapterNames := winapi.EnumAllDXGIAdapterNames()
+	if len(adapterNames) == 0 {
+		if disps, err := winapi.EnumDisplays(); err == nil {
+			for _, d := range disps {
+				if d.AdapterName != "" {
+					adapterNames = append(adapterNames, d.AdapterName)
+				}
+			}
+		}
+	}
+	for _, name := range adapterNames {
+		low := strings.ToLower(name)
+		if strings.Contains(low, "nvidia") {
+			hasNvidiaGPU = true
+		}
+		if strings.Contains(low, "amd") || strings.Contains(low, "radeon") {
+			hasAmdGPU = true
+		}
+		if strings.Contains(low, "intel") {
+			hasIntelGPU = true
+		}
+	}
+	if !hasNvidiaGPU && !hasAmdGPU && !hasIntelGPU {
+		hasNvidiaGPU, hasAmdGPU, hasIntelGPU = true, true, true
+	}
+
+	// Single fast parallel batch across present GPU vendors + MediaFoundation (~300-700ms total!)
+	var wg sync.WaitGroup
+	var nv264, nv265, amf264, amf265, qsv264, qsv265, mf264, mf265 bool
+	runProbe := func(name string, dst *bool) {
+		if !strings.Contains(encText, name) {
 			return
 		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			*dst = probeHardwareEncoder(p, name)
+		}()
+	}
+	if hasNvidiaGPU {
+		runProbe("h264_nvenc", &nv264)
+		runProbe("hevc_nvenc", &nv265)
+	}
+	if hasAmdGPU {
+		runProbe("h264_amf", &amf264)
+		runProbe("hevc_amf", &amf265)
+	}
+	if hasIntelGPU && !hasNvidiaGPU {
+		runProbe("h264_qsv", &qsv264)
+		runProbe("hevc_qsv", &qsv265)
+	}
+	if !hasNvidiaGPU {
+		runProbe("h264_mf", &mf264)
+		runProbe("hevc_mf", &mf265)
+	}
+	wg.Wait()
 
-		var encText string
-		encCmd := exec.Command(p, "-hide_banner", "-encoders")
-		encCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-		if out, err := encCmd.CombinedOutput(); err == nil {
-			encText = string(out)
-			capsVal.HasX264 = strings.Contains(encText, "libx264")
-			capsVal.HasOpus = strings.Contains(encText, "libopus")
-		}
+	c.HasNVENC = nv264
+	c.HasNVENCHEVC = nv265
+	c.HasAMF = amf264
+	c.HasAMFHEVC = amf265
+	c.HasQSV = qsv264
+	c.HasQSVHEVC = qsv265
+	c.HasMF = mf264
+	c.HasMFHEVC = mf265
 
-		fltCmd := exec.Command(p, "-hide_banner", "-filters")
-		fltCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-		if out, err := fltCmd.CombinedOutput(); err == nil {
-			capsVal.HasDDAGrab = strings.Contains(string(out), "ddagrab")
-		}
-
-		// Fast vendor pre-check via DXGI display adapters so Intel-only PCs never waste seconds
-		// probing non-existent NVIDIA NVENC / AMD AMF drivers (eliminates cold-start signaling timeouts!).
-		hasNvidiaGPU, hasAmdGPU, hasIntelGPU := false, false, false
-		if disps, err := winapi.EnumDisplays(); err == nil && len(disps) > 0 {
-			for _, d := range disps {
-				low := strings.ToLower(d.AdapterName)
-				if strings.Contains(low, "nvidia") {
-					hasNvidiaGPU = true
-				}
-				if strings.Contains(low, "amd") || strings.Contains(low, "radeon") {
-					hasAmdGPU = true
-				}
-				if strings.Contains(low, "intel") {
-					hasIntelGPU = true
-				}
-			}
-		}
-		if !hasNvidiaGPU && !hasAmdGPU && !hasIntelGPU {
-			// Unknown/headless adapter names: probe all safely in parallel
-			hasNvidiaGPU, hasAmdGPU, hasIntelGPU = true, true, true
-		}
-
-		// Single fast parallel batch across present GPU vendors + MediaFoundation (~300-700ms total!)
-		var wg sync.WaitGroup
-		var nv264, nv265, amf264, amf265, qsv264, qsv265, mf264, mf265 bool
-		runProbe := func(name string, dst *bool) {
-			if !strings.Contains(encText, name) {
-				return
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				*dst = probeHardwareEncoder(p, name)
-			}()
-		}
-		if hasNvidiaGPU {
-			runProbe("h264_nvenc", &nv264)
-			runProbe("hevc_nvenc", &nv265)
-		}
-		if hasAmdGPU {
-			runProbe("h264_amf", &amf264)
-			runProbe("hevc_amf", &amf265)
-		}
-		if hasIntelGPU && !hasNvidiaGPU {
+	if hasNvidiaGPU && !c.HasNVENC && !c.HasNVENCHEVC {
+		if hasIntelGPU {
 			runProbe("h264_qsv", &qsv264)
 			runProbe("hevc_qsv", &qsv265)
 		}
-		if !hasNvidiaGPU {
-			runProbe("h264_mf", &mf264)
-			runProbe("hevc_mf", &mf265)
-		}
+		runProbe("h264_mf", &mf264)
+		runProbe("hevc_mf", &mf265)
 		wg.Wait()
+		c.HasQSV = qsv264
+		c.HasQSVHEVC = qsv265
+		c.HasMF = mf264
+		c.HasMFHEVC = mf265
+	}
 
-		capsVal.HasNVENC = nv264
-		capsVal.HasNVENCHEVC = nv265
-		capsVal.HasAMF = amf264
-		capsVal.HasAMFHEVC = amf265
-		capsVal.HasQSV = qsv264
-		capsVal.HasQSVHEVC = qsv265
-		capsVal.HasMF = mf264
-		capsVal.HasMFHEVC = mf265
+	if c.HasNVENC {
+		c.Encoders = append(c.Encoders, "h264_nvenc")
+	}
+	if c.HasNVENCHEVC {
+		c.Encoders = append(c.Encoders, "hevc_nvenc")
+	}
+	if c.HasQSV {
+		c.Encoders = append(c.Encoders, "h264_qsv")
+	}
+	if c.HasQSVHEVC {
+		c.Encoders = append(c.Encoders, "hevc_qsv")
+	}
+	if c.HasAMF {
+		c.Encoders = append(c.Encoders, "h264_amf")
+	}
+	if c.HasAMFHEVC {
+		c.Encoders = append(c.Encoders, "hevc_amf")
+	}
+	if c.HasMF {
+		c.Encoders = append(c.Encoders, "h264_mf")
+	}
+	if c.HasMFHEVC {
+		c.Encoders = append(c.Encoders, "hevc_mf")
+	}
+	if c.HasX264 {
+		c.Encoders = append(c.Encoders, "libx264")
+	}
 
-		// If NVIDIA was detected by name but NVENC probe failed (e.g. old GT card), probe QSV/MF fallback once
-		if hasNvidiaGPU && !capsVal.HasNVENC && !capsVal.HasNVENCHEVC {
-			if hasIntelGPU {
-				runProbe("h264_qsv", &qsv264)
-				runProbe("hevc_qsv", &qsv265)
-			}
-			runProbe("h264_mf", &mf264)
-			runProbe("hevc_mf", &mf265)
-			wg.Wait()
-			capsVal.HasQSV = qsv264
-			capsVal.HasQSVHEVC = qsv265
-			capsVal.HasMF = mf264
-			capsVal.HasMFHEVC = mf265
-		}
-
-		if capsVal.HasNVENC {
-			capsVal.Encoders = append(capsVal.Encoders, "h264_nvenc")
-		}
-		if capsVal.HasNVENCHEVC {
-			capsVal.Encoders = append(capsVal.Encoders, "hevc_nvenc")
-		}
-		if capsVal.HasQSV {
-			capsVal.Encoders = append(capsVal.Encoders, "h264_qsv")
-		}
-		if capsVal.HasQSVHEVC {
-			capsVal.Encoders = append(capsVal.Encoders, "hevc_qsv")
-		}
-		if capsVal.HasAMF {
-			capsVal.Encoders = append(capsVal.Encoders, "h264_amf")
-		}
-		if capsVal.HasAMFHEVC {
-			capsVal.Encoders = append(capsVal.Encoders, "hevc_amf")
-		}
-		if capsVal.HasMF {
-			capsVal.Encoders = append(capsVal.Encoders, "h264_mf")
-		}
-		if capsVal.HasMFHEVC {
-			capsVal.Encoders = append(capsVal.Encoders, "hevc_mf")
-		}
-		if capsVal.HasX264 {
-			capsVal.Encoders = append(capsVal.Encoders, "libx264")
-		}
-
-		capsVal.HasHEVC = capsVal.HasNVENCHEVC || capsVal.HasQSVHEVC || capsVal.HasAMFHEVC || capsVal.HasMFHEVC
-	})
-	return capsVal
+	c.HasHEVC = c.HasNVENCHEVC || c.HasQSVHEVC || c.HasAMFHEVC || c.HasMFHEVC
+	capsVal = c
+	capsProbed = true
+	return c
 }

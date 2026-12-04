@@ -196,24 +196,34 @@ type Session struct {
 	playoutDelayExtID  uint8
 	injector           *winapi.InputInjector
 
-	mu            sync.Mutex
-	ctx           context.Context
-	cancel        context.CancelFunc
-	controlDC     *webrtc.DataChannel
-	cfg           protocol.StreamConfig
-	display       protocol.DisplayInfo
-	videoPipe     *capture.VideoPipeline
-	pipeGen       uint64
-	frameCount    uint64
-	initFramePkts []*rtp.Packet
-	initFrameDone bool
-	lastFrameAt   time.Time
-	lastReplayAt  time.Time
-	lastRestartAt time.Time
-	status        protocol.StreamStatus
-	audioSubbed   bool
-	paused        bool
-	closed        bool
+	mu                 sync.Mutex
+	videoMu            sync.Mutex
+	audioMu            sync.Mutex
+	cursorOnce         sync.Once
+	ctx                context.Context
+	cancel             context.CancelFunc
+	controlDC          *webrtc.DataChannel
+	cfg                protocol.StreamConfig
+	display            protocol.DisplayInfo
+	videoPipe          *capture.VideoPipeline
+	pipeGen            uint64
+	frameCount         uint64
+	initFramePkts      []*rtp.Packet
+	initFrameTruncated bool
+	initFrameDone      bool
+	lastFrameAt        time.Time
+	lastReplayAt       time.Time
+	lastRestartAt      time.Time
+	status             protocol.StreamStatus
+	audioSubbed        bool
+	paused             bool
+	closed             bool
+}
+
+func (s *Session) IsClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
@@ -414,7 +424,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	cfg.Codec = chooseVideoCodec(req.SDP, cfg.Codec, caps)
 	clampStreamConfig(selected, &cfg, caps)
 
-	api, err := newWebRTCAPI(srv.udpMux)
+	api, err := newWebRTCAPI(srv.currentUDPMux())
 	if err != nil {
 		return nil, protocol.SignalOfferResponse{}, err
 	}
@@ -616,8 +626,10 @@ func (s *Session) startStreaming() {
 	s.setAudio(cfg.Audio)
 
 	// Push remote cursor shape changes (arrow/text/pointer/resize...) so client can render a 0ms hardware cursor!
-	go winapi.WatchCursorShape(s.ctx, func(css string) {
-		s.SendControl(protocol.ControlMessage{Type: "cursor", Text: css})
+	s.cursorOnce.Do(func() {
+		go winapi.WatchCursorShape(s.ctx, func(css string) {
+			s.SendControl(protocol.ControlMessage{Type: "cursor", Text: css})
+		})
 	})
 }
 
@@ -676,6 +688,19 @@ func (s *Session) handleKeyframeRequest() {
 }
 
 func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamConfig) {
+	// Refresh live monitor geometry in case DPI/resolution/monitor layout changed mid-session
+	if latest, err := s.server.getDisplaysCached(false); err == nil {
+		for _, d := range latest {
+			if d.ID == disp.ID {
+				disp = d
+				break
+			}
+		}
+	}
+
+	s.videoMu.Lock()
+	defer s.videoMu.Unlock()
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -689,11 +714,14 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 	myGen := s.pipeGen
 	s.frameCount = 0
 	s.initFramePkts = nil
+	s.initFrameTruncated = false
 	s.initFrameDone = false
 	s.lastRestartAt = time.Now()
 	s.videoNorm.ResetStream()
 
 	s.display = disp
+	// Preserve live cfg.Audio so set_stream audio toggles aren't overwritten by a stale snapshot
+	cfg.Audio = s.cfg.Audio
 	s.cfg = cfg
 	s.status.DisplayID = disp.ID
 	s.status.Width = disp.Width
@@ -725,15 +753,23 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 			return
 		}
 		if s.frameCount == 0 {
-			if len(s.initFramePkts) < 512 {
-				s.initFramePkts = append(s.initFramePkts, pkt.Clone())
+			if !s.initFrameTruncated {
+				if len(s.initFramePkts) < 2048 {
+					s.initFramePkts = append(s.initFramePkts, pkt.Clone())
+				} else {
+					// 4K IDR exceeded cache cap — discard partial cache rather than replaying corrupt truncated IDR!
+					s.initFrameTruncated = true
+					s.initFramePkts = nil
+				}
 			}
 			if pkt.Marker {
 				s.frameCount = 1
-				s.initFrameDone = true
 				s.lastFrameAt = time.Now()
-				if isOffice {
-					scheduleStaticReplay = true
+				if !s.initFrameTruncated && len(s.initFramePkts) > 0 {
+					s.initFrameDone = true
+					if isOffice {
+						scheduleStaticReplay = true
+					}
 				}
 			}
 		} else if pkt.Marker {
@@ -784,6 +820,9 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 }
 
 func (s *Session) setAudio(enable bool) {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+
 	hostCfg := s.server.cfgStore.Get()
 	want := enable && hostCfg.AudioEnabled
 
@@ -803,6 +842,14 @@ func (s *Session) setAudio(enable bool) {
 			_ = s.audioTrk.WriteRTP(norm)
 		})
 		s.mu.Lock()
+		if s.closed {
+			s.audioSubbed = false
+			s.status.AudioActive = false
+			s.mu.Unlock()
+			// Session closed concurrently while subscribing -> immediately unsubscribe so WASAPI never leaks!
+			s.server.audio.Unsubscribe(s.ID)
+			return
+		}
 		if err == nil {
 			s.audioSubbed = true
 			s.status.AudioActive = true
@@ -890,13 +937,13 @@ func (s *Session) handleDataMessage(raw []byte) {
 	case "release_all_keys":
 		s.injector.ReleaseAll()
 	case "clipboard":
-		if msg.Text != "" {
+		if allowControl && msg.Text != "" {
 			_ = s.server.clipSync.ApplyRemote(msg.Text)
 		}
 	case "ping":
 		s.SendControl(protocol.ControlMessage{Type: "pong", TS: msg.TS})
 	case "privacy_screen":
-		if msg.PrivacyScreen != nil {
+		if allowControl && msg.PrivacyScreen != nil {
 			if err := s.server.SetPrivacyScreen(*msg.PrivacyScreen); err != nil {
 				s.SendControl(protocol.ControlMessage{Type: "error", Error: err.Error()})
 			}
@@ -960,9 +1007,10 @@ func (s *Session) handleDataMessage(raw []byte) {
 			videoChanged = true
 		}
 		if msg.Audio != nil {
+			cfg.Audio = *msg.Audio
 			s.setAudio(*msg.Audio)
 		}
-		if msg.PrivacyScreen != nil {
+		if allowControl && msg.PrivacyScreen != nil {
 			if err := s.server.SetPrivacyScreen(*msg.PrivacyScreen); err != nil {
 				s.SendControl(protocol.ControlMessage{Type: "error", Error: err.Error()})
 			}
@@ -1067,9 +1115,9 @@ func (s *Session) Close() {
 	if pipe != nil {
 		pipe.Stop()
 	}
-	if audioSubbed {
-		s.server.audio.Unsubscribe(s.ID)
-	}
+	// Always unsubscribe unconditionally so a racing setAudio() can never leak WASAPI!
+	_ = audioSubbed
+	s.server.audio.Unsubscribe(s.ID)
 	s.cancel()
 	_ = s.pc.Close()
 	s.server.removeSession(s.ID)

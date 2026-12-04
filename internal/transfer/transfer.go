@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
+
 	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
@@ -48,30 +50,103 @@ func (m *Manager) SetReceiveDir(dir string) {
 	m.mu.Unlock()
 }
 
-func uniquePath(dir, filename string) string {
-	base := filepath.Base(filename)
-	base = strings.TrimSpace(base)
+var winReservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+// SanitizeFilename produces a safe single Windows filename segment free of traversal,
+// illegal filesystem characters, reserved device names, and NTFS length overflows.
+func SanitizeFilename(filename string) string {
+	s := strings.ReplaceAll(filename, "\\", "/")
+	base := filepath.Base(strings.TrimSpace(s))
+	base = strings.Map(func(r rune) rune {
+		if r < 0x20 || strings.ContainsRune(`/\:*?"<>|`, r) {
+			return '_'
+		}
+		return r
+	}, base)
+	base = strings.TrimRight(strings.TrimSpace(base), ". ")
 	if base == "" || base == "." || base == ".." {
-		base = "file.bin"
-	}
-	target := filepath.Join(dir, base)
-	if _, err := os.Stat(target); os.IsNotExist(err) {
-		return target
+		return "file.bin"
 	}
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
+	if winReservedNames[strings.ToUpper(stem)] {
+		stem = "_" + stem
+	}
+	// Keep plenty of headroom for " (9999)" suffix + ".airpane.part" under NTFS 255-char component limit
+	if len([]rune(ext)) > 32 {
+		ext = string([]rune(ext)[:32])
+	}
+	if runes := []rune(stem); len(runes) > 180 {
+		stem = string(runes[:180])
+	}
+	if stem == "" {
+		stem = "file"
+	}
+	return stem + ext
+}
+
+// reserveUniqueFile atomically reserves a non-existing path using O_CREATE|O_EXCL so parallel
+// uploads of identically named files can NEVER truncate or corrupt each other!
+func reserveUniqueFile(dir, filename string) (string, error) {
+	base := SanitizeFilename(filename)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+
+	tryReserve := func(cand string) (string, bool, error) {
+		f, err := os.OpenFile(cand, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_ = f.Close()
+			return cand, true, nil
+		}
+		if os.IsExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+
+	if p, ok, err := tryReserve(filepath.Join(dir, base)); err != nil || ok {
+		return p, err
+	}
 	for i := 1; i < 10000; i++ {
 		cand := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-		if _, err := os.Stat(cand); os.IsNotExist(err) {
-			return cand
+		if p, ok, err := tryReserve(cand); err != nil || ok {
+			return p, err
 		}
 	}
-	return target
+	fallback := filepath.Join(dir, fmt.Sprintf("%s (%s)%s", stem, uuid.NewString()[:8], ext))
+	p, ok, err := tryReserve(fallback)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("无法为文件分配唯一名称: %s", base)
+	}
+	return p, nil
+}
+
+func isVirtualRootDir(dir string) bool {
+	d := strings.TrimSpace(dir)
+	return d == "__drives__" || d == "此电脑 (全部磁盘)" || d == "此电脑"
+}
+
+func normalizeWindowsDirInput(dir string) string {
+	d := strings.TrimSpace(dir)
+	// Bare drive letter like "C:" -> "C:\" (otherwise filepath.Abs("C:") resolves to CWD on C:!)
+	if len(d) == 2 && ((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) && d[1] == ':' {
+		return strings.ToUpper(d[:1]) + `:\`
+	}
+	return d
 }
 
 func (m *Manager) resolveDirAlias(dir string) string {
 	kf := winapi.GetKnownUserFolders()
-	switch dir {
+	switch strings.TrimSpace(dir) {
 	case "", "received":
 		return m.GetReceiveDir()
 	case "desktop":
@@ -83,7 +158,7 @@ func (m *Manager) resolveDirAlias(dir string) string {
 	case "home":
 		return kf.Home
 	default:
-		return dir
+		return normalizeWindowsDirInput(dir)
 	}
 }
 
@@ -112,7 +187,7 @@ func sanitizeRelSubdir(baseDir, rel string) (string, error) {
 		if p == "" || p == "." {
 			continue
 		}
-		if p == ".." || strings.ContainsAny(p, ":*?\"<>|") {
+		if p == ".." || strings.ContainsAny(p, ":*?\"<>|") || winReservedNames[strings.ToUpper(strings.TrimSuffix(p, filepath.Ext(p)))] {
 			return "", fmt.Errorf("invalid relative path segment: %q", p)
 		}
 		cleanParts = append(cleanParts, p)
@@ -120,7 +195,35 @@ func sanitizeRelSubdir(baseDir, rel string) (string, error) {
 	if len(cleanParts) == 0 {
 		return baseDir, nil
 	}
-	return filepath.Join(append([]string{baseDir}, cleanParts...)...), nil
+	joined := filepath.Join(append([]string{baseDir}, cleanParts...)...)
+	relCheck, err := filepath.Rel(baseDir, joined)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("relative path escapes base directory")
+	}
+	return joined, nil
+}
+
+func writeAtomicStream(dstPath string, src io.Reader) (int64, error) {
+	partPath := fmt.Sprintf("%s.%s.airpane.part", dstPath, uuid.NewString()[:8])
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	n, copyErr := io.CopyBuffer(f, src, make([]byte, 512*1024))
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(partPath)
+		return 0, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(partPath)
+		return 0, closeErr
+	}
+	if err := os.Rename(partPath, dstPath); err != nil {
+		_ = os.Remove(partPath)
+		return 0, err
+	}
+	return n, nil
 }
 
 // HandleUpload streams an uploaded file straight to disk without buffering the whole file in RAM.
@@ -130,7 +233,12 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	targetBase := m.resolveDirAlias(r.URL.Query().Get("dir"))
+	rawDir := r.URL.Query().Get("dir")
+	if isVirtualRootDir(rawDir) {
+		http.Error(w, "不能直接上传到“此电脑”虚拟视图，请先进入具体磁盘或文件夹", http.StatusBadRequest)
+		return
+	}
+	targetBase := m.resolveDirAlias(rawDir)
 	absTarget, err := filepath.Abs(targetBase)
 	if err != nil {
 		http.Error(w, "invalid target dir", http.StatusBadRequest)
@@ -178,19 +286,17 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 				_ = part.Close()
 				continue
 			}
-			dstPath := uniquePath(recvDir, fn)
-			f, err := os.Create(dstPath)
+			dstPath, err := reserveUniqueFile(recvDir, fn)
 			if err != nil {
 				_ = part.Close()
 				http.Error(w, "create file error: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			n, copyErr := io.CopyBuffer(f, part, make([]byte, 512*1024))
-			_ = f.Close()
+			n, writeErr := writeAtomicStream(dstPath, part)
 			_ = part.Close()
-			if copyErr != nil {
+			if writeErr != nil {
 				_ = os.Remove(dstPath)
-				http.Error(w, "write file error: "+copyErr.Error(), http.StatusInternalServerError)
+				http.Error(w, "write file error: "+writeErr.Error(), http.StatusInternalServerError)
 				return
 			}
 			savedPath = dstPath
@@ -201,17 +307,15 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		if filename == "" {
 			filename = "upload.bin"
 		}
-		dstPath := uniquePath(recvDir, filename)
-		f, err := os.Create(dstPath)
+		dstPath, err := reserveUniqueFile(recvDir, filename)
 		if err != nil {
 			http.Error(w, "create file error: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		n, copyErr := io.CopyBuffer(f, r.Body, make([]byte, 512*1024))
-		_ = f.Close()
-		if copyErr != nil {
+		n, writeErr := writeAtomicStream(dstPath, r.Body)
+		if writeErr != nil {
 			_ = os.Remove(dstPath)
-			http.Error(w, "write file error: "+copyErr.Error(), http.StatusInternalServerError)
+			http.Error(w, "write file error: "+writeErr.Error(), http.StatusInternalServerError)
 			return
 		}
 		savedPath = dstPath
@@ -230,8 +334,8 @@ func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
 
 // HandleList lists files in a host directory (defaults to ReceiveDir; supports quick shortcuts & drive roots).
 func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
-	dir := r.URL.Query().Get("dir")
-	if dir == "__drives__" {
+	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	if isVirtualRootDir(dir) {
 		var out []protocol.FileEntry
 		for ch := 'A'; ch <= 'Z'; ch++ {
 			root := fmt.Sprintf("%c:\\", ch)
@@ -245,7 +349,7 @@ func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"dir":     "此电脑 (全部磁盘)",
+			"dir":     "__drives__",
 			"parent":  "",
 			"places":  m.quickPlaces(),
 			"entries": out,
@@ -268,15 +372,29 @@ func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]protocol.FileEntry, 0, len(entries))
 	for _, e := range entries {
+		fullPath := filepath.Join(absDir, e.Name())
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
+		isDir := e.IsDir()
+		size := info.Size()
+		// Properly classify Windows directory junctions / symlinks without breaking downloads
+		if info.Mode()&os.ModeSymlink != 0 {
+			st, stErr := os.Stat(fullPath)
+			if stErr != nil {
+				continue // skip broken symlink/junction
+			}
+			isDir = st.IsDir()
+			if !isDir {
+				size = st.Size()
+			}
+		}
 		out = append(out, protocol.FileEntry{
 			Name:    e.Name(),
-			Path:    filepath.Join(absDir, e.Name()),
-			IsDir:   e.IsDir(),
-			Size:    info.Size(),
+			Path:    fullPath,
+			IsDir:   isDir,
+			Size:    size,
 			ModTime: info.ModTime().Unix(),
 		})
 	}
@@ -315,6 +433,10 @@ func (m *Manager) HandleMkdir(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
+	if isVirtualRootDir(req.Dir) {
+		http.Error(w, "不能在“此电脑”视图中新建文件夹", http.StatusBadRequest)
+		return
+	}
 	base := m.resolveDirAlias(req.Dir)
 	absBase, err := filepath.Abs(base)
 	if err != nil {
@@ -322,12 +444,16 @@ func (m *Manager) HandleMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:*?"<>|`) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:*?"<>|`) || winReservedNames[strings.ToUpper(strings.TrimSuffix(name, filepath.Ext(name)))] {
 		http.Error(w, "文件夹名称不合法", http.StatusBadRequest)
 		return
 	}
 	newPath := filepath.Join(absBase, name)
-	if err := os.MkdirAll(newPath, 0o755); err != nil {
+	if err := os.Mkdir(newPath, 0o755); err != nil {
+		if os.IsExist(err) {
+			http.Error(w, "同名文件夹已存在", http.StatusConflict)
+			return
+		}
 		http.Error(w, "创建文件夹失败: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -337,7 +463,7 @@ func (m *Manager) HandleMkdir(w http.ResponseWriter, r *http.Request) {
 
 // HandleDownload serves a file from the host for full-speed LAN download with RFC 5987 UTF-8 filename support.
 func (m *Manager) HandleDownload(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Query().Get("path")
+	p := strings.TrimSpace(r.URL.Query().Get("path"))
 	if p == "" {
 		http.Error(w, "missing path", http.StatusBadRequest)
 		return
@@ -366,14 +492,33 @@ func (m *Manager) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, absPath)
 }
 
-// HandleOpenFolder opens ReceiveDir (or requested ?dir=) in host Windows Explorer.
+// HandleOpenFolder opens an existing host directory in Windows Explorer.
+// Strictly verifies POST method and that target is an existing directory so explorer.exe can NEVER launch executables or URLs!
 func (m *Manager) HandleOpenFolder(w http.ResponseWriter, r *http.Request) {
-	dir := m.resolveDirAlias(r.URL.Query().Get("dir"))
-	_ = os.MkdirAll(dir, 0o755)
-	cmd := exec.Command("explorer.exe", dir)
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rawDir := r.URL.Query().Get("dir")
+	if isVirtualRootDir(rawDir) {
+		http.Error(w, "请先进入具体的本地文件夹后再打开", http.StatusBadRequest)
+		return
+	}
+	dir := m.resolveDirAlias(rawDir)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		http.Error(w, "invalid dir", http.StatusBadRequest)
+		return
+	}
+	st, err := os.Stat(absDir)
+	if err != nil || !st.IsDir() {
+		http.Error(w, "目标不是有效的已存在文件夹", http.StatusBadRequest)
+		return
+	}
+	cmd := exec.Command("explorer.exe", absDir)
 	if cmd.Start() == nil {
 		go func() { _ = cmd.Wait() }()
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dir": dir})
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dir": absDir})
 }

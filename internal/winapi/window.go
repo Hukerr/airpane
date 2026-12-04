@@ -28,6 +28,7 @@ const (
 	gaRoot                    = 2
 	gwlStyle                  = ^uintptr(15) // -16
 	wsOverlappedWindow        = 0x00CF0000
+	wsMaximize                = 0x01000000
 	monitorDefaultToNear      = 2
 	swpNoOwnerZOrder          = 0x0200
 	swpFrameChanged           = 0x0020
@@ -99,7 +100,7 @@ func (f *FullscreenController) Toggle(hwnd uintptr) bool {
 		var mi monitorInfo
 		mi.CbSize = uint32(unsafe.Sizeof(mi))
 		if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
-			procSetWindowLongPtrW.Call(hwnd, gwlStyle, style & ^uintptr(wsOverlappedWindow))
+			procSetWindowLongPtrW.Call(hwnd, gwlStyle, style & ^uintptr(wsOverlappedWindow|wsMaximize))
 			procSetWindowPos.Call(
 				hwnd,
 				hwndTop,

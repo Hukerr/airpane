@@ -10,16 +10,23 @@ const app = {
   mergedDevices: [],
   outgoing: [],
   selectedId: '',
-  probeCache: new Map(), // deviceId -> ProbeResult
+  probeCache: new Map(), // deviceId -> ProbeResult & { _ts: number }
   launchingKeys: new Set(), // client-side rapid-click lock (prevents duplicate launches)
   defaultProfile: 'office',
   qcMode: 'office',
+  qcBusy: false,
+  editBusy: false,
+  currentVersion: '',
+  updateActive: false,
+  updatePollFails: 0,
   lastSidebarSig: '',
   lastMonitorsSig: '',
   updateInfo: null,
   updatePollTimer: null,
   toastTimer: null,
 };
+
+const PROBE_TTL_MS = 15000;
 
 function escHtml(s) {
   return String(s == null ? '' : s)
@@ -28,8 +35,13 @@ function escHtml(s) {
 }
 
 function normAddr(raw) {
-  let a = String(raw || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-  if (!a) return '';
+  let a = String(raw || '').trim()
+    .replace(/：/g, ':')
+    .replace(/。/g, '.')
+    .replace(/^https?:\/\//i, '')
+    .replace(/[/?#].*$/, '')
+    .trim();
+  if (!a || /[\s@\\]/.test(a)) return '';
   if (!a.includes(':')) a += ':9477';
   return a.toLowerCase();
 }
@@ -56,26 +68,32 @@ async function apiPost(path, body) {
   return r.json();
 }
 
-// Appearance & Preferences (shared across Hub / Session / Files windows)
-function loadPrefs() {
+// Appearance & Preferences (persisted in %APPDATA%\AirPane\ui_prefs.json across restarts & all windows!)
+function applyPrefsObject(raw) {
+  const p = raw || {};
+  applyTheme(p.theme || 'dark', false);
+  applyAccent(p.accent || 'blue', false);
+  applyDefaultProfile(p.default_profile || p.defaultProfile || 'office', false);
+}
+
+async function loadPrefs() {
   try {
-    const raw = JSON.parse(localStorage.getItem(UI_PREFS_KEY) || '{}');
-    applyTheme(raw.theme || 'dark', false);
-    applyAccent(raw.accent || 'blue', false);
-    applyDefaultProfile(raw.defaultProfile || 'office', false);
-  } catch (_) {
-    applyTheme('dark', false);
-    applyAccent('blue', false);
-    applyDefaultProfile('office', false);
-  }
+    const res = await apiGet('/api/hub/prefs');
+    if (res && res.prefs) {
+      applyPrefsObject(res.prefs);
+      return;
+    }
+  } catch (_) {}
+  applyPrefsObject({});
 }
 
 function savePrefs(patch) {
-  try {
-    const raw = JSON.parse(localStorage.getItem(UI_PREFS_KEY) || '{}');
-    Object.assign(raw, patch);
-    localStorage.setItem(UI_PREFS_KEY, JSON.stringify(raw));
-  } catch (_) {}
+  const payload = {};
+  if (patch.theme !== undefined) payload.theme = patch.theme;
+  if (patch.accent !== undefined) payload.accent = patch.accent;
+  if (patch.defaultProfile !== undefined) payload.default_profile = patch.defaultProfile;
+  if (patch.default_profile !== undefined) payload.default_profile = patch.default_profile;
+  apiPost('/api/hub/prefs', payload).catch(() => {});
 }
 
 function applyTheme(theme, persist = true) {
@@ -116,7 +134,12 @@ function rebuildMergedDevices(liveList) {
     const live = (s.mac && app.liveByKey.get('mac:' + s.mac.toLowerCase())) ||
       (s.hostname && app.liveByKey.get('host:' + s.hostname.toLowerCase())) ||
       (s.addr && app.liveByKey.get('addr:' + normAddr(s.addr))) || null;
-    if (live) usedLive.add(normAddr(`${live.ip}:${live.port}`));
+    if (live) {
+      usedLive.add(normAddr(`${live.ip}:${live.port}`));
+      // Clear stale offline probe cache once the device replies to UDP discovery!
+      const prevProbe = app.probeCache.get(s.id);
+      if (prevProbe && !prevProbe.online) app.probeCache.delete(s.id);
+    }
     const probe = app.probeCache.get(s.id);
     const isOnline = !!live || !!(probe && probe.online);
     out.push({
@@ -242,6 +265,13 @@ function renderSidebarDevices(force = false) {
 
   list.querySelectorAll('.dev-item').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (app.selectedId !== btn.dataset.id) {
+        const img = $('heroThumbImg');
+        if (img) {
+          img.classList.add('hidden');
+          img.removeAttribute('src');
+        }
+      }
       app.selectedId = btn.dataset.id;
       app.lastMonitorsSig = '';
       switchView('device');
@@ -306,8 +336,12 @@ function renderDeviceStage() {
     }
   }
 
-  // Contextual Strip A: Inline PIN Bar (ONLY when online & PIN needed)
-  const needPin = isOnline && ((probe && probe.need_pin) || (!dev.pin && !(probe && probe.auth_ok)));
+  // Contextual Strip A: Inline PIN Bar (ONLY when online & PIN is actually required!)
+  const needPin = isOnline && !!(probe && probe.need_pin);
+  if (needPin || !isOnline || !(probe && probe.auth_ok)) {
+    img.classList.add('hidden');
+    img.removeAttribute('src');
+  }
   const pinBar = $('inlinePinBar');
   pinBar.classList.toggle('hidden', !needPin);
   if (needPin) {
@@ -356,9 +390,9 @@ function renderDeviceStage() {
 }
 
 function loadHeroThumbnail(dev, force = false) {
-  if (!dev || !dev.pin) return;
+  if (!dev) return;
   const img = $('heroThumbImg');
-  const url = `/api/hub/thumbnail?addr=${encodeURIComponent(dev.addr)}&pin=${encodeURIComponent(dev.pin)}&display=1&force=${force ? '1' : '0'}&t=${Date.now()}`;
+  const url = `/api/hub/thumbnail?addr=${encodeURIComponent(dev.addr)}&pin=${encodeURIComponent(dev.pin || '')}&display=1&force=${force ? '1' : '0'}&t=${Date.now()}`;
   const loader = new Image();
   loader.onload = () => {
     const cur = getSelectedDevice();
@@ -368,6 +402,7 @@ function loadHeroThumbnail(dev, force = false) {
   };
   loader.onerror = () => {
     img.classList.add('hidden');
+    img.removeAttribute('src');
   };
   loader.src = url;
 }
@@ -377,9 +412,16 @@ async function probeSelectedDevice(forceThumb = false) {
   if (!dev) return null;
   try {
     const res = await apiPost('/api/hub/probe', { addr: dev.addr, pin: dev.pin });
+    res._ts = Date.now();
     app.probeCache.set(dev.id, res);
     if (res.auth_ok && res.info && res.info.allow_preview) {
       loadHeroThumbnail(dev, forceThumb);
+    } else {
+      const img = $('heroThumbImg');
+      if (img && getSelectedDevice() && getSelectedDevice().id === dev.id) {
+        img.classList.add('hidden');
+        img.removeAttribute('src');
+      }
     }
     if (app.view === 'device' && getSelectedDevice() && getSelectedDevice().id === dev.id) {
       renderSidebarDevices();
@@ -396,13 +438,18 @@ async function triggerDeviceAction(action) {
   const dev = getSelectedDevice();
   if (!dev) return;
 
-  // If already controlling this device (non-popout session) -> simply focus existing window!
+  // If already controlling this device -> focus existing window (falling through if process just exited!)
   if (action.type === 'session' && !action.popout) {
-    const existing = getOutgoingForDevice(dev).find((s) => !s.popout);
+    const outs = getOutgoingForDevice(dev);
+    const existing = outs.find((s) => !s.popout) || (action.fromHero ? outs[0] : null);
     if (existing) {
-      await apiPost('/api/hub/session/focus', { id: existing.id });
-      showToast('已切回当前控制窗口');
-      return;
+      const fr = await apiPost('/api/hub/session/focus', { id: existing.id });
+      if (fr && fr.ok) {
+        showToast('已切回当前控制窗口');
+        return;
+      }
+      // Stale outgoing entry (window already closed) -> refresh & continue launching!
+      await refreshState(false);
     }
   }
 
@@ -411,15 +458,16 @@ async function triggerDeviceAction(action) {
   app.launchingKeys.add(lockKey);
   setTimeout(() => app.launchingKeys.delete(lockKey), 750);
 
-  // Pre-flight probe if offline or never probed yet
+  // Pre-flight probe if offline, never probed yet, or cached probe is stale (>15s)
   let probe = app.probeCache.get(dev.id);
-  if (!probe || !probe.online) {
-    if (!dev.online && dev.mac && action.fromHero) {
+  const probeStale = !probe || !probe._ts || (Date.now() - probe._ts) > PROBE_TTL_MS;
+  if (!probe || !probe.online || probeStale) {
+    if (!dev.online && (!probe || !probe.online) && dev.mac && action.fromHero) {
       const r = await apiPost('/api/hub/wol', { mac: dev.mac });
       showToast(r.ok ? `已向 ${dev.alias} 发送局域网唤醒包` : ('唤醒失败：' + (r.error || '')));
       return;
     }
-    showToast(`正在检测 ${dev.alias} 连通性...`);
+    if (!probe || !probe.online) showToast(`正在检测 ${dev.alias} 连通性...`);
     probe = await probeSelectedDevice(false);
     if (!probe || !probe.online) {
       showToast((probe && probe.error_hint) || '目标电脑当前无法连接');
@@ -427,12 +475,12 @@ async function triggerDeviceAction(action) {
     }
   }
 
-  if (probe.need_pin || (!probe.auth_ok && !dev.pin)) {
+  if (probe.need_pin) {
     renderDeviceStage();
     const inp = $('inlinePinInput');
     if (inp) {
       inp.focus();
-      showToast('请在下方输入 6 位连接 PIN 码');
+      showToast(probe.error_hint || '请在下方输入 6 位连接 PIN 码');
     }
     return;
   }
@@ -495,9 +543,10 @@ async function verifyInlinePinAndConnect() {
       $('inlinePinInput').select();
       return;
     }
+    const preserveAlias = dev.saved && dev.alias && normAddr(dev.alias) !== normAddr(dev.addr);
     const res = await apiPost('/api/hub/devices/save', {
       id: dev.saved ? dev.id : '',
-      alias: (probe.info && probe.info.hostname) || dev.alias,
+      alias: preserveAlias ? dev.alias : ((probe.info && probe.info.hostname) || dev.alias),
       hostname: (probe.info && probe.info.hostname) || dev.hostname,
       addr: dev.addr,
       pin,
@@ -510,6 +559,7 @@ async function verifyInlinePinAndConnect() {
     if (res.devices) app.savedDevices = res.devices;
     const newId = (res.device && res.device.id) || dev.id;
     app.selectedId = newId;
+    probe._ts = Date.now();
     app.probeCache.set(newId, probe);
     $('inlinePinInput').value = '';
     rebuildMergedDevices(null);
@@ -536,6 +586,7 @@ function openEditModal(dev) {
 }
 
 async function saveEditModal() {
+  if (app.editBusy) return;
   const dev = getSelectedDevice();
   if (!dev) return;
   const alias = $('editAlias').value.trim() || dev.hostname || dev.addr;
@@ -550,48 +601,65 @@ async function saveEditModal() {
     return;
   }
 
-  let probe = null;
-  if (pin) {
-    probe = await apiPost('/api/hub/probe', { addr, pin });
-    if (probe.online && probe.need_pin) {
-      errEl.textContent = 'PIN 码验证失败，请核对被控端 6 位连接 PIN';
-      errEl.classList.remove('hidden');
-      return;
+  app.editBusy = true;
+  const saveBtn = $('btnEditSave');
+  saveBtn.disabled = true;
+  try {
+    let probe = null;
+    if (pin) {
+      probe = await apiPost('/api/hub/probe', { addr, pin });
+      if (probe.online && probe.need_pin) {
+        errEl.textContent = probe.error_hint || 'PIN 码验证失败，请核对被控端 6 位连接 PIN';
+        errEl.classList.remove('hidden');
+        return;
+      }
     }
+
+    const res = await apiPost('/api/hub/devices/save', {
+      id: dev.saved ? dev.id : '',
+      alias,
+      hostname: (probe && probe.hostname) || dev.hostname,
+      addr,
+      pin,
+      mac: (probe && probe.info && probe.info.mac) || dev.mac,
+      favorite: dev.favorite,
+      gpu: (probe && probe.info && probe.info.displays && probe.info.displays[0] && probe.info.displays[0].adapter_name) || dev.gpu,
+      backend_label: (probe && probe.info && probe.info.caps && probe.info.caps.backend_label) || dev.backendLabel,
+      display_count: (probe && probe.info && probe.info.displays && probe.info.displays.length) || dev.displayCount,
+    });
+    if (res.devices) app.savedDevices = res.devices;
+    const newId = (res.device && res.device.id) || dev.id;
+    app.selectedId = newId;
+    // Always invalidate old cached probe when address or PIN changes
+    app.probeCache.delete(dev.id);
+    if (probe) {
+      probe._ts = Date.now();
+      app.probeCache.set(newId, probe);
+    }
+
+    $('editModal').classList.add('hidden');
+    rebuildMergedDevices(null);
+    renderSidebarDevices(true);
+    renderDeviceStage();
+    probeSelectedDevice(true);
+    showToast('设备信息已更新');
+  } finally {
+    app.editBusy = false;
+    saveBtn.disabled = false;
   }
-
-  const res = await apiPost('/api/hub/devices/save', {
-    id: dev.saved ? dev.id : '',
-    alias,
-    hostname: (probe && probe.hostname) || dev.hostname,
-    addr,
-    pin,
-    mac: (probe && probe.info && probe.info.mac) || dev.mac,
-    favorite: dev.favorite,
-    gpu: dev.gpu,
-    backend_label: dev.backendLabel,
-    display_count: dev.displayCount,
-  });
-  if (res.devices) app.savedDevices = res.devices;
-  const newId = (res.device && res.device.id) || dev.id;
-  app.selectedId = newId;
-  if (probe) app.probeCache.set(newId, probe);
-
-  $('editModal').classList.add('hidden');
-  rebuildMergedDevices(null);
-  renderSidebarDevices(true);
-  renderDeviceStage();
-  probeSelectedDevice(true);
-  showToast('设备信息已更新');
 }
 
-// Smart Paste for Quick Connect: supports "192.168.31.13:9477  PIN:828102"
+// Smart Paste for Quick Connect: supports "192.168.31.13:9477  PIN:828102", hostnames, optional PIN label, or empty PIN
 function trySmartSplitAddrPin(raw) {
-  const m = String(raw || '').match(/(\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)\s+(?:PIN\s*[:：]?\s*)(\S+)/i);
-  if (m) {
-    $('qcAddr').value = m[1];
-    $('qcPin').value = m[2];
-    showToast('已自动识别并填入地址与 PIN 码');
+  const s = String(raw || '').trim().replace(/：/g, ':');
+  const m = s.match(/^((?:https?:\/\/)?[^\s]+?)\s+(?:PIN\s*[:=]?\s*)?([^\s]*)$/i);
+  if (m && m[1]) {
+    const cleanAddr = normAddr(m[1]);
+    if (!cleanAddr) return false;
+    const cleanPin = (m[2] || '').replace(/^pin[:=]?/i, '').trim();
+    $('qcAddr').value = cleanAddr;
+    if (cleanPin) $('qcPin').value = cleanPin;
+    showToast(cleanPin ? '已自动识别并填入地址与 PIN 码' : '已自动识别地址');
     return true;
   }
   return false;
@@ -634,60 +702,71 @@ async function runQuickProbe() {
 }
 
 async function runQuickLaunch(kind) {
-  const probe = await runQuickProbe();
-  if (!probe || !probe.online || !probe.auth_ok) return;
+  if (app.qcBusy) return;
+  app.qcBusy = true;
+  $('btnQcConnect').disabled = true;
+  $('btnQcFiles').disabled = true;
+  try {
+    const probe = await runQuickProbe();
+    if (!probe || !probe.online || !probe.auth_ok) return;
 
-  const addr = normAddr($('qcAddr').value.trim());
-  const pin = $('qcPin').value.trim();
-  const info = probe.info || {};
-  const alias = $('qcAlias').value.trim() || info.hostname || addr;
-  const gpu = (info.displays && info.displays[0] && info.displays[0].adapter_name) || '';
+    const addr = normAddr($('qcAddr').value.trim());
+    const pin = $('qcPin').value.trim();
+    const info = probe.info || {};
+    const alias = $('qcAlias').value.trim() || info.hostname || addr;
+    const gpu = (info.displays && info.displays[0] && info.displays[0].adapter_name) || '';
 
-  const saveRes = await apiPost('/api/hub/devices/save', {
-    alias,
-    hostname: info.hostname || '',
-    addr,
-    pin,
-    mac: info.mac || '',
-    gpu,
-    backend_label: (info.caps && info.caps.backend_label) || '',
-    display_count: (info.displays && info.displays.length) || 1,
-  });
-  if (saveRes.devices) app.savedDevices = saveRes.devices;
-  const savedId = saveRes.device && saveRes.device.id;
-  if (savedId) {
-    app.selectedId = savedId;
-    app.probeCache.set(savedId, probe);
-  }
-  rebuildMergedDevices(null);
-
-  if (kind === 'files') {
-    const r = await apiPost('/api/hub/launch-files', { addr, pin, alias, dir: 'desktop' });
-    if (!r.ok) showToast('打开文件传输失败：' + (r.error || ''));
-    else {
-      showToast(r.reused ? '已切回文件传输窗口' : `已打开 ${alias} 文件传输`);
-      switchView('device');
+    const saveRes = await apiPost('/api/hub/devices/save', {
+      alias,
+      hostname: info.hostname || '',
+      addr,
+      pin,
+      mac: info.mac || '',
+      gpu,
+      backend_label: (info.caps && info.caps.backend_label) || '',
+      display_count: (info.displays && info.displays.length) || 1,
+    });
+    if (saveRes.devices) app.savedDevices = saveRes.devices;
+    const savedId = saveRes.device && saveRes.device.id;
+    if (savedId) {
+      app.selectedId = savedId;
+      probe._ts = Date.now();
+      app.probeCache.set(savedId, probe);
     }
-    return;
-  }
+    rebuildMergedDevices(null);
 
-  const r = await apiPost('/api/hub/launch-session', {
-    addr,
-    pin,
-    alias,
-    hostname: info.hostname || '',
-    mac: info.mac || '',
-    display_id: 1,
-    profile: app.qcMode === 'game' ? 'game' : 'office',
-    view_only: app.qcMode === 'view',
-    save_device: true,
-  });
-  if (!r.ok) {
-    setQcStatus('err', '启动控制窗口失败：' + (r.error || ''));
-  } else {
-    app.outgoing = r.outgoing || app.outgoing;
-    switchView('device');
-    showToast(r.reused ? '已切回控制窗口' : `正在连接 ${alias}`);
+    if (kind === 'files') {
+      const r = await apiPost('/api/hub/launch-files', { addr, pin, alias, dir: 'desktop' });
+      if (!r.ok) showToast('打开文件传输失败：' + (r.error || ''));
+      else {
+        showToast(r.reused ? '已切回文件传输窗口' : `已打开 ${alias} 文件传输`);
+        switchView('device');
+      }
+      return;
+    }
+
+    const r = await apiPost('/api/hub/launch-session', {
+      addr,
+      pin,
+      alias,
+      hostname: info.hostname || '',
+      mac: info.mac || '',
+      display_id: 1,
+      profile: app.qcMode === 'game' ? 'game' : 'office',
+      view_only: app.qcMode === 'view',
+      save_device: true,
+    });
+    if (!r.ok) {
+      setQcStatus('err', '启动控制窗口失败：' + (r.error || ''));
+    } else {
+      app.outgoing = r.outgoing || app.outgoing;
+      switchView('device');
+      showToast(r.reused ? '已切回控制窗口' : `正在连接 ${alias}`);
+    }
+  } finally {
+    app.qcBusy = false;
+    $('btnQcConnect').disabled = false;
+    $('btnQcFiles').disabled = false;
   }
 }
 
@@ -819,6 +898,7 @@ function renderUpdateUI(info, prog) {
 
   if (prog) {
     const active = ['checking', 'downloading', 'verifying', 'applying', 'restarting'].includes(prog.stage);
+    app.updateActive = active;
     const wrap = $('updProgWrap');
     if (active || prog.stage === 'error') {
       wrap.classList.remove('hidden');
@@ -836,7 +916,51 @@ function renderUpdateUI(info, prog) {
   extra.classList.toggle('hidden', !showExtra);
 }
 
+function beginUpdateStatusPoll() {
+  clearInterval(app.updatePollTimer);
+  app.updatePollFails = 0;
+  app.updatePollTimer = setInterval(async () => {
+    try {
+      const st = await apiGet('/api/hub/update/status');
+      app.updatePollFails = 0;
+      if (st.current_version) app.currentVersion = st.current_version;
+      renderUpdateUI(st.info, st.progress);
+      const stage = st.progress && st.progress.stage;
+      if (stage === 'restarting') {
+        clearInterval(app.updatePollTimer);
+        showToast('更新完成，正在自动重启 AirPane...');
+      } else if (stage === 'error' || stage === 'idle') {
+        clearInterval(app.updatePollTimer);
+      }
+    } catch (_) {
+      app.updatePollFails++;
+      if (app.updatePollFails >= 6) {
+        clearInterval(app.updatePollTimer);
+        app.updateActive = false;
+        $('btnApplyUpdate').disabled = false;
+        $('btnCheckUpdate').disabled = false;
+      }
+    }
+  }, 250);
+}
+
+async function syncUpdateStatusOnBoot() {
+  try {
+    const st = await apiGet('/api/hub/update/status');
+    if (st.current_version) {
+      app.currentVersion = st.current_version;
+      if (!st.info) $('updStatusTitle').textContent = `AirPane v${st.current_version}`;
+    }
+    renderUpdateUI(st.info, st.progress);
+    const stage = st.progress && st.progress.stage;
+    if (['checking', 'downloading', 'verifying', 'applying'].includes(stage)) {
+      beginUpdateStatusPoll();
+    }
+  } catch (_) {}
+}
+
 async function checkForUpdates(silent = false) {
+  if (app.updateActive) return;
   if (!silent) $('btnCheckUpdate').disabled = true;
   try {
     const res = await apiPost('/api/hub/update/check', {});
@@ -853,7 +977,7 @@ async function checkForUpdates(silent = false) {
   } catch (e) {
     if (!silent) showToast('检查更新失败：' + e.message);
   } finally {
-    if (!silent) $('btnCheckUpdate').disabled = false;
+    if (!silent && !app.updateActive) $('btnCheckUpdate').disabled = false;
   }
 }
 
@@ -864,22 +988,7 @@ async function startAutoUpdate() {
     return;
   }
   showToast('正在后台下载并校验新版本...');
-  clearInterval(app.updatePollTimer);
-  app.updatePollTimer = setInterval(async () => {
-    try {
-      const st = await apiGet('/api/hub/update/status');
-      renderUpdateUI(st.info, st.progress);
-      const stage = st.progress && st.progress.stage;
-      if (stage === 'restarting') {
-        clearInterval(app.updatePollTimer);
-        showToast('更新完成，正在自动重启 AirPane...');
-      } else if (stage === 'error' || stage === 'idle') {
-        clearInterval(app.updatePollTimer);
-      }
-    } catch (_) {
-      clearInterval(app.updatePollTimer);
-    }
-  }, 220);
+  beginUpdateStatusPoll();
 }
 
 async function refreshState(force = false) {
@@ -888,6 +997,10 @@ async function refreshState(force = false) {
     app.hostSnap = data.host;
     app.savedDevices = data.devices || [];
     app.outgoing = data.outgoing || [];
+    if (data.current_version && !app.currentVersion) {
+      app.currentVersion = data.current_version;
+      if (!app.updateInfo) $('updStatusTitle').textContent = `AirPane v${data.current_version}`;
+    }
     rebuildMergedDevices(null);
     renderSidebarDevices();
     renderHostViews();
@@ -903,7 +1016,9 @@ async function runDiscover() {
     app.savedDevices = res.saved || app.savedDevices;
     app.outgoing = res.outgoing || app.outgoing;
     if (res.probes) {
+      const now = Date.now();
       Object.entries(res.probes).forEach(([id, pr]) => {
+        pr._ts = now;
         app.probeCache.set(id, pr);
       });
     }
@@ -1051,11 +1166,20 @@ function bindEvents() {
     window.hubCopyText && window.hubCopyText(`${app.hostSnap.lan_ip}:${app.hostSnap.port}  PIN:${app.hostSnap.pin}`);
     showToast('已复制地址与 PIN 码（可在对方快速直连直接粘贴）');
   });
-  $('btnTpSavePin').addEventListener('click', () => saveHostConfig('PIN 码已更新'));
+  $('btnTpSavePin').addEventListener('click', () => {
+    const v = $('tpPinInput').value.trim();
+    if (!v) {
+      showToast('连接 PIN 码不能为空，已保留原 PIN 码');
+      if (app.hostSnap) $('tpPinInput').value = app.hostSnap.pin || '';
+      return;
+    }
+    saveHostConfig('PIN 码已更新');
+  });
   $('btnTpOpenRecv').addEventListener('click', () => apiPost('/api/hub/host/open-recv', {}));
   $('btnTpFirewall').addEventListener('click', async () => {
+    showToast('请在弹出的系统授权 (UAC) 窗口点「是」...');
     const r = await apiPost('/api/hub/host/firewall', {});
-    showToast(r.ok ? '已请求配置防火墙规则，请在 UAC 弹窗点「是」' : ('失败：' + r.error));
+    showToast(r.ok ? 'Windows 防火墙规则已配置完成' : ('配置失败：' + (r.error || '')));
   });
   $('btnTpDisconnectAll').addEventListener('click', async () => {
     const r = await apiPost('/api/hub/host/disconnect-all', {});
@@ -1065,16 +1189,12 @@ function bindEvents() {
   });
   $('btnTpPrivacyTest').addEventListener('click', async () => {
     const next = !(app.hostSnap && app.hostSnap.privacy_screen);
-    const r = await apiPost('/api/hub/host/privacy', { enabled: next });
+    // Daemon-managed 5s auto-off timer + local Ctrl+Alt+Shift+P emergency escape: closing Hub can NEVER leave screen black!
+    const r = await apiPost('/api/hub/host/privacy', { enabled: next, duration_sec: next ? 5 : 0 });
     if (!r.ok) { showToast('隐私屏切换失败：' + (r.error || '')); return; }
     refreshState(false);
     if (next) {
-      showToast('本机隐私屏已开启（5 秒后自动恢复）');
-      setTimeout(() => {
-        if (app.hostSnap && app.hostSnap.privacy_screen && !(app.hostSnap.sessions || []).length) {
-          apiPost('/api/hub/host/privacy', { enabled: false }).then(() => refreshState(false));
-        }
-      }, 5000);
+      showToast('本机隐私屏已开启（5 秒后自动恢复，也可按 Ctrl+Alt+Shift+P 立即退出）');
     }
   });
 
@@ -1082,9 +1202,14 @@ function bindEvents() {
     $(id).addEventListener('change', () => saveHostConfig('设置已生效'));
   });
   $('swElevatedTask').addEventListener('change', async (e) => {
-    const r = await apiPost('/api/hub/host/elevated-task', { enable: e.target.checked });
-    showToast(r.ok ? '已请求更新高权限常驻任务，请在 UAC 弹窗点「是」' : ('设置失败：' + (r.error || '')));
-    setTimeout(() => refreshState(true), 2500);
+    const want = e.target.checked;
+    const r = await apiPost('/api/hub/host/elevated-task', { enable: want });
+    if (r.ok) {
+      showToast(want ? '已启用高权限常驻计划任务' : '已关闭高权限常驻计划任务');
+    } else {
+      showToast('设置失败：' + (r.error || ''));
+    }
+    refreshState(true);
   });
 
   // Settings
@@ -1122,9 +1247,14 @@ function bindEvents() {
 }
 
 async function boot() {
-  loadPrefs();
+  // Prevent dragging files onto Hub WebView2 from replacing the UI with file:/// navigation
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  await loadPrefs();
   bindEvents();
   await refreshState(false);
+  await syncUpdateStatusOnBoot();
   await runDiscover();
   setTimeout(() => checkForUpdates(true), 1800);
   setInterval(() => refreshState(false), 3000);

@@ -36,7 +36,7 @@ func CaptureThumbnailJPEG(ctx context.Context, disp protocol.DisplayInfo, maxWid
 	var candidates [][]string
 
 	// Candidate 1: Hardware DXGI Desktop Duplication (instant 1-frame capture, works cleanly with WDA_EXCLUDEFROMCAPTURE)
-	if disp.AdapterIdx >= 0 && disp.OutputIdx >= 0 {
+	if caps.HasDDAGrab && disp.AdapterIdx >= 0 && disp.OutputIdx >= 0 {
 		fg := fmt.Sprintf(
 			"ddagrab=output_idx=%d:framerate=15:dup_frames=1:draw_mouse=0,hwdownload,format=bgra,scale=%d:-2:flags=fast_bilinear,format=yuvj420p[out]",
 			disp.OutputIdx, targetW,

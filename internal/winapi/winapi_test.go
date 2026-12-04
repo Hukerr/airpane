@@ -11,10 +11,11 @@ import (
 	"image/png"
 	"math"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -42,6 +43,9 @@ func TestStructSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(cursorInfo{}); got != 24 {
 		t.Fatalf("cursorInfo size = %d, want 24", got)
+	}
+	if got := unsafe.Sizeof(shellExecuteInfoW{}); got != 112 {
+		t.Fatalf("shellExecuteInfoW size = %d, want 112", got)
 	}
 }
 
@@ -141,14 +145,42 @@ func TestResidentGuards(t *testing.T) {
 	}
 	g3.Release()
 
-	// Verify UTF-16LE Base64 -EncodedCommand handles $variables and Chinese paths cleanly
-	encoded := EncodePowerShellUTF16Base64(`$p = 'C:\Test\中文路径\AirPane'; Write-Output $p`)
-	out, err := exec.Command("powershell", "-NoProfile", "-EncodedCommand", encoded).CombinedOutput()
-	if err != nil {
-		t.Fatalf("EncodedCommand failed: %v (%s)", err, string(out))
+	// Verify native UTF-16LE Task Scheduler XML builder escapes special chars & Chinese paths cleanly
+	xmlBytes := buildScheduledTaskXML(`C:\Test\中文&路径\AirPane.exe`, `C:\Test\中文&路径`, `PC\User`)
+	if len(xmlBytes) < 4 || xmlBytes[0] != 0xFF || xmlBytes[1] != 0xFE {
+		t.Fatalf("Task Scheduler XML missing UTF-16LE BOM")
 	}
-	if !strings.Contains(string(out), "中文路径") {
-		t.Fatalf("EncodedCommand output mismatch: %q", string(out))
+	u16 := make([]uint16, (len(xmlBytes)-2)/2)
+	for i := range u16 {
+		u16[i] = binary.LittleEndian.Uint16(xmlBytes[2+i*2 : 4+i*2])
+	}
+	decodedXML := string(utf16.Decode(u16))
+	if !strings.Contains(decodedXML, `C:\Test\中文&amp;路径\AirPane.exe`) || !strings.Contains(decodedXML, `<RunLevel>HighestAvailable</RunLevel>`) {
+		t.Fatalf("unexpected Task Scheduler XML: %s", decodedXML)
+	}
+
+	// Verify firewall port list parser rejects invalid ports & deduplicates valid ones
+	ports, err := parsePortList("9477, 9477, 9480")
+	if err != nil || len(ports) != 2 || ports[0] != 9477 || ports[1] != 9480 {
+		t.Fatalf("parsePortList valid failed: ports=%v err=%v", ports, err)
+	}
+	if _, err := parsePortList("9477;calc.exe"); err == nil {
+		t.Fatal("parsePortList must reject command injection payload")
+	}
+
+	// Verify pure-COM IShellLinkW + IPersistFile creates a valid Windows .lnk file without PowerShell
+	lnkPath := filepath.Join(t.TempDir(), "AirPane_Test_中文.lnk")
+	curExe, _ := os.Executable()
+	if err := createWindowsShortcut(lnkPath, curExe, filepath.Dir(curExe), "AirPane 测试快捷方式"); err != nil {
+		t.Fatalf("createWindowsShortcut failed: %v", err)
+	}
+	lnkData, err := os.ReadFile(lnkPath)
+	if err != nil || len(lnkData) < 20 {
+		t.Fatalf("shortcut .lnk not readable: err=%v len=%d", err, len(lnkData))
+	}
+	// Official Shell Link Binary File Format magic: HeaderSize = 0x0000004C + CLSID_ShellLink
+	if binary.LittleEndian.Uint32(lnkData[0:4]) != 0x0000004C || binary.LittleEndian.Uint32(lnkData[4:8]) != 0x00021401 {
+		t.Fatalf("invalid .lnk binary header: %x", lnkData[:12])
 	}
 
 	// Verify dedicated locked-thread anti-sleep toggle does not panic/block

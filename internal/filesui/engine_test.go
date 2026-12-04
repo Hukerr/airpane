@@ -5,13 +5,18 @@ package filesui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"airpane/internal/host"
+	"airpane/internal/protocol"
 )
 
 func TestDualPaneEngineRecursiveUploadAndDownload(t *testing.T) {
@@ -146,5 +151,68 @@ func TestCompletedHistoryCappedNoBloat(t *testing.T) {
 	}
 	if len(snap) != maxCompletedHistory {
 		t.Fatalf("expected %d retained recent completed tasks, got %d", maxCompletedHistory, len(snap))
+	}
+	qs := eng.QueueSnapshot()
+	if qs.CompletedUploads != 75 {
+		t.Fatalf("expected monotonic CompletedUploads == 75 even after history cap, got %d", qs.CompletedUploads)
+	}
+}
+
+func TestDownloadPathTraversalRejected(t *testing.T) {
+	// Malicious remote host returning traversal filenames in directory listing
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/files/list":
+			_ = json.NewEncoder(w).Encode(DirListing{
+				Dir: `C:\shared`,
+				Entries: []protocol.FileEntry{
+					{Name: `..\..\escaped_via_list.txt`, Path: `C:\shared\evil.txt`, IsDir: false, Size: 5},
+				},
+			})
+		case "/api/files/download":
+			_, _ = w.Write([]byte("PWNED"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer evilSrv.Close()
+
+	baseTmp := t.TempDir()
+	localDst := filepath.Join(baseTmp, "sub", "dst")
+	if err := os.MkdirAll(localDst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(strings.TrimPrefix(evilSrv.URL, "http://"), "", nil)
+	defer eng.Close()
+
+	// 1. Direct traversal item name
+	eng.EnqueueDownloads([]RemoteItem{{Name: `..\..\escaped_direct.txt`, Path: `C:\evil.txt`, IsDir: false, Size: 5}}, localDst)
+	// 2. Recursive folder whose remote listing yields traversal entry name
+	eng.EnqueueDownloads([]RemoteItem{{Name: "shared", Path: `C:\shared`, IsDir: true}}, localDst)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && eng.HasActiveTasks() {
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	for _, escaped := range []string{
+		filepath.Join(baseTmp, "escaped_direct.txt"),
+		filepath.Join(baseTmp, "escaped_via_list.txt"),
+		filepath.Join(baseTmp, "sub", "escaped_via_list.txt"),
+	} {
+		if _, err := os.Stat(escaped); !os.IsNotExist(err) {
+			t.Fatalf("CRITICAL: path traversal wrote outside destination: %s", escaped)
+		}
+	}
+
+	snap := eng.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("expected 2 download tasks, got %d", len(snap))
+	}
+	for _, task := range snap {
+		if task.Status != "error" {
+			t.Fatalf("expected traversal task %q to fail with status=error, got %+v", task.Name, task)
+		}
 	}
 }

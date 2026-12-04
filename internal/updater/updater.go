@@ -82,10 +82,12 @@ type Manager struct {
 	metaCli *http.Client
 	dlCli   *http.Client
 
-	mu       sync.RWMutex
-	lastInfo *UpdateInfo
-	progress ProgressState
-	busy     bool
+	mu           sync.RWMutex
+	lastInfo     *UpdateInfo
+	progress     ProgressState
+	busy         bool
+	cancelApply  context.CancelFunc
+	relaunchArgs []string
 }
 
 func NewManager() *Manager {
@@ -98,6 +100,24 @@ func NewManager() *Manager {
 			Stage:   "idle",
 			Message: "就绪",
 		},
+	}
+}
+
+// SetRelaunchArgs records original daemon CLI flags (e.g. --tray, --port, --config)
+// so self-update relaunches the new AirPane.exe with identical operational behavior.
+func (m *Manager) SetRelaunchArgs(args []string) {
+	m.mu.Lock()
+	m.relaunchArgs = append([]string(nil), args...)
+	m.mu.Unlock()
+}
+
+// Cancel aborts an in-progress update download cleanly.
+func (m *Manager) Cancel() {
+	m.mu.Lock()
+	c := m.cancelApply
+	m.mu.Unlock()
+	if c != nil {
+		c()
 	}
 }
 
@@ -118,14 +138,38 @@ func (m *Manager) setProgress(p ProgressState) {
 	m.mu.Unlock()
 }
 
-// CleanupOldBinary deletes any leftover AirPane.exe.old from a previous successful self-update.
+// CleanupOldBinary deletes leftover AirPane.exe.old / AirPane.exe.<pid>.old and stale update temps
+// from previous self-updates. Should ONLY be invoked by the single-instance daemon role after
+// acquiring Local\AirPaneAppSingleton so child window launches never race with active updates!
 func CleanupOldBinary() {
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
 		return
 	}
-	_ = os.Remove(exe + ".old")
-	_ = os.Remove(exe + ".update.tmp")
+	dir := filepath.Dir(exe)
+	base := filepath.Base(exe)
+	removeRetry := func(p string) {
+		for i := 0; i < 4; i++ {
+			if err := os.Remove(p); err == nil || os.IsNotExist(err) {
+				return
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	removeRetry(exe + ".old")
+	removeRetry(exe + ".update.tmp")
+	if entries, err := os.ReadDir(dir); err == nil {
+		prefix := strings.ToLower(base) + "."
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			low := strings.ToLower(ent.Name())
+			if strings.HasPrefix(low, prefix) && (strings.HasSuffix(low, ".old") || strings.HasSuffix(low, ".update.tmp")) {
+				removeRetry(filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
 }
 
 // parseSemVer parses versions like "v0.2.0-beta", "0.2.1", "v1.0.0-rc.1".
@@ -221,6 +265,7 @@ func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
 	}
 
 	cur := protocol.Version
+	var best *UpdateInfo
 	for _, rel := range releases {
 		if rel.Draft {
 			continue
@@ -240,7 +285,7 @@ func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
 			sha = strings.TrimSpace(matched.Digest[len("sha256:"):])
 		}
 		latest := strings.TrimPrefix(strings.TrimPrefix(rel.TagName, "v"), "V")
-		info := UpdateInfo{
+		cand := UpdateInfo{
 			CurrentVersion: cur,
 			LatestVersion:  latest,
 			HasUpdate:      CompareVersions(latest, cur) > 0,
@@ -254,10 +299,16 @@ func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
 			SHA256:         sha,
 			PublishedAt:    rel.PublishedAt,
 		}
+		if best == nil || CompareVersions(cand.LatestVersion, best.LatestVersion) > 0 {
+			cp := cand
+			best = &cp
+		}
+	}
+	if best != nil {
 		m.mu.Lock()
-		m.lastInfo = &info
+		m.lastInfo = best
 		m.mu.Unlock()
-		return info, nil
+		return *best, nil
 	}
 
 	// No AirPane.exe release found yet (e.g., only legacy v0.1 split releases exist)
@@ -281,18 +332,25 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 		m.mu.Unlock()
 		return fmt.Errorf("更新正在进行中")
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	m.busy = true
+	m.cancelApply = cancel
+	extraArgs := append([]string(nil), m.relaunchArgs...)
 	m.progress = ProgressState{Stage: "checking", Message: "正在获取最新版本信息..."}
 	m.mu.Unlock()
 
 	go func() {
 		defer func() {
+			if rec := recover(); rec != nil {
+				m.setProgress(ProgressState{Stage: "error", Error: fmt.Sprintf("更新异常: %v", rec), Message: "更新异常中止"})
+			}
+			cancel()
 			m.mu.Lock()
 			m.busy = false
+			m.cancelApply = nil
 			m.mu.Unlock()
 		}()
 
-		ctx := context.Background()
 		info, err := m.Check(ctx)
 		if err != nil {
 			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "检查更新失败"})
@@ -313,7 +371,8 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			return
 		}
 
-		tmpPath := exePath + ".update.tmp"
+		// Use PID-scoped temp and backup filenames so lingering children never block future swaps
+		tmpPath := fmt.Sprintf("%s.%d.update.tmp", exePath, os.Getpid())
 		_ = os.Remove(tmpPath)
 
 		m.setProgress(ProgressState{
@@ -352,6 +411,10 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			return
 		}
 
+		// 35-second read stall watchdog so a hung TCP socket never wedges m.busy permanently
+		stallTimer := time.AfterFunc(35*time.Second, cancel)
+		defer stallTimer.Stop()
+
 		hasher := sha256.New()
 		buf := make([]byte, 128*1024)
 		var downloaded int64
@@ -362,6 +425,7 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 		for {
 			n, rerr := resp.Body.Read(buf)
 			if n > 0 {
+				stallTimer.Reset(35 * time.Second)
 				if _, werr := out.Write(buf[:n]); werr != nil {
 					_ = out.Close()
 					_ = os.Remove(tmpPath)
@@ -402,10 +466,11 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			if rerr != nil {
 				_ = out.Close()
 				_ = os.Remove(tmpPath)
-				m.setProgress(ProgressState{Stage: "error", Error: rerr.Error(), Message: "下载中断"})
+				m.setProgress(ProgressState{Stage: "error", Error: rerr.Error(), Message: "下载中断或超时"})
 				return
 			}
 		}
+		stallTimer.Stop()
 		if err := out.Close(); err != nil {
 			_ = os.Remove(tmpPath)
 			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "保存文件失败"})
@@ -436,7 +501,7 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			Message:         "校验通过，正在原地替换新版本...",
 		})
 
-		oldPath := exePath + ".old"
+		oldPath := fmt.Sprintf("%s.%d.old", exePath, os.Getpid())
 		_ = os.Remove(oldPath)
 		if err := os.Rename(exePath, oldPath); err != nil {
 			_ = os.Remove(tmpPath)
@@ -451,6 +516,26 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			return
 		}
 
+		// Step 4: Spawn the freshly swapped AirPane.exe with retry; roll back if launch fails so host never goes offline!
+		var launchErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			if launchErr = spawnDetachedRelaunch(exePath, os.Getpid(), extraArgs); launchErr == nil {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if launchErr != nil {
+			_ = os.Rename(exePath, tmpPath)
+			_ = os.Rename(oldPath, exePath)
+			_ = os.Remove(tmpPath)
+			m.setProgress(ProgressState{
+				Stage:   "error",
+				Error:   "启动新版本失败（已自动回滚到当前版本）: " + launchErr.Error(),
+				Message: "启动新版本失败已回滚",
+			})
+			return
+		}
+
 		m.setProgress(ProgressState{
 			Stage:           "restarting",
 			Percent:         100,
@@ -459,15 +544,19 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			Message:         fmt.Sprintf("已更新至 v%s，正在自动重启 AirPane...", info.LatestVersion),
 		})
 
-		// Spawn a detached relauncher OUTSIDE our Job Object so it waits for this PID to release
-		// the singleton mutex and ports, then launches the freshly swapped AirPane.exe cleanly.
-		_ = spawnDetachedRelaunch(exePath, os.Getpid())
 		time.Sleep(350 * time.Millisecond)
 		if onReadyToQuit != nil {
 			onReadyToQuit()
 		}
 	}()
 	return nil
+}
+
+func shortHex(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }
 
 func verifyPEAndHash(filePath, expectedSHA string, actualSum []byte) error {
@@ -491,24 +580,36 @@ func verifyPEAndHash(filePath, expectedSHA string, actualSum []byte) error {
 	if expectedSHA != "" {
 		got := hex.EncodeToString(actualSum)
 		if !strings.EqualFold(got, expectedSHA) {
-			return fmt.Errorf("SHA-256 摘要不匹配 (got %s want %s)", got[:12], expectedSHA[:12])
+			return fmt.Errorf("SHA-256 摘要不匹配 (got %s want %s)", shortHex(got, 12), shortHex(expectedSHA, 12))
 		}
 	}
 	return nil
 }
 
-func buildRelaunchCommand(exePath string, oldPID int) (string, []string) {
+func buildRelaunchCommand(exePath string, oldPID int, extraArgs []string) (string, []string) {
+	var args []string
 	if oldPID > 0 {
-		return exePath, []string{"--wait-pid", strconv.Itoa(oldPID)}
+		args = append(args, "--wait-pid", strconv.Itoa(oldPID))
 	}
-	return exePath, nil
+	args = append(args, extraArgs...)
+	return exePath, args
 }
 
-func spawnDetachedRelaunch(exePath string, oldPID int) error {
-	name, args := buildRelaunchCommand(exePath, oldPID)
+func spawnDetachedRelaunch(exePath string, oldPID int, extraArgs []string) error {
+	name, args := buildRelaunchCommand(exePath, oldPID, extraArgs)
+	// Try CREATE_BREAKAWAY_FROM_JOB first so external job objects don't kill the relaunched binary;
+	// fall back cleanly if breakaway is denied by parent job policy.
+	const baseFlags = 0x00000200 | 0x00000008 // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+	const breakaway = 0x01000000              // CREATE_BREAKAWAY_FROM_JOB
+
 	cmd := exec.Command(name, args...)
 	cmd.Dir = filepath.Dir(exePath)
-	// CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS (spawned outside daemon's Job Object)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200 | 0x00000008}
-	return cmd.Start()
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: baseFlags | breakaway}
+	if err := cmd.Start(); err == nil {
+		return nil
+	}
+	cmd2 := exec.Command(name, args...)
+	cmd2.Dir = filepath.Dir(exePath)
+	cmd2.SysProcAttr = &syscall.SysProcAttr{CreationFlags: baseFlags}
+	return cmd2.Start()
 }

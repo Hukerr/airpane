@@ -167,6 +167,8 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 		"-ar", strconv.Itoa(fmtInfo[0]),
 		"-ac", strconv.Itoa(fmtInfo[1]),
 		"-i", "pipe:0",
+		"-ar", "48000",
+		"-ac", "2",
 		"-c:a", "libopus",
 		"-application", "lowdelay",
 		"-frame_duration", "20",

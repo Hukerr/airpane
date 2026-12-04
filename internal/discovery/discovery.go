@@ -19,13 +19,40 @@ const (
 // IsVirtualAdapter returns true for local virtual/TUN/hypervisor NICs that should be
 // excluded from ICE candidate gathering (while keeping loopback & real LAN NICs).
 func IsVirtualAdapter(name string) bool {
-	low := strings.ToLower(name)
-	for _, kw := range []string{"vethernet", "wsl", "hyper-v", "docker", "wintun", "utun", "tun", "tap-windows", "singbox", "sing-box", "mihomo", "clash", "vmware", "virtualbox", "npcap", "teredo", "isatap", "radmin", "hamachi"} {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, kw := range []string{
+		"vethernet", "wsl", "hyper-v", "docker", "wintun", "utun", "tap-windows",
+		"singbox", "sing-box", "mihomo", "clash", "vmware", "virtualbox", "vbox",
+		"npcap", "teredo", "isatap", "radmin", "hamachi",
+		"wireguard", "openvpn", "nordlynx", "cloudflare", "warp",
+		"local area connection*", "本地连接*", "wi-fi direct",
+	} {
 		if strings.Contains(low, kw) {
 			return true
 		}
 	}
+	// Match "tun" / "wg" only on token boundaries so real NIC names like "Saturn" or "Neptune" are NOT excluded!
+	for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	}) {
+		if tok == "tun" || tok == "wg" || strings.HasPrefix(tok, "tun") && len(tok) <= 5 && isAllDigits(tok[3:]) ||
+			strings.HasPrefix(tok, "wg") && len(tok) <= 4 && isAllDigits(tok[2:]) {
+			return true
+		}
+	}
 	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isIgnoredInterface(name string) bool {
@@ -178,7 +205,7 @@ func activePhysicalNICs() []physicalNIC {
 	var out []physicalNIC
 	seen := make(map[string]bool)
 	for _, iface := range ifaces {
-		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || isIgnoredInterface(iface.Name) {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || (iface.Flags&net.FlagBroadcast) == 0 || isIgnoredInterface(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -193,6 +220,10 @@ func activePhysicalNICs() []physicalNIC {
 			ip4 := ipNet.IP.To4()
 			mask := ipNet.Mask
 			if ip4 == nil || len(mask) != 4 || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			ones, bits := mask.Size()
+			if bits != 32 || ones >= 31 {
 				continue
 			}
 			key := ip4.String()
@@ -397,8 +428,10 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 				}
 			}
 			sendBurst()
+			var burstTimer *time.Timer
 			if timeout >= 450*time.Millisecond {
-				time.AfterFunc(220*time.Millisecond, sendBurst)
+				burstTimer = time.AfterFunc(220*time.Millisecond, sendBurst)
+				defer burstTimer.Stop()
 			}
 			_ = s.conn.SetReadDeadline(deadline)
 			buf := make([]byte, 4096)
@@ -424,16 +457,27 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 		}()
 	}
 
+	peerKey := func(pkt protocol.DiscoveryPacket) string {
+		if pkt.MAC != "" {
+			return fmt.Sprintf("mac:%s:%d", strings.ToLower(pkt.MAC), pkt.Port)
+		}
+		return fmt.Sprintf("ip:%s:%d", pkt.IP, pkt.Port)
+	}
+
 	seen := make(map[string]protocol.DiscoveryPacket)
+	// Keep the FIRST reply per host (lowest-latency link, e.g. Gigabit Ethernet over Wi-Fi)
+	record := func(pkt protocol.DiscoveryPacket) {
+		k := peerKey(pkt)
+		if _, exists := seen[k]; !exists {
+			seen[k] = pkt
+		}
+	}
+
 	finished := 0
 	for finished < len(sockets) {
 		select {
 		case pkt := <-resCh:
-			key := fmt.Sprintf("%s:%d", strings.ToLower(pkt.Hostname), pkt.Port)
-			if pkt.Hostname == "" {
-				key = fmt.Sprintf("%s:%d", pkt.IP, pkt.Port)
-			}
-			seen[key] = pkt
+			record(pkt)
 		case <-doneCh:
 			finished++
 		}
@@ -442,11 +486,7 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 	for {
 		select {
 		case pkt := <-resCh:
-			key := fmt.Sprintf("%s:%d", strings.ToLower(pkt.Hostname), pkt.Port)
-			if pkt.Hostname == "" {
-				key = fmt.Sprintf("%s:%d", pkt.IP, pkt.Port)
-			}
-			seen[key] = pkt
+			record(pkt)
 		default:
 			out := make([]protocol.DiscoveryPacket, 0, len(seen))
 			for _, h := range seen {

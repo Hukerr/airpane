@@ -23,7 +23,7 @@ var hubAssets embed.FS
 
 // RunHubWindow launches the ephemeral Apple-style AirPane Unified Hub WebView2 child window.
 // Closing the window exits this process completely so 100% of WebView2 RAM is returned to Windows.
-func RunHubWindow(daemonAPIBase string) error {
+func RunHubWindow(daemonAPIBase, hubToken string) error {
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
 		"--no-proxy-server --disable-background-networking --disable-sync --disable-extensions --disable-component-update "+
 			"--no-first-run --no-default-browser-check --disable-features=Translate,OptimizationHints,MediaRouter")
@@ -34,21 +34,41 @@ func RunHubWindow(daemonAPIBase string) error {
 	}
 	proxy := httputil.NewSingleHostReverseProxy(targetURL)
 	proxy.Transport = winapi.NewDirectLANTransport()
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		if hubToken != "" {
+			req.Header.Set("X-AirPane-Hub-Token", hubToken)
+		}
+	}
 
 	subFS, err := fs.Sub(hubAssets, "assets")
 	if err != nil {
 		return err
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/api/", proxy)
-	mux.Handle("/", http.FileServer(http.FS(subFS)))
-
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+	expectedHost := ln.Addr().String()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		// Reject DNS rebinding or cross-origin requests from external websites
+		if r.Host != expectedHost {
+			http.Error(w, "invalid host", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+expectedHost {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})
+	mux.Handle("/", http.FileServer(http.FS(subFS)))
+
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()

@@ -33,6 +33,7 @@ type VideoPipeline struct {
 	cancel  context.CancelFunc
 	cmd     *exec.Cmd
 	running bool
+	stopped bool
 }
 
 func NewVideoPipeline(disp protocol.DisplayInfo, cfg protocol.StreamConfig, onPacket func(*rtp.Packet), onState func(string, string)) *VideoPipeline {
@@ -406,7 +407,36 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		})
 	}
 
-	// Candidate 3: Hardened DXGI / GDI + libx264 software fallback (only when H.264 is negotiated and not already x264)
+	// Candidate 3: Secondary conservative HEVC fallback (MediaFoundation) if primary QSV/AMF HEVC fails at runtime
+	if wantHEVC && encBackend != "mf" && caps.HasMFHEVC {
+		mfHevcArgs := []string{
+			"-c:v", "hevc_mf",
+			"-rate_control", "cbr",
+			"-b:v", fmt.Sprintf("%dk", brKbps),
+			"-g", gop,
+			"-bf", "0",
+		}
+		mfGdi := []string{
+			"-hide_banner", "-loglevel", "warning",
+			"-fflags", "nobuffer", "-flags", "low_delay",
+			"-f", "gdigrab",
+			"-framerate", strconv.Itoa(fps),
+			"-draw_mouse", drawMouse,
+			"-offset_x", strconv.Itoa(p.Display.X),
+			"-offset_y", strconv.Itoa(p.Display.Y),
+			"-video_size", fmt.Sprintf("%dx%d", w, h),
+			"-i", "desktop",
+			"-vf", gdiVF,
+		}
+		mfGdi = append(mfGdi, mfHevcArgs...)
+		mfGdi = append(mfGdi, rtpOutArgs...)
+		list = append(list, captureCandidate{
+			label: fmt.Sprintf("%s · GDI · hevc_mf 备选", modeTag),
+			args:  mfGdi,
+		})
+	}
+
+	// Candidate 4: Hardened DXGI / GDI + libx264 software fallback (only when H.264 is negotiated and not already x264)
 	if !wantHEVC && encBackend != "x264" && caps.HasX264 {
 		if caps.HasDDAGrab && p.Config.CaptureMode != "gdigrab" && p.Display.AdapterIdx >= 0 && p.Display.OutputIdx >= 0 {
 			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s,hwdownload,format=bgra%s,format=nv12[out]",
@@ -473,7 +503,7 @@ func (p *VideoPipeline) Start(parentCtx context.Context) error {
 	}
 
 	p.mu.Lock()
-	if p.running {
+	if p.stopped || p.running {
 		p.mu.Unlock()
 		return nil
 	}
@@ -560,6 +590,10 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 	if err != nil {
 		return false, err.Error()
 	}
+	// Clear any prior deadline BEFORE launching cmd and watcher goroutines so a fast FFmpeg
+	// exit can NEVER race with SetReadDeadline(time.Time{}) and deadlock udpConn.Read forever!
+	_ = udpConn.SetReadDeadline(time.Time{})
+
 	if err := cmd.Start(); err != nil {
 		return false, err.Error()
 	}
@@ -567,12 +601,18 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 
 	p.mu.Lock()
 	p.cmd = cmd
+	alreadyStopped := p.stopped
 	p.mu.Unlock()
+	if alreadyStopped {
+		_ = cmd.Process.Kill()
+	}
 
 	var errLines []string
 	var errMu sync.Mutex
+	stderrDone := make(chan struct{})
 	procDone := make(chan struct{})
 	go func() {
+		defer close(stderrDone)
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
@@ -587,6 +627,8 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 		}
 	}()
 	go func() {
+		// Drain stderr pipe BEFORE cmd.Wait() per Go os/exec StderrPipe contract!
+		<-stderrDone
 		_ = cmd.Wait()
 		close(procDone)
 		_ = udpConn.SetReadDeadline(time.Now())
@@ -603,26 +645,32 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 		}
 	}()
 
-	_ = udpConn.SetReadDeadline(time.Time{})
 	emittedFirst := false
 	buf := make([]byte, 2048)
 
 	for {
+		select {
+		case <-procDone:
+			goto doneRead
+		case <-runCtx.Done():
+			goto doneRead
+		default:
+		}
+		// Bounded 250ms read deadline guarantees the loop can never wedge forever under any race
+		_ = udpConn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		n, err := udpConn.Read(buf)
 		if err != nil {
 			select {
 			case <-procDone:
+				goto doneRead
 			case <-runCtx.Done():
+				goto doneRead
 			default:
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					select {
-					case <-procDone:
-					default:
-						continue
-					}
+					continue
 				}
+				goto doneRead
 			}
-			break
 		}
 
 		var pkt rtp.Packet
@@ -639,6 +687,7 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 			p.OnPacket(&pkt)
 		}
 	}
+doneRead:
 
 	runCancel()
 	if cmd.Process != nil {
@@ -656,6 +705,7 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 // Stop terminates the running FFmpeg capture/encode process cleanly.
 func (p *VideoPipeline) Stop() {
 	p.mu.Lock()
+	p.stopped = true
 	cancel := p.cancel
 	cmd := p.cmd
 	p.mu.Unlock()

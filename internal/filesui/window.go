@@ -11,9 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	webview2 "github.com/jchv/go-webview2"
@@ -59,19 +57,24 @@ func Run(opts Options) error {
 	localName, _ := os.Hostname()
 
 	// OS-level singleton guard: strictly at most 1 dual-pane file transfer window per remote host!
+	var filesGuard *winapi.SingleInstanceGuard
 	if normHost := normalizeFilesAddr(opts.HostAddr); normHost != "" {
 		if guard, ok, _ := winapi.AcquireSingleInstance("Local\\AirPaneFiles_" + winapi.SanitizeMutexKey(normHost)); !ok {
 			if !winapi.FocusWindowByTitleSubstring("AirPane 文件传输 · " + localName + " ↔ " + remoteName) {
 				winapi.FocusWindowByTitleSubstring("AirPane 文件传输")
 			}
 			return nil
-		} else if guard != nil {
-			defer guard.Release()
+		} else {
+			filesGuard = guard
 		}
 	}
 
 	dataPath := filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-files-%d", os.Getpid()))
 	defer winapi.RemoveDirWithRetry(dataPath, 8, 200*time.Millisecond)
+	// Release singleton mutex BEFORE RemoveDirWithRetry (LIFO defer) so re-opening within 1.6s NEVER fails!
+	if filesGuard != nil {
+		defer filesGuard.Release()
+	}
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
@@ -87,24 +90,43 @@ func Run(opts Options) error {
 	if w == nil {
 		return fmt.Errorf("无法初始化 WebView2 运行时")
 	}
-	defer w.Destroy()
 
 	hwnd := uintptr(w.Window())
 	winapi.SetWindowAppIcon(hwnd)
 	winapi.SetWindowDarkTitleBar(hwnd, true)
 
-	var uiAlive atomic.Bool
-	uiAlive.Store(true)
-	defer uiAlive.Store(false)
+	var uiMu sync.RWMutex
+	uiAlive := true
+	safeEval := func(js string) {
+		uiMu.RLock()
+		defer uiMu.RUnlock()
+		if !uiAlive {
+			return
+		}
+		w.Dispatch(func() {
+			uiMu.RLock()
+			alive := uiAlive
+			uiMu.RUnlock()
+			if alive {
+				w.Eval(js)
+			}
+		})
+	}
 
 	var eng *Engine
 	var lastPushMu sync.Mutex
 	var lastPushPayload string
 	pushQueue := func() {
-		if !uiAlive.Load() || eng == nil {
+		if eng == nil {
 			return
 		}
-		b, err := json.Marshal(eng.Snapshot())
+		uiMu.RLock()
+		alive := uiAlive
+		uiMu.RUnlock()
+		if !alive {
+			return
+		}
+		b, err := json.Marshal(eng.QueueSnapshot())
 		if err != nil {
 			return
 		}
@@ -116,19 +138,13 @@ func Run(opts Options) error {
 		}
 		lastPushPayload = payload
 		lastPushMu.Unlock()
-		w.Dispatch(func() {
-			if uiAlive.Load() {
-				w.Eval("window.__onTransferQueue && window.__onTransferQueue(" + payload + ");")
-			}
-		})
+		safeEval("window.__onTransferQueue && window.__onTransferQueue(" + payload + ");")
 	}
 
 	eng = NewEngine(opts.HostAddr, opts.PIN, pushQueue)
-	defer eng.Close()
 
 	// Throttled live speed/progress ticker (only pushes while transfers are active -> 0% idle overhead)
 	stopTick := make(chan struct{})
-	defer close(stopTick)
 	go func() {
 		tk := time.NewTicker(160 * time.Millisecond)
 		defer tk.Stop()
@@ -150,46 +166,68 @@ func Run(opts Options) error {
 			"remote_name":        remoteName,
 			"remote_addr":        opts.HostAddr,
 			"initial_remote_dir": opts.InitialRemoteDir,
+			"prefs":              protocol.LoadUIPrefs(),
 		}
 	})
 
-	_ = w.Bind("filesListLocal", func(dir string) map[string]any {
-		res, err := eng.ListLocal(dir)
+	_ = w.Bind("filesSaveUIPrefs", func(patchJSON string) map[string]any {
+		var patch map[string]any
+		if err := json.Unmarshal([]byte(patchJSON), &patch); err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		p, err := protocol.PatchUIPrefs(patch)
 		if err != nil {
-			return map[string]any{"error": err.Error()}
+			return map[string]any{"ok": false, "error": err.Error(), "prefs": p}
 		}
-		return map[string]any{"data": res}
+		return map[string]any{"ok": true, "prefs": p}
 	})
 
-	_ = w.Bind("filesListRemote", func(dir string) map[string]any {
-		res, err := eng.ListRemote(dir)
-		if err != nil {
-			return map[string]any{"error": err.Error()}
-		}
-		return map[string]any{"data": res}
+	// Non-blocking async listing so remote HTTP timeouts or disconnected mapped drives NEVER freeze the Win32 UI thread!
+	_ = w.Bind("filesListAsync", func(reqID int, side, dir string) {
+		go func() {
+			var res DirListing
+			var err error
+			if side == "local" {
+				res, err = eng.ListLocal(dir)
+			} else {
+				res, err = eng.ListRemote(dir)
+			}
+			resp := map[string]any{"req_id": reqID, "side": side}
+			if err != nil {
+				resp["error"] = err.Error()
+			} else {
+				resp["data"] = res
+			}
+			if b, mErr := json.Marshal(resp); mErr == nil {
+				safeEval("window.__onFilesList && window.__onFilesList(" + string(b) + ");")
+			}
+		}()
 	})
 
-	_ = w.Bind("filesMkdirLocal", func(dir, name string) map[string]any {
-		p, err := eng.MkdirLocal(dir, name)
-		if err != nil {
-			return map[string]any{"error": err.Error()}
-		}
-		return map[string]any{"ok": true, "path": p}
-	})
-
-	_ = w.Bind("filesMkdirRemote", func(dir, name string) map[string]any {
-		if err := eng.MkdirRemote(dir, name); err != nil {
-			return map[string]any{"error": err.Error()}
-		}
-		return map[string]any{"ok": true}
+	_ = w.Bind("filesMkdirAsync", func(reqID int, side, dir, name string) {
+		go func() {
+			var err error
+			if side == "local" {
+				_, err = eng.MkdirLocal(dir, name)
+			} else {
+				err = eng.MkdirRemote(dir, name)
+			}
+			resp := map[string]any{"req_id": reqID, "side": side, "ok": err == nil}
+			if err != nil {
+				resp["error"] = err.Error()
+			}
+			if b, mErr := json.Marshal(resp); mErr == nil {
+				safeEval("window.__onFilesMkdir && window.__onFilesMkdir(" + string(b) + ");")
+			}
+		}()
 	})
 
 	_ = w.Bind("filesOpenLocal", func(dir string) {
-		_ = eng.OpenLocalDir(dir)
+		go func() { _ = eng.OpenLocalDir(dir) }()
 	})
 
 	_ = w.Bind("filesOpenRemote", func(dir string) {
-		_ = eng.OpenRemoteDir(dir)
+		go func() { _ = eng.OpenRemoteDir(dir) }()
 	})
 
 	_ = w.Bind("filesUpload", func(pathsJSON, remoteDir string) map[string]any {
@@ -210,8 +248,8 @@ func Run(opts Options) error {
 		return map[string]any{"ok": true, "count": len(tasks)}
 	})
 
-	_ = w.Bind("filesGetQueue", func() []TransferTask {
-		return eng.Snapshot()
+	_ = w.Bind("filesGetQueue", func() QueueState {
+		return eng.QueueSnapshot()
 	})
 
 	_ = w.Bind("filesCancel", func(id string) {
@@ -232,19 +270,17 @@ func Run(opts Options) error {
 
 	w.Navigate(fmt.Sprintf("http://%s/", ln.Addr().String()))
 	w.Run()
+
+	// Strict shutdown order: disable UI dispatch FIRST, stop ticker & engine, THEN destroy WebView2!
+	uiMu.Lock()
+	uiAlive = false
+	uiMu.Unlock()
+	close(stopTick)
+	eng.Close()
+	w.Destroy()
 	return nil
 }
 
 func normalizeFilesAddr(raw string) string {
-	a := strings.TrimSpace(raw)
-	a = strings.TrimPrefix(a, "http://")
-	a = strings.TrimPrefix(a, "https://")
-	a = strings.TrimRight(a, "/")
-	if a == "" {
-		return ""
-	}
-	if !strings.Contains(a, ":") {
-		a = fmt.Sprintf("%s:%d", a, protocol.DefaultHTTPPort)
-	}
-	return strings.ToLower(a)
+	return protocol.NormalizeHostAddr(raw)
 }
