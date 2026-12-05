@@ -239,7 +239,39 @@ func CompareVersions(latest, current string) int {
 	return strings.Compare(a.Pre, b.Pre)
 }
 
-// Check queries GitHub Releases (including beta prereleases) for a newer AirPane.exe asset.
+// matchReleaseAsset selects the preferred Windows executable from a GitHub Release:
+// 1. Versioned filename matching the release tag (e.g. AirPane-v0.3.5-beta.exe)
+// 2. Canonical fallback AirPane.exe (for legacy releases and backwards-compatible auto-updates)
+// 3. Any AirPane-*.exe executable asset
+func matchReleaseAsset(assets []ghAsset, tagName string) *ghAsset {
+	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tagName), "v"), "V")
+	if ver != "" {
+		for _, want := range []string{
+			fmt.Sprintf("AirPane-v%s.exe", ver),
+			fmt.Sprintf("AirPane-%s.exe", ver),
+		} {
+			for i := range assets {
+				if strings.EqualFold(assets[i].Name, want) {
+					return &assets[i]
+				}
+			}
+		}
+	}
+	for i := range assets {
+		if strings.EqualFold(assets[i].Name, TargetAsset) {
+			return &assets[i]
+		}
+	}
+	for i := range assets {
+		low := strings.ToLower(strings.TrimSpace(assets[i].Name))
+		if strings.HasPrefix(low, "airpane-") && strings.HasSuffix(low, ".exe") {
+			return &assets[i]
+		}
+	}
+	return nil
+}
+
+// Check queries GitHub Releases (including beta prereleases) for a newer AirPane executable asset.
 func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.apiURL, nil)
 	if err != nil {
@@ -270,13 +302,7 @@ func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
 		if rel.Draft {
 			continue
 		}
-		var matched *ghAsset
-		for i := range rel.Assets {
-			if strings.EqualFold(rel.Assets[i].Name, TargetAsset) {
-				matched = &rel.Assets[i]
-				break
-			}
-		}
+		matched := matchReleaseAsset(rel.Assets, rel.TagName)
 		if matched == nil {
 			continue
 		}

@@ -444,9 +444,14 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 				if json.Unmarshal(buf[:n], &pkt) != nil || pkt.Magic != MagicHost {
 					continue
 				}
+				hostClaimedIP := strings.TrimSpace(pkt.IP)
 				if remote != nil {
 					if srcIP := remote.IP.To4(); srcIP != nil && !srcIP.IsLoopback() && !srcIP.IsUnspecified() {
-						pkt.IP = srcIP.String()
+						srcStr := srcIP.String()
+						if hostClaimedIP != "" && hostClaimedIP != srcStr {
+							pkt.ReportedIP = hostClaimedIP
+						}
+						pkt.IP = srcStr
 					}
 				}
 				if pkt.IP == "" {

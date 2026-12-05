@@ -139,19 +139,18 @@ function rebuildMergedDevices(liveList) {
       (s.addr && app.liveByKey.get('addr:' + normAddr(s.addr))) || null;
     if (live) {
       usedLive.add(normAddr(`${live.ip}:${live.port}`));
-      // Clear stale offline probe cache once the device replies to UDP discovery!
-      const prevProbe = app.probeCache.get(s.id);
-      if (prevProbe && !prevProbe.online) app.probeCache.delete(s.id);
     }
     const probe = app.probeCache.get(s.id);
-    const isOnline = !!live || !!(probe && probe.online);
+    // Trust verified HTTP probe result whenever present so NAT-isolated / firewalled hosts never fake "online"
+    const isOnline = probe ? !!probe.online : !!live;
+    const useLiveAddr = live && (!probe || probe.online || probe.error_code === 'nat_isolated');
     out.push({
       id: s.id,
       saved: true,
       online: isOnline,
       alias: s.alias || (live && live.hostname) || (probe && probe.hostname) || s.hostname || s.addr,
       hostname: (live && live.hostname) || (probe && probe.hostname) || s.hostname || '',
-      addr: live ? `${live.ip}:${live.port}` : s.addr,
+      addr: useLiveAddr ? `${live.ip}:${live.port}` : s.addr,
       pin: s.pin || '',
       mac: (live && live.mac) || s.mac || '',
       favorite: !!s.favorite,
@@ -169,10 +168,11 @@ function rebuildMergedDevices(liveList) {
     if (usedLive.has(nAddr) || seenAddr.has(nAddr)) continue;
     seenAddr.add(nAddr);
     const id = h.mac ? ('mac:' + h.mac.toLowerCase()) : (h.hostname ? ('host:' + h.hostname.toLowerCase()) : ('addr:' + nAddr));
+    const probe = app.probeCache.get(id);
     out.push({
       id,
       saved: false,
-      online: true,
+      online: probe ? !!probe.online : true,
       alias: h.hostname || addr,
       hostname: h.hostname || '',
       addr,
@@ -208,6 +208,22 @@ function getOutgoingForDevice(dev) {
   return (app.outgoing || []).filter((s) => normAddr(s.addr) === target);
 }
 
+// Single source of truth for device reachability shared by Sidebar and Main Stage (never contradicts!)
+function getDeviceState(dev) {
+  if (!dev) return { key: 'offline', online: false, probe: null, outgoing: [] };
+  const outgoing = getOutgoingForDevice(dev);
+  const probe = app.probeCache.get(dev.id) || null;
+  if (outgoing.length > 0) return { key: 'controlling', online: true, probe, outgoing };
+  if (probe) {
+    if (probe.online) return { key: 'online', online: true, probe, outgoing };
+    if (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked') {
+      return { key: 'warn', online: false, probe, outgoing };
+    }
+    return { key: 'offline', online: false, probe, outgoing };
+  }
+  return { key: dev.online ? 'online' : 'offline', online: !!dev.online, probe: null, outgoing };
+}
+
 function closeMoreMenu() {
   $('devMoreMenu')?.classList.add('hidden');
 }
@@ -229,12 +245,15 @@ function switchView(v) {
 
 function renderSidebarDevices(force = false) {
   const list = $('deviceList');
-  const sig = JSON.stringify(app.mergedDevices.map((d) => [
-    d.id, d.alias, d.online, d.favorite, d.displayCount,
-    app.view === 'device' && d.id === app.selectedId,
-    getOutgoingForDevice(d).length,
-    (app.probeCache.get(d.id) || {}).rtt_ms ?? -1,
-  ]));
+  const sig = JSON.stringify(app.mergedDevices.map((d) => {
+    const st = getDeviceState(d);
+    return [
+      d.id, d.alias, st.key, (st.probe && st.probe.error_code) || '', d.favorite, d.displayCount,
+      app.view === 'device' && d.id === app.selectedId,
+      st.outgoing.length,
+      (st.probe && st.probe.online && typeof st.probe.rtt_ms === 'number') ? st.probe.rtt_ms : -1,
+    ];
+  }));
   if (!force && sig === app.lastSidebarSig) return;
   app.lastSidebarSig = sig;
 
@@ -247,12 +266,21 @@ function renderSidebarDevices(force = false) {
 
   list.innerHTML = app.mergedDevices.map((d) => {
     const active = app.view === 'device' && d.id === app.selectedId;
-    const ctrl = getOutgoingForDevice(d).length > 0;
-    const dotCls = ctrl ? 'controlling' : (d.online ? 'online' : '');
-    const probe = app.probeCache.get(d.id);
+    const st = getDeviceState(d);
+    const dotCls = st.key === 'offline' ? '' : st.key;
+    const probe = st.probe;
     const rtt = probe && probe.online && typeof probe.rtt_ms === 'number' ? ` · ${probe.rtt_ms}ms` : '';
     const multi = d.displayCount > 1 ? ` · ${d.displayCount}屏` : '';
-    const sub = ctrl ? '正在控制' : (d.online ? `在线${rtt}${multi}` : (d.mac ? '离线 · 可唤醒' : '离线'));
+    let sub;
+    if (st.key === 'controlling') {
+      sub = '正在控制';
+    } else if (st.key === 'online') {
+      sub = `在线${rtt}${multi}`;
+    } else if (st.key === 'warn') {
+      sub = (probe && probe.error_code === 'nat_isolated') ? '跨网段 · NAT 隔离' : '端口受阻 · 查防火墙';
+    } else {
+      sub = d.mac ? '离线 · 可唤醒' : '离线';
+    }
     const star = d.favorite ? '★ ' : '';
     return `<button class="dev-item ${active ? 'active' : ''}" data-id="${escHtml(d.id)}">
       <span class="dev-avatar">
@@ -296,18 +324,20 @@ function renderDeviceStage() {
   $('deviceEmptyState').classList.add('hidden');
   $('deviceDetailWrap').classList.remove('hidden');
 
-  const probe = app.probeCache.get(dev.id);
-  const isOnline = probe ? probe.online : dev.online;
-  const outgoing = getOutgoingForDevice(dev);
+  const st = getDeviceState(dev);
+  const { key: stateKey, online: isOnline, probe, outgoing } = st;
   const info = probe && probe.info;
-  const stateKey = outgoing.length ? 'controlling' : (isOnline ? 'online' : 'offline');
+  const isNAT = !!(probe && probe.error_code === 'nat_isolated');
+  const isFirewall = !!(probe && probe.error_code === 'firewall_blocked');
 
   // Crafted Header with crisp status pill & zero redundant IP duplication
   $('devTitle').textContent = dev.alias;
   const pill = $('devStatusPill');
   if (pill) pill.className = 'status-pill ' + stateKey;
   if ($('devStatusText')) {
-    $('devStatusText').textContent = outgoing.length ? '控制中' : (isOnline ? '在线' : '离线');
+    $('devStatusText').textContent = stateKey === 'controlling'
+      ? '控制中'
+      : (stateKey === 'online' ? '在线' : (stateKey === 'warn' ? (isNAT ? '跨网段隔离' : '端口受阻') : '离线'));
   }
 
   const subParts = [];
@@ -336,6 +366,7 @@ function renderDeviceStage() {
   if (heroCard) {
     heroCard.classList.toggle('is-controlling', stateKey === 'controlling');
     heroCard.classList.toggle('is-online', stateKey === 'online');
+    heroCard.classList.toggle('is-warn', stateKey === 'warn');
     heroCard.classList.toggle('is-offline', stateKey === 'offline');
   }
   if ($('heroAddrChip')) $('heroAddrChip').textContent = dev.addr || '--';
@@ -347,18 +378,28 @@ function renderDeviceStage() {
       $('heroSpecText').textContent = (info && info.allow_preview && heroCard && heroCard.classList.contains('has-thumb'))
         ? `实时预览${rttTxt}`
         : `局域网在线${rttTxt}`;
+    } else if (stateKey === 'warn') {
+      $('heroSpecText').textContent = isNAT ? '跨网段 · NAT 隔离' : '已发现 · 端口受阻';
     } else {
       $('heroSpecText').textContent = dev.mac ? '离线 · 支持唤醒' : '离线待机';
     }
   }
 
-  // Hero Primary CTA (adapts cleanly to controlling / online / offline states)
+  // Hero Primary CTA (adapts cleanly to controlling / online / warn / offline states)
   const img = $('heroThumbImg');
   const btnDisconnect = $('btnHeroDisconnect');
   if (outgoing.length > 0) {
     $('heroCtaLabel').textContent = '回到控制窗口';
     $('heroSubHint').textContent = outgoing.length > 1 ? `已打开 ${outgoing.length} 个远程屏幕窗口` : `正在控制 屏 #${outgoing[0].display_id}`;
     btnDisconnect.classList.remove('hidden');
+  } else if (stateKey === 'warn') {
+    img.classList.add('hidden');
+    heroCard?.classList.remove('has-thumb');
+    btnDisconnect.classList.add('hidden');
+    $('heroCtaLabel').textContent = '重新检测';
+    $('heroSubHint').textContent = isNAT
+      ? '已发现该设备，但位于二级路由不同网段（见下方排查建议）'
+      : '已收到局域网信号，请在被控端点击「一键配置防火墙」后重试';
   } else if (!isOnline) {
     img.classList.add('hidden');
     heroCard?.classList.remove('has-thumb');
@@ -395,7 +436,14 @@ function renderDeviceStage() {
   const diagBar = $('inlineDiagBar');
   const showDiag = !isOnline && probe && !probe.online && probe.error_hint;
   diagBar.classList.toggle('hidden', !showDiag);
-  if (showDiag) $('inlineDiagText').textContent = probe.error_hint;
+  if (showDiag) {
+    if ($('inlineDiagTitle')) {
+      $('inlineDiagTitle').textContent = isNAT
+        ? '检测到跨网段 / 二级路由 NAT 隔离'
+        : (isFirewall ? '目标端口被防火墙拦截' : '无法连接目标设备');
+    }
+    $('inlineDiagText').textContent = probe.error_hint;
+  }
 
   // Contextual Strip C: Compact Multi-Monitor Pills (ONLY when > 1 display, non-destructive diff!)
   const displays = (info && info.displays) || [];
@@ -511,17 +559,28 @@ async function triggerDeviceAction(action) {
   // Pre-flight probe if offline, never probed yet, or cached probe is stale (>15s)
   let probe = app.probeCache.get(dev.id);
   const probeStale = !probe || !probe._ts || (Date.now() - probe._ts) > PROBE_TTL_MS;
+  const isPoweredOnButBlocked = !!(probe && (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked' || probe.error_code === 'refused'));
   if (!probe || !probe.online || probeStale) {
-    if (!dev.online && (!probe || !probe.online) && dev.mac && action.fromHero) {
+    if (!dev.online && (!probe || !probe.online) && !isPoweredOnButBlocked && dev.mac && action.fromHero) {
       const r = await apiPost('/api/hub/wol', { mac: dev.mac });
       showToast(r.ok ? `已向 ${dev.alias} 发送局域网唤醒包` : ('唤醒失败：' + (r.error || '')));
       return;
     }
-    if (!probe || !probe.online) showToast(`正在检测 ${dev.alias} 连通性...`);
-    probe = await probeSelectedDevice(false);
-    if (!probe || !probe.online) {
-      showToast((probe && probe.error_hint) || '目标电脑当前无法连接');
-      return;
+    if (isPoweredOnButBlocked && action.fromHero) {
+      showToast(`正在重新扫描并检测 ${dev.alias}...`);
+      await runDiscover();
+      probe = app.probeCache.get(dev.id);
+      if (!probe || !probe.online) {
+        showToast((probe && probe.error_hint) || '目标电脑当前无法连接');
+        return;
+      }
+    } else {
+      if (!probe || !probe.online) showToast(`正在检测 ${dev.alias} 连通性...`);
+      probe = await probeSelectedDevice(false);
+      if (!probe || !probe.online) {
+        showToast((probe && probe.error_hint) || '目标电脑当前无法连接');
+        return;
+      }
     }
   }
 
@@ -1077,7 +1136,13 @@ async function runDiscover() {
     renderSidebarDevices(true);
     if (app.view === 'device') {
       renderDeviceStage();
-      probeSelectedDevice(false);
+      const sel = getSelectedDevice();
+      const fresh = sel && res.probes && res.probes[sel.id];
+      if (!fresh) {
+        probeSelectedDevice(false);
+      } else if (fresh.online && fresh.auth_ok && fresh.info && fresh.info.allow_preview) {
+        loadHeroThumbnail(sel, false);
+      }
     }
   } catch (_) {} finally {
     ic.classList.remove('spinning');
@@ -1174,8 +1239,8 @@ function bindEvents() {
   $('btnInlinePinVerify').addEventListener('click', verifyInlinePinAndConnect);
   $('inlinePinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') verifyInlinePinAndConnect(); });
   $('btnDiagRetry').addEventListener('click', async () => {
-    showToast('正在重新检测...');
-    await probeSelectedDevice(true);
+    showToast('正在重新扫描并检测...');
+    await runDiscover();
   });
   $('btnDiagEdit').addEventListener('click', () => {
     const dev = getSelectedDevice();

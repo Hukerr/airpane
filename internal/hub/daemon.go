@@ -59,16 +59,26 @@ type filesWindowEntry struct {
 
 // ProbeResult is returned by /api/hub/probe and saved-device reachability checks.
 type ProbeResult struct {
-	Online    bool               `json:"online"`
-	RTTMs     int                `json:"rtt_ms,omitempty"`
-	AuthOK    bool               `json:"auth_ok"`
-	NeedPIN   bool               `json:"need_pin,omitempty"`
-	Hostname  string             `json:"hostname,omitempty"`
-	Version   string             `json:"version,omitempty"`
-	Error     string             `json:"error,omitempty"`
-	ErrorCode string             `json:"error_code,omitempty"`
-	ErrorHint string             `json:"error_hint,omitempty"`
-	Info      *protocol.HostInfo `json:"info,omitempty"`
+	Online       bool               `json:"online"`
+	RTTMs        int                `json:"rtt_ms,omitempty"`
+	AuthOK       bool               `json:"auth_ok"`
+	NeedPIN      bool               `json:"need_pin,omitempty"`
+	Hostname     string             `json:"hostname,omitempty"`
+	Version      string             `json:"version,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	ErrorCode    string             `json:"error_code,omitempty"`
+	ErrorHint    string             `json:"error_hint,omitempty"`
+	ReportedIP   string             `json:"reported_ip,omitempty"`
+	NATGatewayIP string             `json:"nat_gateway_ip,omitempty"`
+	Info         *protocol.HostInfo `json:"info,omitempty"`
+}
+
+type natDiscoveryHint struct {
+	Hostname   string
+	ReportedIP string
+	GatewayIP  string
+	Port       int
+	SeenAt     time.Time
 }
 
 type daemonController struct {
@@ -93,6 +103,58 @@ type daemonController struct {
 	outgoing   map[string]*OutgoingSession
 	sessCmds   map[string]*exec.Cmd
 	filesProcs map[string]*filesWindowEntry
+
+	natMu    sync.RWMutex
+	natHints map[string]natDiscoveryHint
+}
+
+func (d *daemonController) setNATHint(addr string, hint natDiscoveryHint) {
+	key := normalizeHostAddr(addr)
+	if key == "" {
+		return
+	}
+	d.natMu.Lock()
+	if d.natHints == nil {
+		d.natHints = make(map[string]natDiscoveryHint)
+	}
+	d.natHints[key] = hint
+	d.natMu.Unlock()
+}
+
+func (d *daemonController) clearNATHint(addr string) {
+	key := normalizeHostAddr(addr)
+	if key == "" {
+		return
+	}
+	d.natMu.Lock()
+	delete(d.natHints, key)
+	d.natMu.Unlock()
+}
+
+func (d *daemonController) getNATHint(addr string) (natDiscoveryHint, bool) {
+	key := normalizeHostAddr(addr)
+	if key == "" {
+		return natDiscoveryHint{}, false
+	}
+	d.natMu.RLock()
+	h, ok := d.natHints[key]
+	d.natMu.RUnlock()
+	if !ok || time.Since(h.SeenAt) > 2*time.Minute {
+		return natDiscoveryHint{}, false
+	}
+	return h, true
+}
+
+func buildNATIsolatedHint(hostname, reportedIP, gatewayIP string, port int) string {
+	repAddr := fmt.Sprintf("%s:%d", reportedIP, port)
+	hostLabel := strings.TrimSpace(hostname)
+	if hostLabel == "" {
+		hostLabel = repAddr
+	}
+	return fmt.Sprintf(
+		"检测到跨网段 / 二级路由 NAT 隔离：已收到 %s 的发现信号（被控端本机 IP 为 %s），但数据包经路由器 %s NAT 转发，当前无法直接连入。建议将二级路由器改为「有线中继 / AP 模式」或让两台电脑连接同一路由器；也可在路由器 %s 设置端口转发（TCP %d + UDP %d → %s）。",
+		hostLabel, repAddr, gatewayIP, gatewayIP, port, protocol.DefaultWebRTCUDPPort, reportedIP,
+	)
 }
 
 func normalizeHostAddr(raw string) string {
@@ -610,8 +672,20 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 	pResp, err := cli.Do(pReq)
 	if err != nil {
 		code, hint := classifyDialError(addr, err)
+		if nh, ok := d.getNATHint(addr); ok {
+			return ProbeResult{
+				Online:       false,
+				Hostname:     nh.Hostname,
+				Error:        err.Error(),
+				ErrorCode:    "nat_isolated",
+				ReportedIP:   nh.ReportedIP,
+				NATGatewayIP: nh.GatewayIP,
+				ErrorHint:    buildNATIsolatedHint(nh.Hostname, nh.ReportedIP, nh.GatewayIP, nh.Port),
+			}
+		}
 		return ProbeResult{Online: false, Error: err.Error(), ErrorCode: code, ErrorHint: hint}
 	}
+	d.clearNATHint(addr)
 	rttMs := int(time.Since(t0).Milliseconds())
 	var pingData struct {
 		OK       bool   `json:"ok"`
@@ -704,6 +778,7 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 	res.Hostname = info.Hostname
 	res.Version = info.Version
 	res.Info = &info
+	d.clearNATHint(addr)
 
 	// Auto-enrich any matching saved device so manually-added IPs immediately learn Hostname/MAC/GPU/Displays!
 	gpu := ""
@@ -884,6 +959,94 @@ func (d *daemonController) wrapIPC(next http.Handler) http.Handler {
 	})
 }
 
+func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.DiscoveryPacket, saved *SavedDevice) (protocol.DiscoveryPacket, ProbeResult, string) {
+	remoteIP := strings.TrimSpace(h.IP)
+	reportedIP := strings.TrimSpace(h.ReportedIP)
+	port := h.Port
+	if port <= 0 {
+		port = protocol.DefaultHTTPPort
+		h.Port = port
+	}
+	pin := ""
+	if saved != nil {
+		pin = saved.PIN
+	}
+	candAddr := fmt.Sprintf("%s:%d", remoteIP, port)
+
+	pCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	res := d.probeHost(pCtx, candAddr, pin, pin != "")
+	cancel()
+
+	if res.Online {
+		d.clearNATHint(candAddr)
+		if reportedIP != "" {
+			d.clearNATHint(fmt.Sprintf("%s:%d", reportedIP, port))
+		}
+		return h, res, candAddr
+	}
+
+	// If UDP remote source IP differs from the host's self-reported IP (e.g. secondary NAT router or routed VLAN),
+	// try the host's self-reported IP before diagnosing NAT isolation.
+	if reportedIP != "" && reportedIP != remoteIP {
+		repAddr := fmt.Sprintf("%s:%d", reportedIP, port)
+		rCtx, rCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		repRes := d.probeHost(rCtx, repAddr, pin, pin != "")
+		rCancel()
+		if repRes.Online {
+			h.IP = reportedIP
+			h.ReportedIP = ""
+			d.clearNATHint(candAddr)
+			d.clearNATHint(repAddr)
+			return h, repRes, repAddr
+		}
+
+		// Both router WAN IP and host's private IP are unreachable over HTTP -> confirmed secondary NAT isolation.
+		// Display the host's real self-reported IP instead of the router's WAN IP, and self-heal saved router IPs!
+		h.IP = reportedIP
+		h.ReportedIP = reportedIP
+		nh := natDiscoveryHint{
+			Hostname:   h.Hostname,
+			ReportedIP: reportedIP,
+			GatewayIP:  remoteIP,
+			Port:       port,
+			SeenAt:     time.Now(),
+		}
+		d.setNATHint(repAddr, nh)
+		d.setNATHint(candAddr, nh)
+
+		saveAddr := ""
+		if saved == nil || strings.TrimSpace(saved.Addr) == "" || strings.EqualFold(normalizeHostAddr(saved.Addr), normalizeHostAddr(candAddr)) {
+			saveAddr = repAddr
+		}
+		natRes := ProbeResult{
+			Online:       false,
+			Hostname:     h.Hostname,
+			Version:      h.Version,
+			Error:        res.Error,
+			ErrorCode:    "nat_isolated",
+			ReportedIP:   reportedIP,
+			NATGatewayIP: remoteIP,
+			ErrorHint:    buildNATIsolatedHint(h.Hostname, reportedIP, remoteIP, port),
+		}
+		return h, natRes, saveAddr
+	}
+
+	// Same-subnet UDP reply arrived, so the host IS powered on and running AirPane,
+	// yet TCP connect failed -> diagnose Windows Firewall / port block clearly.
+	hostLabel := strings.TrimSpace(h.Hostname)
+	if hostLabel == "" {
+		hostLabel = candAddr
+	}
+	if res.ErrorCode == "timeout" {
+		res.ErrorCode = "firewall_blocked"
+		res.ErrorHint = fmt.Sprintf(
+			"已发现 %s（%s），但 TCP 端口 %d 连接超时：大概率是被控端 Windows 防火墙拦截了入站连接，请在被控端「本机被控」点击「一键配置防火墙」后重试。",
+			hostLabel, candAddr, port,
+		)
+	}
+	return h, res, ""
+}
+
 func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/hub/wake", func(w http.ResponseWriter, r *http.Request) {
 		go d.openOrFocusHub()
@@ -934,12 +1097,11 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 
 		found := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 900*time.Millisecond)
-		live := make([]protocol.DiscoveryPacket, 0, len(found))
 		now := time.Now().Unix()
-		matchedSavedIDs := make(map[string]bool)
 
+		// Filter out THIS PC first (check exact MAC or local NIC IP membership)
+		var candidates []protocol.DiscoveryPacket
 		for _, h := range found {
-			// Exclude THIS PC by exact MAC or local NIC IP membership (never hide another PC with same hostname!)
 			if h.Port == snap.Port {
 				if h.MAC != "" && snap.LANMAC != "" && strings.EqualFold(h.MAC, snap.LANMAC) {
 					continue
@@ -947,40 +1109,111 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if h.IP != "" && selfIPs[h.IP] {
 					continue
 				}
+				if h.ReportedIP != "" && selfIPs[h.ReportedIP] {
+					continue
+				}
+			}
+			candidates = append(candidates, h)
+		}
+
+		// Concurrently HTTP-verify every UDP-discovered host so NAT-rewritten router IPs or firewalled
+		// hosts NEVER masquerade as "online" and NEVER overwrite saved addresses with a router WAN IP!
+		savedSnapshot := d.devices.List()
+		findSaved := func(h protocol.DiscoveryPacket) *SavedDevice {
+			hAddr := normalizeHostAddr(fmt.Sprintf("%s:%d", h.IP, h.Port))
+			repAddr := ""
+			if h.ReportedIP != "" {
+				repAddr = normalizeHostAddr(fmt.Sprintf("%s:%d", h.ReportedIP, h.Port))
+			}
+			for i := range savedSnapshot {
+				sv := &savedSnapshot[i]
+				if h.MAC != "" && strings.EqualFold(sv.MAC, h.MAC) {
+					return sv
+				}
+			}
+			for i := range savedSnapshot {
+				sv := &savedSnapshot[i]
+				if h.Hostname != "" && strings.EqualFold(sv.Hostname, h.Hostname) {
+					return sv
+				}
+			}
+			for i := range savedSnapshot {
+				sv := &savedSnapshot[i]
+				svAddr := normalizeHostAddr(sv.Addr)
+				if svAddr != "" && (strings.EqualFold(svAddr, hAddr) || (repAddr != "" && strings.EqualFold(svAddr, repAddr))) {
+					return sv
+				}
+			}
+			return nil
+		}
+
+		type verifiedHost struct {
+			pkt      protocol.DiscoveryPacket
+			probe    ProbeResult
+			saved    *SavedDevice
+			saveAddr string
+		}
+		verified := make([]verifiedHost, len(candidates))
+		var vWg sync.WaitGroup
+		for i, h := range candidates {
+			i, h := i, h
+			sv := findSaved(h)
+			vWg.Add(1)
+			go func() {
+				defer vWg.Done()
+				defer func() { _ = recover() }()
+				resolved, pr, saveAddr := d.verifyDiscoveredHost(r.Context(), h, sv)
+				verified[i] = verifiedHost{pkt: resolved, probe: pr, saved: sv, saveAddr: saveAddr}
+			}()
+		}
+		vWg.Wait()
+
+		live := make([]protocol.DiscoveryPacket, 0, len(verified))
+		matchedSavedIDs := make(map[string]bool)
+		probes := make(map[string]ProbeResult)
+		for _, vh := range verified {
+			h := vh.pkt
+			if h.IP == "" {
+				continue
 			}
 			live = append(live, h)
-			// Refresh known saved device metadata if already saved
-			for _, saved := range d.devices.List() {
-				sameMAC := h.MAC != "" && strings.EqualFold(saved.MAC, h.MAC)
-				sameHost := h.Hostname != "" && strings.EqualFold(saved.Hostname, h.Hostname)
-				sameAddr := strings.EqualFold(normalizeHostAddr(saved.Addr), normalizeHostAddr(fmt.Sprintf("%s:%d", h.IP, h.Port)))
-				if sameMAC || sameHost || sameAddr {
-					matchedSavedIDs[saved.ID] = true
-					alias := saved.Alias
-					if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(saved.Addr)) {
-						alias = h.Hostname
-					}
-					d.devices.Upsert(SavedDevice{
-						ID:           saved.ID,
-						Alias:        alias,
-						Hostname:     h.Hostname,
-						Addr:         fmt.Sprintf("%s:%d", h.IP, h.Port),
-						MAC:          h.MAC,
-						GPU:          h.GPU,
-						BackendLabel: h.BackendLabel,
-						DisplayCount: h.DisplayCount,
-						Version:      h.Version,
-						LastSeen:     now,
-					})
-					break
+			if vh.saved != nil {
+				sv := vh.saved
+				matchedSavedIDs[sv.ID] = true
+				probes[sv.ID] = vh.probe
+				alias := sv.Alias
+				if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(sv.Addr)) {
+					alias = h.Hostname
 				}
+				updDev := SavedDevice{
+					ID:           sv.ID,
+					Alias:        alias,
+					Hostname:     h.Hostname,
+					MAC:          h.MAC,
+					GPU:          h.GPU,
+					BackendLabel: h.BackendLabel,
+					DisplayCount: h.DisplayCount,
+					Version:      h.Version,
+					LastSeen:     now,
+				}
+				// Only update saved Addr if verified reachable or self-healing a stale router WAN IP!
+				if vh.saveAddr != "" {
+					updDev.Addr = vh.saveAddr
+				}
+				d.devices.Upsert(updDev)
+			} else {
+				id := normalizeDeviceID(SavedDevice{
+					MAC:      h.MAC,
+					Hostname: h.Hostname,
+					Addr:     fmt.Sprintf("%s:%d", h.IP, h.Port),
+				})
+				probes[id] = vh.probe
 			}
 		}
 
 		// Also concurrently HTTP-ping saved devices that didn't reply to UDP broadcast
 		// (e.g., cross-subnet, custom fallback port, or UDP 9478 blocked) so they never show false offline!
 		savedList := d.devices.List()
-		probes := make(map[string]ProbeResult)
 		var pMu sync.Mutex
 		var wg sync.WaitGroup
 		for _, sv := range savedList {

@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	Version              = "0.3.4-beta"
+	Version              = "0.3.5-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
@@ -242,6 +242,7 @@ type DiscoveryPacket struct {
 	Magic        string `json:"magic"` // "AIRPANE_DISCOVER_V1" or "AIRPANE_HOST_V1"
 	Hostname     string `json:"hostname,omitempty"`
 	IP           string `json:"ip,omitempty"`
+	ReportedIP   string `json:"reported_ip,omitempty"` // Original IP claimed by host when different from UDP remote source IP (NAT / dual-NIC)
 	MAC          string `json:"mac,omitempty"`
 	Port         int    `json:"port,omitempty"`
 	DisplayCount int    `json:"display_count,omitempty"`

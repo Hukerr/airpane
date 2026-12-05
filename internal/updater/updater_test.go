@@ -101,3 +101,30 @@ func TestBuildRelaunchCommandPassesWaitPID(t *testing.T) {
 		t.Fatalf("expected no args for pid=0, got %v", noArgs)
 	}
 }
+
+func TestMatchReleaseAssetVersionedAndFallback(t *testing.T) {
+	both := []ghAsset{
+		{Name: "AirPane.exe", BrowserDownloadURL: "https://example.invalid/AirPane.exe"},
+		{Name: "AirPane-v0.3.5-beta.exe", BrowserDownloadURL: "https://example.invalid/AirPane-v0.3.5-beta.exe"},
+	}
+	got := matchReleaseAsset(both, "v0.3.5-beta")
+	if got == nil || got.Name != "AirPane-v0.3.5-beta.exe" {
+		t.Fatalf("expected versioned asset AirPane-v0.3.5-beta.exe, got %+v", got)
+	}
+
+	legacyOnly := []ghAsset{
+		{Name: "AirPane.exe", BrowserDownloadURL: "https://example.invalid/AirPane.exe"},
+	}
+	gotLegacy := matchReleaseAsset(legacyOnly, "v0.3.4-beta")
+	if gotLegacy == nil || gotLegacy.Name != "AirPane.exe" {
+		t.Fatalf("expected legacy fallback AirPane.exe, got %+v", gotLegacy)
+	}
+
+	versionedOnly := []ghAsset{
+		{Name: "AirPane-v0.4.0.exe", BrowserDownloadURL: "https://example.invalid/AirPane-v0.4.0.exe"},
+	}
+	gotVerOnly := matchReleaseAsset(versionedOnly, "v0.4.0")
+	if gotVerOnly == nil || gotVerOnly.Name != "AirPane-v0.4.0.exe" {
+		t.Fatalf("expected versioned-only asset AirPane-v0.4.0.exe, got %+v", gotVerOnly)
+	}
+}

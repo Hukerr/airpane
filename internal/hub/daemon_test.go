@@ -279,3 +279,98 @@ func TestDaemonMalformedAddrNoPINAndTokenAuth(t *testing.T) {
 		t.Fatalf("valid token POST expected 200, got %d", recValid.Code)
 	}
 }
+
+func TestVerifyDiscoveredHostNATIsolationAndFallback(t *testing.T) {
+	// Start a live AirPane mock host on loopback to test routed cross-subnet fallback
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "HOST-VLAN",
+				"version":  protocol.Version,
+				"pin_req":  false,
+			})
+		case "/api/info":
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "HOST-VLAN",
+				Version:  protocol.Version,
+				Displays: []protocol.DisplayInfo{{ID: 1, Width: 1920, Height: 1080}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer liveSrv.Close()
+
+	// Start and immediately close a test server to get a guaranteed refused loopback port
+	deadSrv := httptest.NewServer(http.NotFoundHandler())
+	deadHostPort := strings.TrimPrefix(deadSrv.URL, "http://")
+	deadSrv.Close()
+	_, deadPortStr, _ := strings.Cut(deadHostPort, ":")
+	deadPort, _ := strconv.Atoi(deadPortStr)
+
+	ctrl := &daemonController{
+		devices: &DeviceStore{
+			path:    filepath.Join(t.TempDir(), "devices.json"),
+			devices: make(map[string]SavedDevice),
+		},
+		httpCli:    &http.Client{Timeout: 800 * time.Millisecond},
+		pingCli:    &http.Client{Timeout: 800 * time.Millisecond},
+		outgoing:   make(map[string]*OutgoingSession),
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+	}
+
+	// 1. NAT-isolated host: router WAN IP (127.0.0.1) refuses connection, host real IP (127.0.0.2) also refuses on deadPort
+	savedCorrupted := &SavedDevice{
+		ID:       "addr:127.0.0.2:" + deadPortStr,
+		Hostname: "DESKTOP-EMF4EP8",
+		Addr:     "127.0.0.1:" + deadPortStr, // previously clobbered with router WAN IP
+	}
+	pkt := protocol.DiscoveryPacket{
+		Hostname:   "DESKTOP-EMF4EP8",
+		IP:         "127.0.0.1",
+		ReportedIP: "127.0.0.2",
+		Port:       deadPort,
+		Version:    protocol.Version,
+	}
+	resolved, res, saveAddr := ctrl.verifyDiscoveredHost(context.Background(), pkt, savedCorrupted)
+	if res.Online {
+		t.Fatalf("NAT-isolated host must NOT report Online=true: %+v", res)
+	}
+	if res.ErrorCode != "nat_isolated" || res.ReportedIP != "127.0.0.2" || res.NATGatewayIP != "127.0.0.1" {
+		t.Fatalf("expected nat_isolated probe metadata, got %+v", res)
+	}
+	if !strings.Contains(res.ErrorHint, "二级路由") || !strings.Contains(res.ErrorHint, "127.0.0.2") || !strings.Contains(res.ErrorHint, "127.0.0.1") {
+		t.Fatalf("expected actionable NAT hint with both IPs, got %q", res.ErrorHint)
+	}
+	if resolved.IP != "127.0.0.2" {
+		t.Fatalf("expected resolved.IP to restore real host IP 127.0.0.2, got %q", resolved.IP)
+	}
+	if saveAddr != "127.0.0.2:"+deadPortStr {
+		t.Fatalf("expected saveAddr to self-heal corrupted router IP, got %q", saveAddr)
+	}
+
+	// Follow-up direct probeHost on the healed IP must retain nat_isolated diagnosis via natHints
+	follow := ctrl.probeHost(context.Background(), saveAddr, "", true)
+	if follow.Online || follow.ErrorCode != "nat_isolated" {
+		t.Fatalf("expected follow-up probeHost to preserve nat_isolated hint, got %+v", follow)
+	}
+
+	// 2. Routed cross-subnet fallback: UDP source IP (127.0.0.2) fails, ReportedIP (127.0.0.1) succeeds on livePort
+	liveHostPort := strings.TrimPrefix(liveSrv.URL, "http://")
+	_, livePortStr, _ := strings.Cut(liveHostPort, ":")
+	livePort, _ := strconv.Atoi(livePortStr)
+	routedPkt := protocol.DiscoveryPacket{
+		Hostname:   "HOST-VLAN",
+		IP:         "127.0.0.2",
+		ReportedIP: "127.0.0.1",
+		Port:       livePort,
+		Version:    protocol.Version,
+	}
+	resolved2, res2, saveAddr2 := ctrl.verifyDiscoveredHost(context.Background(), routedPkt, nil)
+	if !res2.Online || resolved2.IP != "127.0.0.1" || saveAddr2 != liveHostPort {
+		t.Fatalf("expected fallback to reachable ReportedIP, got resolved=%+v res=%+v saveAddr=%q", resolved2, res2, saveAddr2)
+	}
+}
