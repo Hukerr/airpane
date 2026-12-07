@@ -195,8 +195,11 @@ func buildCoreCommand(coreExe string, spec runtimeSpec) *exec.Cmd {
 		"--hostname", spec.Hostname,
 		"--dev-name", spec.DevName,
 		"--rpc-portal", spec.RPCPortal,
-		"-l", fmt.Sprintf("tcp://0.0.0.0:%d", spec.ListenPort),
+		// List UDP before TCP and default to UDP so real-time WebRTC media avoids
+		// UDP-over-TCP head-of-line blocking and multi-second send-buffer bloat;
+		// keep TCP listener as fallback for UDP-restricted networks.
 		"-l", fmt.Sprintf("udp://0.0.0.0:%d", spec.ListenPort),
+		"-l", fmt.Sprintf("tcp://0.0.0.0:%d", spec.ListenPort),
 	}
 	if spec.CustomIPv4 != "" {
 		args = append(args, "-i", spec.CustomIPv4)
@@ -206,7 +209,7 @@ func buildCoreCommand(coreExe string, spec runtimeSpec) *exec.Cmd {
 	for _, p := range spec.Peers {
 		args = append(args, "-p", p)
 	}
-	args = append(args, "--latency-first", "--multi-thread")
+	args = append(args, "--default-protocol", "udp", "--latency-first", "--multi-thread")
 
 	cmd := exec.Command(coreExe, args...)
 	cmd.Dir = filepath.Dir(coreExe)

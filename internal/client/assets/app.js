@@ -98,16 +98,21 @@ const state = {
   fastDC: null,
   ctrlDC: null,
   rttMs: 0,
+  inflightPingAt: 0,
   hostMemMB: 0,
   encoderText: '--',
   pingTimer: null,
   statsTimer: null,
   prevBytes: 0,
   prevStatsTs: 0,
+  prevPktsRecv: 0,
+  prevPktsLost: 0,
   prevDecodeTime: 0,
   prevFramesDecoded: 0,
   prevJBDelay: 0,
   prevJBEmitted: 0,
+  abrHighStreak: 0,
+  abrCooldownUntil: 0,
   curDir: '',
   parentDir: '',
   lastMoveSent: 0,
@@ -228,7 +233,8 @@ function classifyRemoteAddrJS(raw) {
   }
   const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (m) {
-    const a = Number(m[1]), b = Number(m[2]);
+    const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]);
+    if (a === 10 && b === 126 && c === 126) return { remote: true, label: 'EasyTier' };
     if (a === 100 && b >= 64 && b <= 127) return { remote: true, label: '虚拟组网' };
     if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) {
       return { remote: false, label: '局域网' };
@@ -861,9 +867,15 @@ async function connect(isReconnect = false) {
         if (myGen === state.connGen && pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
       }, 650);
       clearInterval(state.pingTimer);
-      state.pingTimer = setInterval(() => {
-        if (!document.hidden) sendCtrl({ t: 'ping', ts: Date.now() });
-      }, 2000);
+      state.inflightPingAt = 0;
+      const sendPing = () => {
+        if (document.hidden) return;
+        const now = Date.now();
+        if (!state.inflightPingAt) state.inflightPingAt = now;
+        sendCtrl({ t: 'ping', ts: now });
+      };
+      sendPing();
+      state.pingTimer = setInterval(sendPing, 2000);
     };
     ctrlDC.onmessage = (ev) => {
       if (myGen !== state.connGen || pc !== state.pc) return;
@@ -897,9 +909,10 @@ async function connect(isReconnect = false) {
         videoStream.addTrack(ev.track);
         if (ev.receiver) {
           try {
-            // Keep 0ms zero-buffer on LAN; add a light 30ms anti-jitter cushion on Mesh VPN / IPv6 links!
-            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = isRemoteLink ? 0.03 : 0;
-            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = isRemoteLink ? 30 : 0;
+            // Keep 0ms zero-buffer on LAN and Game mode; add a light 30ms anti-jitter cushion on remote office/省流 links.
+            const useRemoteBuffer = isRemoteLink && state.profile !== 'game';
+            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = useRemoteBuffer ? 0.03 : 0;
+            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = useRemoteBuffer ? 30 : 0;
           } catch (_) {}
         }
         videoEl.play().catch(() => {});
@@ -1152,6 +1165,9 @@ function disconnect(showLauncher = true) {
   clearTimeout(state.hudHideTimer);
   clearInterval(state.pingTimer);
   clearInterval(state.statsTimer);
+  state.inflightPingAt = 0;
+  state.abrHighStreak = 0;
+  state.abrCooldownUntil = 0;
   state.videoPaused = false;
   state.pressedButtons.clear();
   setGameMode(false);
@@ -1188,6 +1204,9 @@ document.addEventListener('visibilitychange', () => {
       }
     }, 1200);
   } else {
+    state.inflightPingAt = 0;
+    state.abrHighStreak = 0;
+    state.abrCooldownUntil = Date.now() + 8000;
     if (state.videoPaused) {
       state.videoPaused = false;
       sendCtrl({ t: 'set_stream', pause: false });
@@ -1195,15 +1214,58 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-/* ================= Telemetry Loop ================= */
+/* ================= Telemetry Loop & Congestion Guard ================= */
+const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 25000, 40000];
+
+function computeAutoBitrateStep(profile, curBrKbps, cleanMbps, effectiveRttMs, deltaLossRate) {
+  const isGame = profile === 'game';
+  const targetMbps = curBrKbps / 1000;
+  let congested = false;
+  if (isGame) {
+    congested =
+      (effectiveRttMs >= 280 && cleanMbps > 0.2 && cleanMbps < targetMbps * 0.85) ||
+      effectiveRttMs >= 800 ||
+      (deltaLossRate >= 0.12 && cleanMbps > 1.0);
+  } else {
+    congested = cleanMbps >= 2.0 && (effectiveRttMs >= 350 || deltaLossRate >= 0.12);
+  }
+  if (!congested) return null;
+
+  if (isGame && (curBrKbps <= 3000 || (curBrKbps <= 4000 && effectiveRttMs >= 800))) {
+    return { profile: 'remote', bitrateKbps: Math.min(curBrKbps, 4000) };
+  }
+  const desired = cleanMbps > 0.5
+    ? Math.min(curBrKbps * 0.6, cleanMbps * 1000 * 0.72)
+    : curBrKbps * 0.5;
+  let nextBr = ABR_LADDER_KBPS[0];
+  for (const step of ABR_LADDER_KBPS) {
+    if (step <= desired && step < curBrKbps) nextBr = step;
+  }
+  if (nextBr >= curBrKbps) {
+    const lower = ABR_LADDER_KBPS.filter(v => v < curBrKbps).pop();
+    if (!lower) return null;
+    nextBr = lower;
+  }
+  return { profile: null, bitrateKbps: nextBr };
+}
+
+function resetAbrCooldown(ms = 15000) {
+  state.abrHighStreak = 0;
+  state.abrCooldownUntil = Date.now() + ms;
+}
+
 function startTelemetryLoop() {
   clearInterval(state.statsTimer);
   state.prevBytes = 0;
   state.prevStatsTs = 0;
+  state.prevPktsRecv = 0;
+  state.prevPktsLost = 0;
   state.prevDecodeTime = 0;
   state.prevFramesDecoded = 0;
   state.prevJBDelay = 0;
   state.prevJBEmitted = 0;
+  state.abrHighStreak = 0;
+  state.abrCooldownUntil = Date.now() + 5000;
 
   state.statsTimer = setInterval(async () => {
     if (!state.pc || document.hidden) return;
@@ -1217,6 +1279,14 @@ function startTelemetryLoop() {
             const dt = (now - state.prevStatsTs) / 1000;
             mbps = ((rep.bytesReceived - state.prevBytes) * 8) / dt / 1e6;
           }
+          const pktsRecv = rep.packetsReceived || 0;
+          const pktsLost = rep.packetsLost || 0;
+          let deltaLossRate = 0;
+          if (state.prevStatsTs > 0) {
+            const dRecv = Math.max(0, pktsRecv - state.prevPktsRecv);
+            const dLost = Math.max(0, pktsLost - state.prevPktsLost);
+            if (dRecv + dLost >= 40) deltaLossRate = dLost / (dRecv + dLost);
+          }
           let decMs = 0;
           if (rep.framesDecoded > state.prevFramesDecoded && rep.totalDecodeTime >= state.prevDecodeTime) {
             decMs = ((rep.totalDecodeTime - state.prevDecodeTime) / (rep.framesDecoded - state.prevFramesDecoded)) * 1000;
@@ -1227,6 +1297,8 @@ function startTelemetryLoop() {
           }
           state.prevBytes = rep.bytesReceived || 0;
           state.prevStatsTs = now;
+          state.prevPktsRecv = pktsRecv;
+          state.prevPktsLost = pktsLost;
           state.prevDecodeTime = rep.totalDecodeTime || 0;
           state.prevFramesDecoded = rep.framesDecoded || 0;
           state.prevJBDelay = rep.jitterBufferDelay || 0;
@@ -1236,8 +1308,10 @@ function startTelemetryLoop() {
           const res = v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '--';
           const fps = rep.framesPerSecond ? Math.round(rep.framesPerSecond) : 0;
           const jitterMs = rep.jitter ? (rep.jitter * 1000).toFixed(1) : '0.0';
-          const lost = rep.packetsLost || 0;
+          const lost = pktsLost;
           const cleanMbps = Math.max(0, mbps);
+          const inflightAge = state.inflightPingAt ? Math.max(0, Date.now() - state.inflightPingAt) : 0;
+          const effectiveRttMs = Math.max(state.rttMs, inflightAge);
 
           $('stEnc').textContent = state.encoderText;
           $('stRes').textContent = res;
@@ -1258,6 +1332,35 @@ function startTelemetryLoop() {
           // Top bar & collapsed Dynamic Island handle
           $('hudStats').textContent = `${fps}fps · ${cleanMbps.toFixed(1)}M · ${state.rttMs}ms`;
           if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+
+          // Temporary session-only congestion protection so CBR/high-bitrate streams cannot build multi-second bufferbloat.
+          if (
+            !state.videoPaused &&
+            state.pc && state.pc.connectionState === 'connected' &&
+            state.ctrlDC && state.ctrlDC.readyState === 'open' &&
+            Date.now() >= state.abrCooldownUntil
+          ) {
+            const action = computeAutoBitrateStep(state.profile, state.bitrateKbps, cleanMbps, effectiveRttMs, deltaLossRate);
+            if (action) {
+              state.abrHighStreak++;
+              if (state.abrHighStreak >= 3) {
+                resetAbrCooldown(15000);
+                const patch = { t: 'set_stream', br: action.bitrateKbps };
+                state.bitrateKbps = action.bitrateKbps;
+                if (action.profile) {
+                  state.profile = action.profile;
+                  patch.pr = action.profile;
+                  updateProfileBtn();
+                  showToast(`当前链路拥堵（延迟 ${Math.round(effectiveRttMs)}ms），已临时切为「跨网省流」按需传输`);
+                } else {
+                  showToast(`当前链路拥堵（延迟 ${Math.round(effectiveRttMs)}ms），已临时降至 ${(action.bitrateKbps / 1000).toFixed(0)} Mbps 保流畅`);
+                }
+                sendCtrl(patch);
+              }
+            } else {
+              state.abrHighStreak = 0;
+            }
+          }
         }
       });
     } catch (_) {}
@@ -1271,6 +1374,7 @@ function handleHostControl(raw) {
   switch (msg.t) {
     case 'pong':
       state.rttMs = Math.max(0, Date.now() - msg.ts);
+      if (state.inflightPingAt && msg.ts >= state.inflightPingAt) state.inflightPingAt = 0;
       if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
       break;
     case 'status':
@@ -1590,7 +1694,9 @@ function syncStreamSelects() {
 
   const selBr = $('selBitrate');
   const brOpts = [
+    [2000, '2 Mbps（弱网保流畅）'],
     [3000, '3 Mbps（弱网省流）'],
+    [4000, '4 Mbps（低带宽流畅）'],
     [5000, '5 Mbps（跨网流畅）'],
     [8000, '8 Mbps（跨网清晰推荐）'],
     [12000, '12 Mbps（跨网高清）'],
@@ -1605,7 +1711,7 @@ function syncStreamSelects() {
     const over = v > lim.maxBR;
     return `<option value="${v}" ${over ? 'disabled' : ''}>${txt}${over ? ' · 超出上限' : ''}</option>`;
   }).join('');
-  const bestBr = brOpts.map(x => x[0]).filter(v => v <= clampedBr).pop() || 3000;
+  const bestBr = brOpts.map(x => x[0]).filter(v => v <= clampedBr).pop() || 2000;
   selBr.value = String(bestBr);
 
   $('selProfile').value = state.profile;
@@ -1633,6 +1739,7 @@ function setGameMode(on) {
     closeQuickText();
     if (state.profile !== 'game') {
       state.profile = 'game';
+      resetAbrCooldown(15000);
       updateProfileBtn();
       sendCtrl({ t: 'set_stream', pr: 'game' });
     }
@@ -2190,6 +2297,7 @@ async function init() {
       state.bitrateKbps = 25000;
       patch.br = 25000;
     }
+    resetAbrCooldown(15000);
     updateProfileBtn();
     sendCtrl(patch);
     const tips = {
@@ -2341,6 +2449,7 @@ async function init() {
     state.fitMode = $('selFitMode').value;
     state.captureMode = $('selCaptureMode').value;
     applyViewportStyle();
+    resetAbrCooldown(20000);
     updateProfileBtn();
     sendCtrl({
       t: 'set_stream',

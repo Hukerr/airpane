@@ -247,6 +247,14 @@ func TestBuildCoreCommandHidesSecretsFromArgs(t *testing.T) {
 	if !hasNameEnv || !hasSecEnv {
 		t.Fatalf("expected ET_NETWORK_NAME & ET_NETWORK_SECRET in cmd.Env")
 	}
+	udpIdx := strings.Index(joinedArgs, "udp://0.0.0.0:")
+	tcpIdx := strings.Index(joinedArgs, "tcp://0.0.0.0:")
+	if udpIdx < 0 || tcpIdx < 0 || udpIdx > tcpIdx {
+		t.Fatalf("expected UDP listener registered before TCP fallback, got: %s", joinedArgs)
+	}
+	if !strings.Contains(joinedArgs, "--default-protocol udp") {
+		t.Fatalf("expected --default-protocol udp to avoid UDP-over-TCP bufferbloat, got: %s", joinedArgs)
+	}
 }
 
 func TestMatchWindowsAssetAndDownloadSHA256Verification(t *testing.T) {
