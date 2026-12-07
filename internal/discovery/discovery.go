@@ -16,31 +16,77 @@ const (
 	MagicHost  = "AIRPANE_HOST_V1"
 )
 
-// IsVirtualAdapter returns true for local virtual/TUN/hypervisor NICs that should be
-// excluded from ICE candidate gathering (while keeping loopback & real LAN NICs).
+// IsVirtualAdapter returns true for local proxy/TUN/hypervisor/VM virtual NICs that should be
+// excluded from ICE candidate gathering (while keeping real LAN NICs AND Mesh VPN tunnels such as
+// Tailscale, ZeroTier, EasyTier, WireGuard, OpenVPN, Radmin, Hamachi, and Nebula!).
 func IsVirtualAdapter(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
+	if IsMeshVPNAdapter(name) {
+		return false
+	}
 	for _, kw := range []string{
 		"vethernet", "wsl", "hyper-v", "docker", "wintun", "utun", "tap-windows",
-		"singbox", "sing-box", "mihomo", "clash", "vmware", "virtualbox", "vbox",
-		"npcap", "teredo", "isatap", "radmin", "hamachi",
-		"wireguard", "openvpn", "nordlynx", "cloudflare", "warp",
+		"singbox", "sing-box", "mihomo", "clash", "flclash", "v2ray", "nekoray",
+		"vmware", "virtualbox", "vbox",
+		"npcap", "teredo", "isatap", "nordlynx", "cloudflare", "warp",
 		"local area connection*", "本地连接*", "wi-fi direct",
 	} {
 		if strings.Contains(low, kw) {
 			return true
 		}
 	}
-	// Match "tun" / "wg" only on token boundaries so real NIC names like "Saturn" or "Neptune" are NOT excluded!
+	// Match proxy "tun" / "tun0" only on token boundaries so real NIC names like "Saturn" or "Neptune" are NOT excluded!
 	for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
 		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
 	}) {
-		if tok == "tun" || tok == "wg" || strings.HasPrefix(tok, "tun") && len(tok) <= 5 && isAllDigits(tok[3:]) ||
-			strings.HasPrefix(tok, "wg") && len(tok) <= 4 && isAllDigits(tok[2:]) {
+		if tok == "tun" || (strings.HasPrefix(tok, "tun") && len(tok) <= 5 && isAllDigits(tok[3:])) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsMeshVPNAdapter reports whether name belongs to a known virtual-LAN / Mesh VPN adapter
+// (Tailscale, ZeroTier, EasyTier, WireGuard, OpenVPN, Radmin VPN, Hamachi, Nebula, Headscale).
+func IsMeshVPNAdapter(name string) bool {
+	kind, _ := classifyMeshAdapterName(name)
+	return kind != ""
+}
+
+func classifyMeshAdapterName(name string) (kind, label string) {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return "", ""
+	}
+	switch {
+	case strings.Contains(low, "tailscale") || strings.Contains(low, "headscale"):
+		return "tailscale", "Tailscale"
+	case strings.Contains(low, "zerotier"):
+		return "zerotier", "ZeroTier"
+	case strings.Contains(low, "easytier"):
+		return "easytier", "EasyTier"
+	case strings.Contains(low, "wireguard"):
+		return "wireguard", "WireGuard"
+	case strings.Contains(low, "radmin"):
+		return "vpn", "Radmin VPN"
+	case strings.Contains(low, "hamachi"):
+		return "vpn", "Hamachi"
+	case strings.Contains(low, "nebula"):
+		return "vpn", "Nebula"
+	case strings.Contains(low, "openvpn"):
+		return "vpn", "OpenVPN"
+	}
+	for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	}) {
+		if tok == "wg" || (strings.HasPrefix(tok, "wg") && len(tok) <= 4 && isAllDigits(tok[2:])) {
+			return "wireguard", "WireGuard"
+		}
+		if tok == "et" || (strings.HasPrefix(tok, "et") && len(tok) <= 4 && isAllDigits(tok[2:])) {
+			return "easytier", "EasyTier"
+		}
+	}
+	return "", ""
 }
 
 func isAllDigits(s string) bool {
@@ -55,17 +101,14 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+// isIgnoredInterface excludes proxy/VM adapters, loopback, AND Mesh VPN overlays from
+// physical-LAN-only operations (GetBestLANIP, Wake-on-LAN).
 func isIgnoredInterface(name string) bool {
-	if IsVirtualAdapter(name) {
+	if IsVirtualAdapter(name) || IsMeshVPNAdapter(name) {
 		return true
 	}
 	low := strings.ToLower(name)
-	for _, kw := range []string{"tailscale", "zerotier", "loopback"} {
-		if strings.Contains(low, kw) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(low, "loopback")
 }
 
 // GetBestLANIP selects the primary physical LAN IPv4 address, filtering out WSL/Docker/TUN virtual adapters.
@@ -193,11 +236,20 @@ func GetBestLANIPAndMAC() (string, string) {
 }
 
 type physicalNIC struct {
-	localIP   net.IP
-	bcastAddr net.IP
+	localIP      net.IP
+	bcastAddr    net.IP
+	networkKind  string
+	networkLabel string
 }
 
 func activePhysicalNICs() []physicalNIC {
+	return activeBroadcastNICs(false)
+}
+
+// activeBroadcastNICs enumerates active IPv4 interfaces that support UDP broadcast discovery.
+// When includeZeroTier is true, ZeroTier L2 virtual Ethernet adapters are also included so
+// ZeroTier mesh peers are discovered automatically via UDP broadcast (never used for WOL).
+func activeBroadcastNICs(includeZeroTier bool) []physicalNIC {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
@@ -205,8 +257,21 @@ func activePhysicalNICs() []physicalNIC {
 	var out []physicalNIC
 	seen := make(map[string]bool)
 	for _, iface := range ifaces {
-		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || (iface.Flags&net.FlagBroadcast) == 0 || isIgnoredInterface(iface.Name) {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 || (iface.Flags&net.FlagBroadcast) == 0 {
 			continue
+		}
+		netKind := "lan"
+		netLabel := "局域网"
+		if isIgnoredInterface(iface.Name) {
+			if !includeZeroTier {
+				continue
+			}
+			mk, ml := classifyMeshAdapterName(iface.Name)
+			if mk != "zerotier" {
+				continue
+			}
+			netKind = mk
+			netLabel = ml
 		}
 		addrs, err := iface.Addrs()
 		if err != nil {
@@ -237,7 +302,12 @@ func activePhysicalNICs() []physicalNIC {
 				ip4[2]|^mask[2],
 				ip4[3]|^mask[3],
 			)
-			out = append(out, physicalNIC{localIP: ip4, bcastAddr: bcast})
+			out = append(out, physicalNIC{
+				localIP:      ip4,
+				bcastAddr:    bcast,
+				networkKind:  netKind,
+				networkLabel: netLabel,
+			})
 		}
 	}
 	return out
@@ -375,15 +445,17 @@ func StartResponder(ctx context.Context, discoverPort int, provider func() proto
 }
 
 // DiscoverHosts binds a UDP socket directly on EVERY active physical IPv4 LAN interface
-// (bypassing singbox_tun / Clash TUN / WSL virtual routes that otherwise swallow 255.255.255.255!)
+// (plus ZeroTier L2 virtual Ethernet adapters, while bypassing singbox_tun / Clash TUN / WSL)
 // and collects all responding AirPane hosts, always preferring the real reachable remote source IP.
 func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.DiscoveryPacket {
 	probe, _ := json.Marshal(protocol.DiscoveryPacket{Magic: MagicProbe})
-	nics := activePhysicalNICs()
+	nics := activeBroadcastNICs(true)
 
 	type nicSocket struct {
-		conn    *net.UDPConn
-		targets []*net.UDPAddr
+		conn         *net.UDPConn
+		targets      []*net.UDPAddr
+		networkKind  string
+		networkLabel string
 	}
 	var sockets []nicSocket
 	for _, nic := range nics {
@@ -391,12 +463,15 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 		if err != nil {
 			continue
 		}
+		targets := []*net.UDPAddr{{IP: nic.bcastAddr, Port: discoverPort}}
+		if nic.networkKind == "lan" {
+			targets = append(targets, &net.UDPAddr{IP: net.IPv4bcast, Port: discoverPort})
+		}
 		sockets = append(sockets, nicSocket{
-			conn: c,
-			targets: []*net.UDPAddr{
-				{IP: nic.bcastAddr, Port: discoverPort},
-				{IP: net.IPv4bcast, Port: discoverPort},
-			},
+			conn:         c,
+			targets:      targets,
+			networkKind:  nic.networkKind,
+			networkLabel: nic.networkLabel,
 		})
 	}
 	// Fallback if no physical NIC sockets could be opened (e.g. loopback-only sandbox)
@@ -406,8 +481,10 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 			return nil
 		}
 		sockets = append(sockets, nicSocket{
-			conn:    c,
-			targets: subnetBroadcastAddrs(discoverPort),
+			conn:         c,
+			targets:      subnetBroadcastAddrs(discoverPort),
+			networkKind:  "lan",
+			networkLabel: "局域网",
 		})
 	}
 
@@ -448,7 +525,9 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 				if remote != nil {
 					if srcIP := remote.IP.To4(); srcIP != nil && !srcIP.IsLoopback() && !srcIP.IsUnspecified() {
 						srcStr := srcIP.String()
-						if hostClaimedIP != "" && hostClaimedIP != srcStr {
+						// On ZeroTier L2 discovery, the host's payload.IP is its physical LAN IP while remote.IP is
+						// its directly reachable ZeroTier IP — do NOT treat that as a NAT mismatch!
+						if s.networkKind == "lan" && hostClaimedIP != "" && hostClaimedIP != srcStr {
 							pkt.ReportedIP = hostClaimedIP
 						}
 						pkt.IP = srcStr
@@ -457,6 +536,8 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 				if pkt.IP == "" {
 					continue
 				}
+				pkt.NetworkKind = s.networkKind
+				pkt.NetworkLabel = s.networkLabel
 				resCh <- pkt
 			}
 		}()
@@ -470,10 +551,11 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 	}
 
 	seen := make(map[string]protocol.DiscoveryPacket)
-	// Keep the FIRST reply per host (lowest-latency link, e.g. Gigabit Ethernet over Wi-Fi)
+	// Prefer physical LAN reply over ZeroTier if the same machine replies on both!
 	record := func(pkt protocol.DiscoveryPacket) {
 		k := peerKey(pkt)
-		if _, exists := seen[k]; !exists {
+		prev, exists := seen[k]
+		if !exists || (prev.NetworkKind != "lan" && pkt.NetworkKind == "lan") {
 			seen[k] = pkt
 		}
 	}

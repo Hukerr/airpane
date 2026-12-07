@@ -8,11 +8,117 @@ import (
 )
 
 const (
-	Version              = "0.3.5-beta"
+	Version              = "0.4.0-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
 )
+
+// NetworkEndpoint represents a reachable network address exposed by an AirPane Host
+// across physical LAN, Mesh VPN tunnels (Tailscale/ZeroTier/EasyTier/WireGuard), or public IPv6.
+type NetworkEndpoint struct {
+	Kind      string `json:"kind"`                // "lan" | "tailscale" | "zerotier" | "easytier" | "wireguard" | "vpn" | "ipv6" | "wan"
+	Label     string `json:"label"`               // e.g. "局域网", "Tailscale", "ZeroTier", "EasyTier", "WireGuard", "公网 IPv6"
+	Interface string `json:"interface,omitempty"` // OS adapter name (host-side)
+	IP        string `json:"ip"`                  // Raw IPv4 or IPv6 (no brackets)
+	Addr      string `json:"addr"`                // Canonical "ip:port" or "[ipv6]:port"
+	Encrypted bool   `json:"encrypted,omitempty"` // True when carried over an encrypted Mesh/VPN tunnel
+	Priority  int    `json:"priority,omitempty"`  // Lower value = preferred route
+}
+
+// IsCGNATIP reports whether ip falls within RFC 6598 shared address space (100.64.0.0/10),
+// used by Tailscale, EasyTier, Headscale, and similar overlay mesh networks.
+func IsCGNATIP(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+// IsTailscaleIPv6 reports whether ip falls within Tailscale's ULA prefix fd7a:115c:a1e0::/48.
+func IsTailscaleIPv6(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	ip16 := ip.To16()
+	return len(ip16) == 16 &&
+		ip16[0] == 0xfd && ip16[1] == 0x7a &&
+		ip16[2] == 0x11 && ip16[3] == 0x5c &&
+		ip16[4] == 0xa1 && ip16[5] == 0xe0
+}
+
+// IsPublicGlobalIPv6 reports whether ip is a globally routable unicast IPv6 address
+// (excluding loopback, link-local, ULA fc00::/7, Teredo 2001:0000::/32, and 6to4 2002::/16).
+func IsPublicGlobalIPv6(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	ip16 := ip.To16()
+	if len(ip16) != 16 || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
+		return false
+	}
+	// Exclude Teredo (2001:0000::/32) and legacy 6to4 (2002::/16)
+	if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x00 {
+		return false
+	}
+	if ip16[0] == 0x20 && ip16[1] == 0x02 {
+		return false
+	}
+	return true
+}
+
+// IsPrivateOrMeshIP reports whether ip belongs to loopback, RFC1918 LAN, IPv6 ULA,
+// link-local, or RFC6598 CGNAT Mesh space (i.e. NOT raw public Internet).
+func IsPrivateOrMeshIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || IsCGNATIP(ip) || IsTailscaleIPv6(ip)
+}
+
+// ClassifyHostAddr inspects a host address (with or without port) and returns a
+// route kind ("lan" | "tailscale" | "ipv6" | "vpn" | "wan"), human-friendly Chinese label,
+// and whether it represents a cross-network/remote route that benefits from WAN stream tuning.
+func ClassifyHostAddr(raw string) (kind, label string, remote bool) {
+	norm := NormalizeHostAddr(raw)
+	if norm == "" {
+		return "lan", "局域网", false
+	}
+	host, _, err := net.SplitHostPort(norm)
+	if err != nil {
+		host = norm
+	}
+	low := strings.ToLower(strings.Trim(host, "[]"))
+	if low == "localhost" {
+		return "lan", "本机", false
+	}
+	if strings.HasSuffix(low, ".ts.net") {
+		return "tailscale", "Tailscale", true
+	}
+	if ip := net.ParseIP(low); ip != nil {
+		if ip.IsLoopback() {
+			return "lan", "本机", false
+		}
+		if IsTailscaleIPv6(ip) {
+			return "tailscale", "Tailscale", true
+		}
+		if IsCGNATIP(ip) {
+			return "tailscale", "虚拟组网", true
+		}
+		if ip.To4() == nil {
+			if IsPublicGlobalIPv6(ip) {
+				return "ipv6", "公网 IPv6", true
+			}
+			return "vpn", "IPv6 专网", true
+		}
+		if ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return "lan", "局域网", false
+		}
+		return "wan", "公网直连", true
+	}
+	if strings.HasSuffix(low, ".local") || !strings.Contains(low, ".") {
+		return "lan", "局域网", false
+	}
+	return "wan", "域名直连", true
+}
 
 // NormalizeHostAddr canonicalizes a user- or discovery-supplied host address into a safe
 // lowercase "host:port" (or "[ipv6]:port") string, defaulting to port 9477.
@@ -119,18 +225,19 @@ type DisplayInfo struct {
 
 // HostInfo is returned by LAN UDP discovery and the HTTP /api/info endpoint.
 type HostInfo struct {
-	Hostname    string           `json:"hostname"`
-	IP          string           `json:"ip"`
-	MAC         string           `json:"mac,omitempty"`
-	Port        int              `json:"port"`
-	Version     string           `json:"version"`
-	Displays    []DisplayInfo    `json:"displays"`
-	Encoders    []string         `json:"encoders"`
-	Caps        HostCapabilities `json:"caps"`
-	AudioReady    bool             `json:"audio_ready"`
-	FFmpegFound   bool             `json:"ffmpeg_found"`
-	AllowPreview  bool             `json:"allow_preview"`
-	PrivacyActive bool             `json:"privacy_active"`
+	Hostname      string            `json:"hostname"`
+	IP            string            `json:"ip"`
+	MAC           string            `json:"mac,omitempty"`
+	Port          int               `json:"port"`
+	Version       string            `json:"version"`
+	Displays      []DisplayInfo     `json:"displays"`
+	Encoders      []string          `json:"encoders"`
+	Caps          HostCapabilities  `json:"caps"`
+	Endpoints     []NetworkEndpoint `json:"endpoints,omitempty"`
+	AudioReady    bool              `json:"audio_ready"`
+	FFmpegFound   bool              `json:"ffmpeg_found"`
+	AllowPreview  bool              `json:"allow_preview"`
+	PrivacyActive bool              `json:"privacy_active"`
 }
 
 // StreamConfig defines video/audio streaming parameters negotiated per client session.
@@ -237,12 +344,14 @@ type FileEntry struct {
 	ModTime int64  `json:"mod_time"`
 }
 
-// DiscoveryPacket is sent over UDP for zero-config LAN host discovery.
+// DiscoveryPacket is sent over UDP for zero-config LAN & Mesh host discovery.
 type DiscoveryPacket struct {
 	Magic        string `json:"magic"` // "AIRPANE_DISCOVER_V1" or "AIRPANE_HOST_V1"
 	Hostname     string `json:"hostname,omitempty"`
 	IP           string `json:"ip,omitempty"`
-	ReportedIP   string `json:"reported_ip,omitempty"` // Original IP claimed by host when different from UDP remote source IP (NAT / dual-NIC)
+	ReportedIP   string `json:"reported_ip,omitempty"`   // Original IP claimed by host when different from UDP remote source IP (NAT / dual-NIC)
+	NetworkKind  string `json:"network_kind,omitempty"`  // "lan" | "tailscale" | "zerotier" | "easytier" | "wireguard" | "ipv6"
+	NetworkLabel string `json:"network_label,omitempty"` // Human-readable network badge (e.g. "Tailscale", "ZeroTier", "EasyTier")
 	MAC          string `json:"mac,omitempty"`
 	Port         int    `json:"port,omitempty"`
 	DisplayCount int    `json:"display_count,omitempty"`

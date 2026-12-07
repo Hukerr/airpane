@@ -38,6 +38,7 @@ type DashboardSnapshot struct {
 	Hostname          string                    `json:"hostname"`
 	LANIP             string                    `json:"lan_ip"`
 	LANIPs            []string                  `json:"lan_ips,omitempty"`
+	Endpoints         []protocol.NetworkEndpoint `json:"endpoints,omitempty"`
 	LANMAC            string                    `json:"lan_mac"`
 	Port              int                       `json:"port"`
 	ExpectedPort      int                       `json:"expected_port"`
@@ -49,9 +50,10 @@ type DashboardSnapshot struct {
 	AllowControl      bool                      `json:"allow_control"`
 	AllowPreview      bool                      `json:"allow_preview"`
 	AutoPrivacyScreen bool                      `json:"auto_privacy_screen"`
-	PrivacyScreen     bool                      `json:"privacy_screen"`
 	AudioEnabled      bool                      `json:"audio_enabled"`
 	PreventSleep      bool                      `json:"prevent_sleep"`
+	LANAndVPNOnly     bool                      `json:"lan_and_vpn_only"`
+	PrivacyScreen     bool                      `json:"privacy_screen"`
 	FFmpegPath        string                    `json:"ffmpeg_path"`
 	Encoders          []string                  `json:"encoders"`
 	Caps              protocol.HostCapabilities `json:"caps"`
@@ -86,19 +88,24 @@ type Server struct {
 	onShowPanel func()
 	stopping    atomic.Bool
 
-	// Per-IP PIN brute-force protection
-	pinRateMu sync.Mutex
-	pinRates  map[string]*pinAttemptState
+	// Per-IP / IPv6-/64 PIN brute-force protection + global public-IP burst shield
+	pinRateMu      sync.Mutex
+	pinRates       map[string]*pinAttemptState
+	pubFailCount   int
+	pubFirstFailAt time.Time
+	pubLockedUntil time.Time
 
 	// Cached hardware discovery to eliminate idle DXGI/NIC/schtasks polling
-	cacheMu        sync.RWMutex
-	cachedDisp     []protocol.DisplayInfo
-	cachedDispAt   time.Time
-	cachedIP       string
-	cachedMAC      string
-	cachedIPAt     time.Time
-	cachedTask     bool
-	cachedTaskAt   time.Time
+	cacheMu         sync.RWMutex
+	cachedDisp      []protocol.DisplayInfo
+	cachedDispAt    time.Time
+	cachedIP        string
+	cachedMAC       string
+	cachedIPAt      time.Time
+	cachedEndpoints []protocol.NetworkEndpoint
+	cachedEndpAt    time.Time
+	cachedTask      bool
+	cachedTaskAt    time.Time
 
 	// Latest host clipboard image for LAN HTTP fetch by clients
 	clipImgMu  sync.RWMutex
@@ -116,7 +123,7 @@ type Server struct {
 	boundPort     int
 	portConflict  bool
 	discoverOK    bool
-	udpMuxConn    net.PacketConn
+	udpMuxConns   []net.PacketConn
 	udpMux        ice.UDPMux
 	webrtcUDPPort int
 	cancel        context.CancelFunc
@@ -236,6 +243,28 @@ func (s *Server) getLANIPCached(force bool) string {
 	return ip
 }
 
+func (s *Server) getEndpointsCached(force bool) []protocol.NetworkEndpoint {
+	port := s.activePort()
+	if !force {
+		s.cacheMu.RLock()
+		if len(s.cachedEndpoints) > 0 && time.Since(s.cachedEndpAt) < 8*time.Second {
+			out := make([]protocol.NetworkEndpoint, len(s.cachedEndpoints))
+			copy(out, s.cachedEndpoints)
+			s.cacheMu.RUnlock()
+			return out
+		}
+		s.cacheMu.RUnlock()
+	}
+	eps := discovery.GetAllNetworkEndpoints(port)
+	s.cacheMu.Lock()
+	s.cachedEndpoints = eps
+	s.cachedEndpAt = time.Now()
+	s.cacheMu.Unlock()
+	out := make([]protocol.NetworkEndpoint, len(eps))
+	copy(out, eps)
+	return out
+}
+
 func (s *Server) getElevatedTaskCached(force bool) bool {
 	if !force {
 		s.cacheMu.RLock()
@@ -268,13 +297,21 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	winapi.SetPreventSystemSleep(cfg.PreventSleep)
 
 	conflict := false
-	ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
+	// Dual-stack TCP listener (accepts IPv4 LAN, Mesh VPNs, AND global IPv6 on one socket),
+	// falling back to IPv4-only if IPv6 is disabled in OS networking.
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
+	if err != nil {
+		ln, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
+	}
 	if err != nil {
 		// Fall back in-memory without corrupting the saved port in host.json,
 		// and record portConflict so the UI alerts the user immediately.
 		conflict = true
 		appendHostLog(fmt.Sprintf("TCP port %d already in use (%v); falling back to ephemeral port", cfg.Port, err))
-		ln, err = net.Listen("tcp4", "0.0.0.0:0")
+		ln, err = net.Listen("tcp", ":0")
+		if err != nil {
+			ln, err = net.Listen("tcp4", "0.0.0.0:0")
+		}
 		if err != nil {
 			cancel()
 			return "", err
@@ -286,31 +323,50 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	s.portConflict = conflict
 	s.mu.Unlock()
 
-	// Bind single well-known UDP mux port (9479) for firewall-friendly WebRTC ICE.
-	// Falls back silently to ephemeral UDP ports if 9479 is occupied.
-	if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort}); err == nil {
+	// Bind separate IPv4 (0.0.0.0:9479) and IPv6 ([::]:9479) wildcard sockets combined via
+	// MultiUDPMuxDefault so Pion ICE gathers BOTH IPv4 (LAN + Mesh VPN) and IPv6 candidates cleanly
+	// and automatically picks up NICs added after startup (e.g. turning on Tailscale later).
+	var udpConns []net.PacketConn
+	var udpMuxes []ice.UDPMux
+	if c4, err4 := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort}); err4 == nil {
+		udpConns = append(udpConns, c4)
+		udpMuxes = append(udpMuxes, webrtc.NewICEUDPMux(nil, c4))
+	} else {
+		appendHostLog(fmt.Sprintf("WebRTC UDPv4 mux port %d unavailable (%v)", protocol.DefaultWebRTCUDPPort, err4))
+	}
+	if c6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: protocol.DefaultWebRTCUDPPort}); err6 == nil {
+		udpConns = append(udpConns, c6)
+		udpMuxes = append(udpMuxes, webrtc.NewICEUDPMux(nil, c6))
+	}
+	if len(udpMuxes) > 0 {
+		var combined ice.UDPMux
+		if len(udpMuxes) == 1 {
+			combined = udpMuxes[0]
+		} else {
+			combined = ice.NewMultiUDPMuxDefault(udpMuxes...)
+		}
 		s.mu.Lock()
-		s.udpMuxConn = udpConn
-		s.udpMux = webrtc.NewICEUDPMux(nil, udpConn)
+		s.udpMuxConns = udpConns
+		s.udpMux = combined
 		s.webrtcUDPPort = protocol.DefaultWebRTCUDPPort
 		s.mu.Unlock()
 	} else {
-		appendHostLog(fmt.Sprintf("WebRTC UDP mux port %d unavailable (%v); using ephemeral UDP", protocol.DefaultWebRTCUDPPort, err))
+		appendHostLog(fmt.Sprintf("WebRTC UDP mux port %d unavailable; using ephemeral UDP", protocol.DefaultWebRTCUDPPort))
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.handlePing)))
+	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.handlePing))))
 	mux.HandleFunc("/api/local/show-panel", s.withRecovery(s.handleLocalShowPanel))
-	mux.HandleFunc("/api/info", s.withRecovery(s.withCORS(s.withPIN(s.handleInfo))))
-	mux.HandleFunc("/api/thumbnail", s.withRecovery(s.withCORS(s.withPIN(s.handleThumbnail))))
-	mux.HandleFunc("/api/privacy", s.withRecovery(s.withCORS(s.withPIN(s.handlePrivacy))))
-	mux.HandleFunc("/api/signal/offer", s.withRecovery(s.withCORS(s.withPIN(s.handleOffer))))
-	mux.HandleFunc("/api/clipboard/image", s.withRecovery(s.withCORS(s.withPIN(s.handleClipboardImage))))
-	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withPIN(s.withControlRequired(s.transfer.HandleUpload)))))
-	mux.HandleFunc("/api/files/list", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleList))))
-	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withPIN(s.withControlRequired(s.transfer.HandleMkdir)))))
-	mux.HandleFunc("/api/files/download", s.withRecovery(s.withCORS(s.withPIN(s.transfer.HandleDownload))))
-	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withPIN(s.withControlRequired(s.transfer.HandleOpenFolder)))))
+	mux.HandleFunc("/api/info", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleInfo)))))
+	mux.HandleFunc("/api/thumbnail", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleThumbnail)))))
+	mux.HandleFunc("/api/privacy", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handlePrivacy)))))
+	mux.HandleFunc("/api/signal/offer", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleOffer)))))
+	mux.HandleFunc("/api/clipboard/image", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleClipboardImage)))))
+	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(s.transfer.HandleUpload))))))
+	mux.HandleFunc("/api/files/list", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.transfer.HandleList)))))
+	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(s.transfer.HandleMkdir))))))
+	mux.HandleFunc("/api/files/download", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.transfer.HandleDownload)))))
+	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(s.transfer.HandleOpenFolder))))))
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -379,6 +435,9 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		s.broadcastControl(protocol.ControlMessage{Type: "clipboard_img", ImageID: id})
 	})
 
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.IP.IsUnspecified() {
+		return fmt.Sprintf("127.0.0.1:%d", tcpAddr.Port), nil
+	}
 	return ln.Addr().String(), nil
 }
 
@@ -445,14 +504,16 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	mux := s.udpMux
 	s.udpMux = nil
-	conn := s.udpMuxConn
-	s.udpMuxConn = nil
+	conns := s.udpMuxConns
+	s.udpMuxConns = nil
 	s.mu.Unlock()
 	if mux != nil {
 		_ = mux.Close()
 	}
-	if conn != nil {
-		_ = conn.Close()
+	for _, conn := range conns {
+		if conn != nil {
+			_ = conn.Close()
+		}
 	}
 	if s.privacy != nil {
 		s.privacy.Close()
@@ -533,7 +594,7 @@ func isAllowedLANOrigin(origin string) bool {
 	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
 		return true
 	}
-	if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+	if ip := net.ParseIP(h); ip != nil && protocol.IsPrivateOrMeshIP(ip) {
 		return true
 	}
 	return false
@@ -572,18 +633,61 @@ func (s *Server) withControlRequired(next http.HandlerFunc) http.HandlerFunc {
 
 func remoteIPKey(remoteAddr string) string {
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		return h
+		return strings.Trim(h, "[]")
 	}
-	return remoteAddr
+	return strings.Trim(remoteAddr, "[]")
+}
+
+// pinRateLimitKey buckets IPv4 clients per-IP and IPv6 clients per-/64 prefix so an attacker
+// cannot rotate IPv6 interface identifiers (/128) to evade PIN brute-force rate limiting.
+func pinRateLimitKey(remoteAddr string) (key string, isPublic bool) {
+	raw := remoteIPKey(remoteAddr)
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return raw, false
+	}
+	isPublic = !protocol.IsPrivateOrMeshIP(ip)
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String(), isPublic
+	}
+	masked := ip.Mask(net.CIDRMask(64, 128))
+	return masked.String() + "/64", isPublic
+}
+
+// withNetworkPolicy enforces WAN access controls for public IPv6 / port-forwarded connections:
+// 1. LAN, loopback, and Mesh VPN overlays (Tailscale/ZeroTier/EasyTier/WireGuard/ULA/CGNAT) are always allowed.
+// 2. Public Internet clients are rejected if LANAndVPNOnly is enabled, or if Host PIN is empty.
+func (s *Server) withNetworkPolicy(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ip := net.ParseIP(remoteIPKey(r.RemoteAddr))
+		if ip != nil && !protocol.IsPrivateOrMeshIP(ip) {
+			cfg := s.cfgStore.Get()
+			if cfg.LANAndVPNOnly {
+				http.Error(w, "被控端已开启「仅限局域网与虚拟组网接入」，已拒绝公网直连", http.StatusForbidden)
+				return
+			}
+			if strings.TrimSpace(cfg.PIN) == "" {
+				http.Error(w, "公网/外网直连必须设置连接 PIN 码，请在被控端设置 PIN 后重试", http.StatusForbidden)
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		expected := s.cfgStore.Get().PIN
 		if expected != "" {
-			ipKey := remoteIPKey(r.RemoteAddr)
+			ipKey, isPublic := pinRateLimitKey(r.RemoteAddr)
 			now := time.Now()
 			s.pinRateMu.Lock()
+			if isPublic && now.Before(s.pubLockedUntil) {
+				rem := int(time.Until(s.pubLockedUntil).Seconds()) + 1
+				s.pinRateMu.Unlock()
+				http.Error(w, fmt.Sprintf("公网 PIN 错误尝试过多，请 %d 秒后重试", rem), http.StatusTooManyRequests)
+				return
+			}
 			st := s.pinRates[ipKey]
 			if st != nil && now.Before(st.lockedUntil) {
 				rem := int(time.Until(st.lockedUntil).Seconds()) + 1
@@ -608,8 +712,23 @@ func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 					}
 					st.failures++
 					if st.failures >= 5 {
-						st.lockedUntil = now.Add(30 * time.Second)
+						lockDur := 30 * time.Second
+						if isPublic {
+							lockDur = 60 * time.Second
+						}
+						st.lockedUntil = now.Add(lockDur)
 						st.failures = 0
+					}
+					if isPublic {
+						if now.Sub(s.pubFirstFailAt) > 60*time.Second {
+							s.pubFirstFailAt = now
+							s.pubFailCount = 0
+						}
+						s.pubFailCount++
+						if s.pubFailCount >= 20 {
+							s.pubLockedUntil = now.Add(90 * time.Second)
+							s.pubFailCount = 0
+						}
 					}
 					if len(s.pinRates) > 256 {
 						clear(s.pinRates)
@@ -646,14 +765,15 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 
 	info := protocol.HostInfo{
-		Hostname:    hostname,
-		IP:          ip,
-		MAC:         mac,
-		Port:        s.activePort(),
-		Version:     protocol.Version,
-		Displays:    displays,
-		Encoders:    caps.Encoders,
-		Caps:        caps.ToProtocol(),
+		Hostname:      hostname,
+		IP:            ip,
+		MAC:           mac,
+		Port:          s.activePort(),
+		Version:       protocol.Version,
+		Displays:      displays,
+		Encoders:      caps.Encoders,
+		Caps:          caps.ToProtocol(),
+		Endpoints:     s.getEndpointsCached(false),
 		AudioReady:    caps.HasOpus && cfg.AudioEnabled,
 		FFmpegFound:   caps.FFmpegPath != "",
 		AllowPreview:  cfg.AllowPreview,
@@ -844,6 +964,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		Hostname:          hostname,
 		LANIP:             ip,
 		LANIPs:            discovery.GetAllLANIPs(),
+		Endpoints:         s.getEndpointsCached(forceRefresh),
 		LANMAC:            mac,
 		Port:              s.activePort(),
 		ExpectedPort:      cfg.Port,
@@ -858,6 +979,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		PrivacyScreen:     s.PrivacyScreenEnabled(),
 		AudioEnabled:      cfg.AudioEnabled,
 		PreventSleep:      cfg.PreventSleep,
+		LANAndVPNOnly:     cfg.LANAndVPNOnly,
 		FFmpegPath:        caps.FFmpegPath,
 		Encoders:          caps.Encoders,
 		Caps:              caps.ToProtocol(),
@@ -879,6 +1001,11 @@ func (s *Server) UpdateConfig(pin string, allowControl, audioEnabled, preventSle
 }
 
 func (s *Server) UpdateConfigEx(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep bool, receiveDir string) error {
+	cur := s.cfgStore.Get()
+	return s.UpdateConfigV2(pin, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, cur.LANAndVPNOnly, receiveDir)
+}
+
+func (s *Server) UpdateConfigV2(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly bool, receiveDir string) error {
 	err := s.cfgStore.Update(func(c *Config) {
 		if pin != "" {
 			c.PIN = pin
@@ -888,6 +1015,7 @@ func (s *Server) UpdateConfigEx(pin string, allowControl, allowPreview, autoPriv
 		c.AutoPrivacyScreen = autoPrivacy
 		c.AudioEnabled = audioEnabled
 		c.PreventSleep = preventSleep
+		c.LANAndVPNOnly = lanAndVPNOnly
 		if receiveDir != "" {
 			c.ReceiveDir = receiveDir
 		}

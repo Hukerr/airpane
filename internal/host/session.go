@@ -301,11 +301,11 @@ func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
 
 	se := webrtc.SettingEngine{}
 	se.SetIncludeLoopbackCandidate(true)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	if udpMux != nil {
 		se.SetICEUDPMux(udpMux)
 	}
-	// Exclude TUN/WSL/Hyper-V/Docker adapters so singbox_tun & vEthernet never pollute LAN ICE!
+	// Exclude proxy TUN / VM adapters while keeping physical LAN & Mesh VPN adapters (Tailscale/ZeroTier/EasyTier/WireGuard)
 	se.SetInterfaceFilter(func(iface string) bool {
 		return !discovery.IsVirtualAdapter(iface)
 	})
@@ -418,7 +418,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	caps := capture.DetectCapabilities()
 	cfg := req.Config
 	cfg.DisplayID = selected.ID
-	if cfg.Profile != "game" {
+	if cfg.Profile != "game" && cfg.Profile != "remote" {
 		cfg.Profile = "office"
 	}
 	cfg.Codec = chooseVideoCodec(req.SDP, cfg.Codec, caps)

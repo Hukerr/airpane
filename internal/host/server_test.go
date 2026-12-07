@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -541,5 +542,70 @@ func TestHostSecurityRateLimitCORSAndAllowControl(t *testing.T) {
 	respLocked.Body.Close()
 	if respLocked.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("6th attempt after 5 wrong PINs expected 429 lockout, got %d", respLocked.StatusCode)
+	}
+}
+
+func TestWANPolicyAndIPv6RateLimit(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "host.json")
+	cfgStore := LoadConfigStore(cfgPath)
+	if err := cfgStore.Update(func(c *Config) {
+		c.PIN = "246810"
+		c.LANAndVPNOnly = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfgStore)
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	policyGuarded := srv.withNetworkPolicy(srv.withPIN(okHandler))
+
+	call := func(remoteAddr, pin string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/info", nil)
+		req.RemoteAddr = remoteAddr
+		if pin != "" {
+			req.Header.Set("X-AirPane-PIN", pin)
+		}
+		rec := httptest.NewRecorder()
+		policyGuarded(rec, req)
+		return rec.Code
+	}
+
+	// 1. LANAndVPNOnly=true blocks public IPv6 & public IPv4 while allowing LAN & Tailscale CGNAT
+	if code := call("[240e:3b4:1234:5678::1]:54321", "246810"); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for public IPv6 when LANAndVPNOnly=true, got %d", code)
+	}
+	if code := call("100.88.12.34:54321", "246810"); code != http.StatusOK {
+		t.Fatalf("expected 200 for Tailscale CGNAT when LANAndVPNOnly=true, got %d", code)
+	}
+	if code := call("192.168.50.10:54321", "246810"); code != http.StatusOK {
+		t.Fatalf("expected 200 for LAN when LANAndVPNOnly=true, got %d", code)
+	}
+
+	// 2. Empty PIN on public IPv6 MUST be rejected with 403 even when LANAndVPNOnly=false
+	_ = cfgStore.Update(func(c *Config) {
+		c.LANAndVPNOnly = false
+		c.PIN = ""
+	})
+	if code := call("[240e:3b4:1234:5678::1]:54321", ""); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for public IPv6 with empty PIN, got %d", code)
+	}
+	if code := call("100.88.12.34:54321", ""); code != http.StatusOK {
+		t.Fatalf("expected 200 for Tailscale CGNAT with empty PIN, got %d", code)
+	}
+
+	// 3. IPv6 /64 prefix rate-limiting: rotating /128 suffixes under the same /64 MUST still trigger 429
+	_ = cfgStore.Update(func(c *Config) {
+		c.PIN = "246810"
+		c.LANAndVPNOnly = false
+	})
+	for i := 1; i <= 5; i++ {
+		addr := "[240e:3b4:1234:5678::" + string(rune('0'+i)) + "]:50000"
+		if code := call(addr, "000000"); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i, code)
+		}
+	}
+	if code := call("[240e:3b4:1234:5678::99]:50001", "246810"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for rotated /128 address in locked /64 prefix, got %d", code)
 	}
 }

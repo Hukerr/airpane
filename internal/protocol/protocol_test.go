@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"net"
 	"path/filepath"
 	"testing"
 )
@@ -17,6 +18,10 @@ func TestNormalizeHostAddr(t *testing.T) {
 		{"192。168。1。10：9482", "192.168.1.10:9482"},
 		{"[::1]", "[::1]:9477"},
 		{"[::1]:9500", "[::1]:9500"},
+		{"240e:3b4:1234::5", "[240e:3b4:1234::5]:9477"},
+		{"[240e:3b4:1234::5]:9477", "[240e:3b4:1234::5]:9477"},
+		{"100.88.12.34", "100.88.12.34:9477"},
+		{"my-pc.tail1234.ts.net", "my-pc.tail1234.ts.net:9477"},
 		{"", ""},
 		{"   ", ""},
 		{"192.168.1.10 bad", ""},
@@ -64,10 +69,58 @@ func TestUIPrefsAtomicRoundtripAndSanitize(t *testing.T) {
 		t.Fatalf("bool ptr roundtrip mismatch: %+v", got)
 	}
 
-	// Unknown theme/accent/profile get sanitized back to safe defaults
+	// Unknown theme/accent/profile get sanitized back to safe defaults; "remote" profile is preserved
+	rem := UIPrefs{Theme: "dark", Accent: "blue", DefaultProfile: "remote"}
+	sanitizeUIPrefs(&rem)
+	if rem.DefaultProfile != "remote" {
+		t.Fatalf("expected remote profile to be preserved, got %+v", rem)
+	}
+
 	bad := UIPrefs{Theme: "neon", Accent: "javascript:alert(1)", DefaultProfile: "ultra"}
 	sanitizeUIPrefs(&bad)
 	if bad.Theme != "dark" || bad.Accent != "blue" || bad.DefaultProfile != "office" {
 		t.Fatalf("sanitizeUIPrefs failed: %+v", bad)
+	}
+}
+
+func TestClassifyHostAddrAndIPHelpers(t *testing.T) {
+	if !IsCGNATIP(net.ParseIP("100.64.0.1")) || !IsCGNATIP(net.ParseIP("100.127.255.254")) {
+		t.Fatalf("expected 100.64.0.0/10 to match IsCGNATIP")
+	}
+	if IsCGNATIP(net.ParseIP("100.63.0.1")) || IsCGNATIP(net.ParseIP("192.168.1.1")) {
+		t.Fatalf("unexpected IsCGNATIP match")
+	}
+	if !IsTailscaleIPv6(net.ParseIP("fd7a:115c:a1e0::1234")) || IsTailscaleIPv6(net.ParseIP("240e:3b4::1")) {
+		t.Fatalf("IsTailscaleIPv6 mismatch")
+	}
+	if !IsPublicGlobalIPv6(net.ParseIP("240e:3b4:1234::5")) {
+		t.Fatalf("expected 240e:: to be public global IPv6")
+	}
+	for _, nonPub := range []string{"fe80::1", "fd7a:115c:a1e0::1", "fc00::1", "::1", "2001:0000:4136:e378::1", "2002:c000:0201::1", "192.168.1.1"} {
+		if IsPublicGlobalIPv6(net.ParseIP(nonPub)) {
+			t.Errorf("expected %s NOT to be public global IPv6", nonPub)
+		}
+	}
+
+	cases := []struct {
+		addr       string
+		wantKind   string
+		wantRemote bool
+	}{
+		{"192.168.50.202:9477", "lan", false},
+		{"10.0.0.5:9477", "lan", false},
+		{"127.0.0.1:9477", "lan", false},
+		{"100.88.12.34:9477", "tailscale", true},
+		{"desktop.tail1234.ts.net:9477", "tailscale", true},
+		{"[fd7a:115c:a1e0::2]:9477", "tailscale", true},
+		{"240e:3b4:1234::5", "ipv6", true},
+		{"[240e:3b4:1234::5]:9477", "ipv6", true},
+		{"1.2.3.4:9477", "wan", true},
+	}
+	for _, tc := range cases {
+		k, _, rem := ClassifyHostAddr(tc.addr)
+		if k != tc.wantKind || rem != tc.wantRemote {
+			t.Errorf("ClassifyHostAddr(%q) = (%q, remote=%v), want (%q, remote=%v)", tc.addr, k, rem, tc.wantKind, tc.wantRemote)
+		}
 	}
 }

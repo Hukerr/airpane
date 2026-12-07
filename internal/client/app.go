@@ -83,7 +83,7 @@ func Run(opts LaunchOptions) error {
 			sessGuard = guard
 		}
 	}
-	title := "AirPane 控制端 · 局域网极速远控"
+	title := "AirPane 控制端 · 超低延迟远程桌面"
 	if label != "" {
 		title = fmt.Sprintf("AirPane · %s (屏 #%d)", label, max(1, opts.DisplayID))
 	}
@@ -148,7 +148,7 @@ func Run(opts LaunchOptions) error {
 	activePIN := ""
 	var viewOnlyFlag atomic.Bool
 	viewOnlyFlag.Store(opts.ViewOnly)
-	httpClient := &http.Client{Timeout: 8 * time.Second, Transport: winapi.NewDirectLANTransport()}
+	httpClient := &http.Client{Timeout: 12 * time.Second, Transport: winapi.NewDirectLANTransport()}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

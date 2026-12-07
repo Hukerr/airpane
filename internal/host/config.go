@@ -14,15 +14,16 @@ import (
 
 // Config holds persisted host settings stored under %APPDATA%\AirPane\host.json.
 type Config struct {
-	Port         int    `json:"port"`
-	DiscoverPort int    `json:"discover_port"`
-	PIN          string `json:"pin"`
-	ReceiveDir   string `json:"receive_dir"`
+	Port              int    `json:"port"`
+	DiscoverPort      int    `json:"discover_port"`
+	PIN               string `json:"pin"`
+	ReceiveDir        string `json:"receive_dir"`
 	AllowControl      bool   `json:"allow_control"`
 	AllowPreview      bool   `json:"allow_preview"`
 	AutoPrivacyScreen bool   `json:"auto_privacy_screen"`
 	AudioEnabled      bool   `json:"audio_enabled"`
 	PreventSleep      bool   `json:"prevent_sleep"`
+	LANAndVPNOnly     bool   `json:"lan_and_vpn_only"`
 }
 
 type rawConfigJSON struct {
@@ -35,6 +36,7 @@ type rawConfigJSON struct {
 	AutoPrivacyScreen *bool  `json:"auto_privacy_screen"`
 	AudioEnabled      *bool  `json:"audio_enabled"`
 	PreventSleep      *bool  `json:"prevent_sleep"`
+	LANAndVPNOnly     *bool  `json:"lan_and_vpn_only"`
 }
 
 type ConfigStore struct {
@@ -106,6 +108,9 @@ func LoadConfigStore(customPath string) *ConfigStore {
 			}
 			if loaded.PreventSleep != nil {
 				cfg.PreventSleep = *loaded.PreventSleep
+			}
+			if loaded.LANAndVPNOnly != nil {
+				cfg.LANAndVPNOnly = *loaded.LANAndVPNOnly
 			}
 		}
 	}

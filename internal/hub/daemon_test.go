@@ -374,3 +374,116 @@ func TestVerifyDiscoveredHostNATIsolationAndFallback(t *testing.T) {
 		t.Fatalf("expected fallback to reachable ReportedIP, got resolved=%+v res=%+v saveAddr=%q", resolved2, res2, saveAddr2)
 	}
 }
+
+func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
+	liveMeshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "REMOTE-DESKTOP",
+				"version":  protocol.Version,
+				"pin_req":  false,
+			})
+		case "/api/info":
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "REMOTE-DESKTOP",
+				MAC:      "11:22:33:44:55:66",
+				Version:  protocol.Version,
+				Displays: []protocol.DisplayInfo{{ID: 1, Width: 2560, Height: 1440}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer liveMeshSrv.Close()
+	liveMeshAddr := strings.TrimPrefix(liveMeshSrv.URL, "http://")
+
+	liveLANSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "REMOTE-DESKTOP",
+				"version":  protocol.Version,
+				"pin_req":  false,
+			})
+		case "/api/info":
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "REMOTE-DESKTOP",
+				MAC:      "11:22:33:44:55:66",
+				Version:  protocol.Version,
+				Displays: []protocol.DisplayInfo{{ID: 1, Width: 2560, Height: 1440}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer liveLANSrv.Close()
+	liveLANAddr := strings.TrimPrefix(liveLANSrv.URL, "http://")
+
+	deadSrv := httptest.NewServer(http.NotFoundHandler())
+	deadLANAddr := strings.TrimPrefix(deadSrv.URL, "http://")
+	deadSrv.Close()
+
+	blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "被控端已开启「仅限局域网与虚拟组网接入」，已拒绝公网直连", http.StatusForbidden)
+	}))
+	defer blockedSrv.Close()
+	blockedAddr := strings.TrimPrefix(blockedSrv.URL, "http://")
+
+	store := &DeviceStore{
+		path:    filepath.Join(t.TempDir(), "devices.json"),
+		devices: make(map[string]SavedDevice),
+	}
+	saved := store.Upsert(SavedDevice{
+		Alias:    "REMOTE-DESKTOP",
+		Hostname: "REMOTE-DESKTOP",
+		MAC:      "11:22:33:44:55:66",
+		Addr:     deadLANAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "lan", Label: "局域网", Addr: deadLANAddr, Priority: 10},
+			{Kind: "tailscale", Label: "Tailscale", Addr: liveMeshAddr, Encrypted: true, Priority: 20},
+		},
+	})
+
+	ctrl := &daemonController{
+		devices:    store,
+		httpCli:    &http.Client{Timeout: 2 * time.Second},
+		pingCli:    &http.Client{Timeout: 2 * time.Second},
+		outgoing:   make(map[string]*OutgoingSession),
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+	}
+
+	// 1. Primary LAN dead -> automatically fails over to working Tailscale endpoint while preserving LAN endpoint
+	res := ctrl.probeSavedDevice(context.Background(), saved, true)
+	if !res.Online || res.ActiveAddr != liveMeshAddr || res.NetworkKind != "tailscale" || res.NetworkLabel != "Tailscale" {
+		t.Fatalf("expected Tailscale failover success, got %+v", res)
+	}
+	list := store.List()
+	if len(list) != 1 || len(list[0].Endpoints) < 2 {
+		t.Fatalf("expected both LAN and Tailscale endpoints preserved after failover, got %+v", list)
+	}
+
+	// 2. When BOTH LAN and Tailscale are reachable, LAN MUST win priority over Tailscale!
+	bothDev := SavedDevice{
+		ID:       saved.ID,
+		Hostname: "REMOTE-DESKTOP",
+		Addr:     liveMeshAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "lan", Label: "局域网", Addr: liveLANAddr, Priority: 10},
+			{Kind: "tailscale", Label: "Tailscale", Addr: liveMeshAddr, Encrypted: true, Priority: 20},
+		},
+	}
+	resBoth := ctrl.probeSavedDevice(context.Background(), bothDev, false)
+	if !resBoth.Online || resBoth.ActiveAddr != liveLANAddr || resBoth.NetworkKind != "lan" {
+		t.Fatalf("expected LAN route to win when both LAN and Tailscale are online, got %+v", resBoth)
+	}
+
+	// 3. HTTP 403 policy rejection must surface cleanly as policy_blocked with host message
+	resBlk := ctrl.probeHost(context.Background(), blockedAddr, "", false)
+	if resBlk.Online || resBlk.ErrorCode != "policy_blocked" || !strings.Contains(resBlk.ErrorHint, "仅限局域网") {
+		t.Fatalf("expected policy_blocked diagnostic, got %+v", resBlk)
+	}
+}

@@ -30,7 +30,7 @@
             <button id="btnAddDevice" class="sb-tool-btn" title="手动添加 / 快速直连">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             </button>
-            <button id="btnRescan" class="sb-tool-btn" title="重新扫描局域网">
+            <button id="btnRescan" class="sb-tool-btn" title="重新扫描局域网与虚拟组网设备">
               <svg id="scanIcon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" />
               </svg>
@@ -95,11 +95,11 @@
               <rect x="2.5" y="4" width="19" height="13" rx="2.8" /><path d="M8.5 20.5h7M12 17v3.5" />
             </svg>
           </div>
-          <h2>暂未发现其他局域网电脑</h2>
-          <p>在需要被控制的电脑上同样打开 AirPane.exe，将自动出现在左侧列表；也可直接输入 IP 连接。</p>
+          <h2>暂未发现其他电脑</h2>
+          <p>在被控电脑打开 AirPane 即可自动发现（支持局域网、Tailscale、EasyTier、ZeroTier）；也可直接输入 IP / IPv6 连接。</p>
           <div class="empty-btns">
             <button id="btnEmptyRescan" class="btn btn-primary">重新扫描</button>
-            <button id="btnEmptyQuick" class="btn btn-secondary">手动输入 IP</button>
+            <button id="btnEmptyQuick" class="btn btn-secondary">手动输入地址</button>
           </div>
         </div>
 
@@ -259,13 +259,13 @@
           <div class="view-head">
             <button id="btnQuickBack" class="back-link">← 返回设备列表</button>
             <h1>连接新电脑</h1>
-            <p>支持直接粘贴「地址与 PIN」自动识别拆分；连接前会自动检测连通性与 PIN 码。</p>
+            <p>支持局域网 IP、Tailscale (100.x)、EasyTier、ZeroTier、公网 IPv6 与域名；支持直接粘贴「地址+PIN」自动拆分。</p>
           </div>
 
           <div class="inset-group">
             <div class="form-row">
               <label for="qcAddr">被控端地址</label>
-              <input id="qcAddr" type="text" placeholder="192.168.1.100:9477（可直接粘贴地址+PIN）" />
+              <input id="qcAddr" type="text" placeholder="192.168.1.100:9477、100.88.1.2 或 [240e::1]:9477" />
             </div>
             <div class="form-row">
               <label for="qcPin">连接 PIN 码</label>
@@ -279,6 +279,7 @@
               <label>画面模式</label>
               <div class="seg-ctrl" id="qcModeSeg">
                 <button class="seg-btn active" data-mode="office">办公超清</button>
+                <button class="seg-btn" data-mode="remote">跨网省流</button>
                 <button class="seg-btn" data-mode="game">游戏高刷</button>
                 <button class="seg-btn" data-mode="view">仅观看</button>
               </div>
@@ -325,6 +326,8 @@
                 <button id="btnTpCopyBoth" class="btn btn-secondary xs">复制地址+PIN</button>
               </div>
             </div>
+
+            <div id="tpRemoteAddrsBox"></div>
 
             <div class="set-row">
               <div class="set-info">
@@ -390,6 +393,13 @@
                 <div class="set-desc">通过 WASAPI + Opus 立体声实时推送音频</div>
               </div>
               <label class="apple-switch"><input type="checkbox" id="swAudio" /><span class="slider"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-title">仅限局域网与虚拟组网接入</div>
+                <div class="set-desc">开启后拒绝公网 IPv6 / 端口映射直连，仅允许局域网及 Tailscale / EasyTier / ZeroTier / WireGuard 隧道连入</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swLanAndVpnOnly" /><span class="slider"></span></label>
             </div>
           </div>
 
@@ -490,6 +500,7 @@
               </div>
               <div class="seg-ctrl" id="profileSeg">
                 <button class="seg-btn" data-profile="office">办公超清</button>
+                <button class="seg-btn" data-profile="remote">跨网省流</button>
                 <button class="seg-btn" data-profile="game">游戏高刷</button>
               </div>
             </div>
@@ -531,7 +542,7 @@
   <div id="editModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <h3 id="editModalTitle">编辑设备信息</h3>
-      <p id="editModalSub" class="modal-sub">修改备注名称、局域网地址或连接 PIN 码。</p>
+      <p id="editModalSub" class="modal-sub">修改备注名称、连接地址（支持局域网 / 虚拟组网 / IPv6）或 PIN 码。</p>
       <div class="m-field">
         <label>备注名称</label>
         <input id="editAlias" type="text" placeholder="例如 5060 主机" />
@@ -541,8 +552,12 @@
         <input id="editPin" type="password" placeholder="输入 6 位连接 PIN" />
       </div>
       <div class="m-field">
-        <label>局域网地址</label>
-        <input id="editAddr" type="text" placeholder="192.168.1.100:9477" />
+        <label>首选连接地址</label>
+        <input id="editAddr" type="text" placeholder="192.168.1.100:9477、100.88.1.2 或 [240e::1]:9477" />
+      </div>
+      <div id="editAltAddrsWrap" class="m-field hidden">
+        <label>已自动学习的可用路径（点击填入）</label>
+        <div id="editAltAddrs" class="route-pills"></div>
       </div>
       <div id="editErr" class="err-hint hidden"></div>
       <div class="modal-actions">

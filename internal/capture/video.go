@@ -46,8 +46,8 @@ func NewVideoPipeline(disp protocol.DisplayInfo, cfg protocol.StreamConfig, onPa
 	if cfg.BitrateKbps <= 0 {
 		cfg.BitrateKbps = 25000
 	}
-	if cfg.BitrateKbps < 2000 {
-		cfg.BitrateKbps = 2000
+	if cfg.BitrateKbps < 1000 {
+		cfg.BitrateKbps = 1000
 	}
 	if cfg.BitrateKbps > 100000 {
 		cfg.BitrateKbps = 100000
@@ -55,7 +55,7 @@ func NewVideoPipeline(disp protocol.DisplayInfo, cfg protocol.StreamConfig, onPa
 	if cfg.Codec == "" {
 		cfg.Codec = "h264"
 	}
-	if cfg.Profile != "game" {
+	if cfg.Profile != "game" && cfg.Profile != "remote" {
 		cfg.Profile = "office"
 	}
 	return &VideoPipeline{
@@ -77,24 +77,31 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	fps := min(p.Config.FPS, maxFPS)
 	brKbps := min(p.Config.BitrateKbps, maxBR)
 
-	isOffice := p.Config.Profile != "game"
+	isGame := p.Config.Profile == "game"
+	isRemote := p.Config.Profile == "remote"
+	isOffice := !isGame
 	drawMouse := "0"
 	if p.Config.DrawMouse != nil && *p.Config.DrawMouse {
 		drawMouse = "1"
 	}
 	br := fmt.Sprintf("%dk", brKbps)
 	// Tight 2-3 frame VBV buffer (~50ms) for HW encoders; safer 250ms buffer for x264 so IDR never VBV-underflows!
-	hwBufSize := fmt.Sprintf("%dk", max(brKbps/20, 1200))
-	swBufSize := fmt.Sprintf("%dk", max(brKbps/4, 4000))
+	hwBufSize := fmt.Sprintf("%dk", max(brKbps/20, 1000))
+	swBufSize := fmt.Sprintf("%dk", max(brKbps/4, 3000))
 	gop := strconv.Itoa(fps)
-	if isOffice {
+	if isRemote {
+		gop = strconv.Itoa(max(fps*2, 60)) // 2s GOP balances WAN upload savings with fast packet-loss recovery
+	} else if isOffice {
 		gop = strconv.Itoa(max(fps*5, 300)) // 5s GOP cuts idle IDR storms by 5x!
 	}
 
 	wantHEVC := strings.EqualFold(p.Config.Codec, "h265") || strings.EqualFold(p.Config.Codec, "hevc")
 	modeTag := "游戏极速"
 	rcTag := "CBR"
-	if isOffice {
+	if isRemote {
+		modeTag = "跨网省流"
+		rcTag = "VBR"
+	} else if isOffice {
 		modeTag = "办公节能"
 		rcTag = "VBR"
 	}
@@ -123,13 +130,19 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-bsf:v", "dump_extra",
 		)
 		if isOffice {
+			cq := "16"
+			aqStr := "10"
+			if isRemote {
+				cq = "22"
+				aqStr = "8"
+			}
 			args = append(args,
 				"-rc", "vbr",
-				"-cq", "16",
+				"-cq", cq,
 				"-b:v", "0",
 				"-maxrate", br,
 				"-bufsize", hwBufSize,
-				"-aq-strength", "10",
+				"-aq-strength", aqStr,
 			)
 		} else {
 			args = append(args,
@@ -173,7 +186,11 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			args = append(args, "-look_ahead", "0", "-max_dec_frame_buffering", "1")
 		}
 		if isOffice {
-			args = append(args, "-global_quality", "20", "-maxrate", br, "-bufsize", swBufSize)
+			q := "20"
+			if isRemote {
+				q = "25"
+			}
+			args = append(args, "-global_quality", q, "-maxrate", br, "-bufsize", swBufSize)
 		} else {
 			args = append(args, "-b:v", br, "-maxrate", br, "-bufsize", swBufSize)
 		}
@@ -221,6 +238,10 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		}
 	}
 
+	x264CRF := "21"
+	if isRemote {
+		x264CRF = "24"
+	}
 	// Hardened libx264 fallback: dump_extra + high profile + sliced-threads=0 + safe VBV buffer
 	// so software fallback NEVER triggers VBV underflow (QP=51 grey screen) or missing SPS/PPS!
 	x264Args := []string{
@@ -230,7 +251,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		"-profile:v", "high",
 		"-bf", "0",
 		"-refs", "1",
-		"-crf", "21",
+		"-crf", x264CRF,
 		"-maxrate", br,
 		"-bufsize", swBufSize,
 		"-g", gop,

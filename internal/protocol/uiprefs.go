@@ -47,7 +47,7 @@ func sanitizeUIPrefs(p *UIPrefs) {
 	default:
 		p.Accent = "blue"
 	}
-	if p.DefaultProfile != "game" {
+	if p.DefaultProfile != "game" && p.DefaultProfile != "remote" {
 		p.DefaultProfile = "office"
 	}
 }

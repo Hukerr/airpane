@@ -202,12 +202,41 @@ function normalizeHostAddrJS(raw) {
     if (!Number.isInteger(p) || p < 1 || p > 65535) return '';
     return a;
   }
+  const colonCount = (a.match(/:/g) || []).length;
+  if (colonCount > 1) {
+    // Raw unbracketed IPv6 address (e.g. "240e:3b4::5")
+    return `[${a}]:9477`;
+  }
+  if (colonCount === 0) return a + ':9477';
   const idx = a.lastIndexOf(':');
-  if (idx === -1) return a + ':9477';
   const host = a.slice(0, idx);
   const p = Number(a.slice(idx + 1));
   if (!host || !Number.isInteger(p) || p < 1 || p > 65535) return '';
   return `${host}:${p}`;
+}
+
+function classifyRemoteAddrJS(raw) {
+  const norm = normalizeHostAddrJS(raw).toLowerCase();
+  if (!norm) return { remote: false, label: '局域网' };
+  let host = norm.startsWith('[') ? norm.slice(1, norm.indexOf(']')) : norm.slice(0, norm.lastIndexOf(':'));
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return { remote: false, label: '本机' };
+  if (host.endsWith('.ts.net')) return { remote: true, label: 'Tailscale' };
+  if (host.includes(':')) {
+    if (host.startsWith('fd7a:115c:a1e0:')) return { remote: true, label: 'Tailscale' };
+    if (/^(fe80:|fc|fd)/i.test(host)) return { remote: true, label: 'IPv6 专网' };
+    return { remote: true, label: '公网 IPv6' };
+  }
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    const a = Number(m[1]), b = Number(m[2]);
+    if (a === 100 && b >= 64 && b <= 127) return { remote: true, label: '虚拟组网' };
+    if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) {
+      return { remote: false, label: '局域网' };
+    }
+    return { remote: true, label: '公网直连' };
+  }
+  if (host.endsWith('.local') || !host.includes('.')) return { remote: false, label: '局域网' };
+  return { remote: true, label: '域名直连' };
 }
 
 function hostBaseURL() {
@@ -536,10 +565,11 @@ function applyViewportStyle() {
 function updateProfileBtn() {
   const btn = $('btnProfileToggle');
   const lbl = $('profileToggleText');
-  const isOffice = state.profile !== 'game';
-  if (lbl) lbl.textContent = isOffice ? '办公省电' : '游戏极速';
-  btn.classList.toggle('active', isOffice);
-  btn.classList.toggle('game-on', !isOffice);
+  const isGame = state.profile === 'game';
+  const isRemote = state.profile === 'remote';
+  if (lbl) lbl.textContent = isGame ? '游戏极速' : (isRemote ? '跨网省流' : '办公省电');
+  btn.classList.toggle('active', !isGame);
+  btn.classList.toggle('game-on', isGame);
   $('selProfile').value = state.profile;
   if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
@@ -698,6 +728,7 @@ function hideConnOverlay() {
 function friendlyConnectError(err) {
   const raw = String((err && err.message) || err || '');
   const low = raw.toLowerCase();
+  const route = classifyRemoteAddrJS(state.hostAddr);
   if (err && err.needPin) {
     return {
       needPin: true,
@@ -708,13 +739,17 @@ function friendlyConnectError(err) {
   if (err && err.name === 'AbortError') {
     return {
       title: '连接被控端超时',
-      desc: `请求 ${state.hostAddr} 超过 12 秒无响应。请确认被控端已运行 AirPane，并在被控端「本机被控」点击「一键配置防火墙」。`,
+      desc: route.remote
+        ? `通过 ${route.label} 连接 ${state.hostAddr} 超时。请确认双方组网在线（或公网 IPv6 可达）且被控端已点击「一键配置防火墙」。`
+        : `请求 ${state.hostAddr} 超时无响应。请确认被控端已运行 AirPane，并在被控端「本机被控」点击「一键配置防火墙」。`,
     };
   }
   if (low.includes('failed to fetch') || low.includes('networkerror') || low.includes('load failed')) {
     return {
       title: '无法连接到被控端',
-      desc: `无法访问 ${state.hostAddr}。请核对两台电脑在同一局域网、被控端已运行且端口号一致，并在被控端点击「一键配置防火墙」。`,
+      desc: route.remote
+        ? `无法访问 ${state.hostAddr}（${route.label}）。请确认组网工具在线、被控端已运行 AirPane 并放行防火墙，且未拦截公网直连。`
+        : `无法访问 ${state.hostAddr}。请核对两台电脑网络互通、被控端已运行且端口号一致，并在被控端点击「一键配置防火墙」。`,
     };
   }
   return {
@@ -853,14 +888,18 @@ async function connect(isReconnect = false) {
     audioEl.srcObject = audioStream;
     audioEl.muted = state.muted;
 
+    const connRoute = classifyRemoteAddrJS(state.hostAddr);
+    const isRemoteLink = state.profile === 'remote' || connRoute.remote;
+
     pc.ontrack = (ev) => {
       if (myGen !== state.connGen || pc !== state.pc) return;
       if (ev.track.kind === 'video') {
         videoStream.addTrack(ev.track);
         if (ev.receiver) {
           try {
-            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0;
-            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 0;
+            // Keep 0ms zero-buffer on LAN; add a light 30ms anti-jitter cushion on Mesh VPN / IPv6 links!
+            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = isRemoteLink ? 0.03 : 0;
+            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = isRemoteLink ? 30 : 0;
           } catch (_) {}
         }
         videoEl.play().catch(() => {});
@@ -868,8 +907,8 @@ async function connect(isReconnect = false) {
         audioStream.addTrack(ev.track);
         if (ev.receiver) {
           try {
-            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0.01;
-            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 10;
+            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = isRemoteLink ? 0.04 : 0.01;
+            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = isRemoteLink ? 40 : 10;
           } catch (_) {}
         }
         audioEl.play().catch(() => {});
@@ -933,7 +972,7 @@ async function connect(isReconnect = false) {
 
     const sigAbort = new AbortController();
     state.sigAbort = sigAbort;
-    const sigTimeout = setTimeout(() => sigAbort.abort(), 12000);
+    const sigTimeout = setTimeout(() => sigAbort.abort(), isRemoteLink ? 16000 : 12000);
     let resp;
     try {
       resp = await fetch(hostBaseURL() + '/api/signal/offer', {
@@ -1025,14 +1064,16 @@ async function connect(isReconnect = false) {
           showConnOverlay(
             'error',
             '视频直连通道超时',
-            '信令握手已成功，但 10 秒内未能建立 WebRTC UDP 连接。请在被控端「本机被控」点击「一键配置防火墙」，确保专网与公网均已放行后重试。'
+            isRemoteLink
+              ? '信令握手已成功，但未能建立跨网 WebRTC UDP 通道。请确认被控端已点击「一键配置防火墙」放行公网/专网 UDP 9479，并检查两端组网状态。'
+              : '信令握手已成功，但 10 秒内未能建立 WebRTC UDP 连接。请在被控端「本机被控」点击「一键配置防火墙」，确保专网与公网均已放行后重试。'
           );
         } else if (!state.manualDisconnect) {
           try { pc.close(); } catch (_) {}
           if (state.pc === pc) state.pc = null;
           scheduleReconnect();
         }
-      }, 10000);
+      }, isRemoteLink ? 14000 : 10000);
     }
 
     renderMonitorBar();
@@ -1131,7 +1172,7 @@ function disconnect(showLauncher = true) {
   if (showLauncher) {
     $('stageView').classList.add('hidden');
     $('connectView').classList.remove('hidden');
-    if (window.clientSetTitle) window.clientSetTitle('AirPane 控制端 · 局域网极速远控');
+    if (window.clientSetTitle) window.clientSetTitle('AirPane 控制端 · 超低延迟远程桌面');
   }
 }
 
@@ -1518,8 +1559,9 @@ function syncStreamSelects() {
   const diagEl = $('hwDiagBox');
   if (diagEl) {
     const gpuLine = disp ? `${disp.adapter_name || '未知显卡'} · 坐标 (${disp.x}, ${disp.y})` : '--';
+    const rt = classifyRemoteAddrJS(state.hostAddr);
     diagEl.textContent = [
-      `被控端地址：${state.hostAddr || '--'}`,
+      `被控端地址：${state.hostAddr || '--'}（${rt.label}）`,
       `被控端硬件编码：${(caps && caps.backend_label) || '--'}（H.265 ${caps && caps.has_hevc ? '支持' : '不支持'}）`,
       `控制端浏览器 H.265 解码：${state.localHasH265 ? '支持' : '仅 H.264'}`,
       `当前激活屏幕：${disp ? disp.label : '--'}`,
@@ -1548,9 +1590,12 @@ function syncStreamSelects() {
 
   const selBr = $('selBitrate');
   const brOpts = [
-    [8000, '8 Mbps（省流量）'],
+    [3000, '3 Mbps（弱网省流）'],
+    [5000, '5 Mbps（跨网流畅）'],
+    [8000, '8 Mbps（跨网清晰推荐）'],
+    [12000, '12 Mbps（跨网高清）'],
     [16000, '16 Mbps（流畅清晰）'],
-    [25000, '25 Mbps（高清推荐）'],
+    [25000, '25 Mbps（局域网推荐）'],
     [40000, '40 Mbps（超清文字）'],
     [60000, '60 Mbps（4K 原画）'],
     [100000, '100 Mbps（局域网满速）'],
@@ -1560,7 +1605,7 @@ function syncStreamSelects() {
     const over = v > lim.maxBR;
     return `<option value="${v}" ${over ? 'disabled' : ''}>${txt}${over ? ' · 超出上限' : ''}</option>`;
   }).join('');
-  const bestBr = brOpts.map(x => x[0]).filter(v => v <= clampedBr).pop() || 8000;
+  const bestBr = brOpts.map(x => x[0]).filter(v => v <= clampedBr).pop() || 3000;
   selBr.value = String(bestBr);
 
   $('selProfile').value = state.profile;
@@ -2134,10 +2179,25 @@ async function init() {
     }
   });
   $('btnProfileToggle').addEventListener('click', () => {
-    state.profile = state.profile === 'office' ? 'game' : 'office';
+    const order = ['office', 'remote', 'game'];
+    const nextIdx = (order.indexOf(state.profile) + 1) % order.length;
+    state.profile = order[nextIdx];
+    const patch = { t: 'set_stream', pr: state.profile };
+    if (state.profile === 'remote' && state.bitrateKbps > 12000) {
+      state.bitrateKbps = 8000;
+      patch.br = 8000;
+    } else if (state.profile === 'office' && state.bitrateKbps < 16000 && !classifyRemoteAddrJS(state.hostAddr).remote) {
+      state.bitrateKbps = 25000;
+      patch.br = 25000;
+    }
     updateProfileBtn();
-    sendCtrl({ t: 'set_stream', pr: state.profile });
-    showToast(state.profile === 'office' ? '已切换：办公省电模式（静止零占用）' : '已切换：游戏极速模式（稳定高帧）');
+    sendCtrl(patch);
+    const tips = {
+      office: '已切换：办公省电模式（静止零占用）',
+      remote: '已切换：跨网省流模式（低带宽防卡顿）',
+      game: '已切换：游戏极速模式（稳定高帧）',
+    };
+    showToast(tips[state.profile] || '已切换画面模式');
   });
   $('btnGameMode').addEventListener('click', () => {
     if (state.viewOnly) {
@@ -2412,11 +2472,23 @@ async function init() {
       if (o.DisplayID > 0) state.displayId = o.DisplayID;
       if (o.AutoConn) {
         // CRITICAL: Always override host, PIN, MAC & stream defaults so stale standalone client.json never leaks into Hub sessions!
+        const rt = classifyRemoteAddrJS(o.HostAddr || '');
+        if (rt.remote && state.profile !== 'game') {
+          state.profile = 'remote';
+        }
         state.hostMAC = '';
         state.codec = 'auto';
-        state.maxHeight = 0;
         state.fps = 60;
-        state.bitrateKbps = state.profile === 'game' ? 40000 : 25000;
+        if (state.profile === 'remote') {
+          state.maxHeight = 1080;
+          state.bitrateKbps = 8000;
+        } else if (state.profile === 'game') {
+          state.maxHeight = 0;
+          state.bitrateKbps = 40000;
+        } else {
+          state.maxHeight = 0;
+          state.bitrateKbps = 25000;
+        }
         $('selInitCodec').value = state.codec;
         $('inputHost').value = o.HostAddr || '';
         $('inputPin').value = o.PIN || '';

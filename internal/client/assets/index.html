@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AirPane 控制端 · 局域网极速远控</title>
+  <title>AirPane 控制端 · 超低延迟远程桌面</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -22,8 +22,8 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span class="ver-pill">v0.3-beta</span></h1>
-            <p class="subtitle">局域网超低延迟远程桌面 · 零延迟本地光标 · 多屏直连</p>
+            <h1>AirPane <span class="ver-pill">v0.4-beta</span></h1>
+            <p class="subtitle">局域网 · 虚拟组网 · IPv6 超低延迟远程桌面 · 零延迟本地光标</p>
           </div>
         </div>
         <div class="head-actions">
@@ -50,8 +50,8 @@
 
       <div class="form-grid">
         <div class="field">
-          <label for="inputHost">被控端地址（IP:端口）</label>
-          <input id="inputHost" type="text" placeholder="例如 192.168.1.100:9477" />
+          <label for="inputHost">被控端地址（局域网 / 组网 / IPv6）</label>
+          <input id="inputHost" type="text" placeholder="192.168.1.100:9477、100.88.1.2 或 [240e::1]:9477" />
         </div>
         <div class="field">
           <label for="inputPin">连接 PIN 码</label>
@@ -73,9 +73,9 @@
           <span class="preset-title">高刷电竞模式</span>
           <span class="preset-desc">最高 120 帧 · 1080p 低延迟</span>
         </button>
-        <button class="preset-btn" data-profile="office" data-fps="60" data-br="50000" data-mh="0">
-          <span class="preset-title">极致原画修图</span>
-          <span class="preset-desc">高码率无损细节 · 适合设计</span>
+        <button class="preset-btn" data-profile="remote" data-fps="60" data-br="8000" data-mh="1080">
+          <span class="preset-title">异地跨网省流</span>
+          <span class="preset-desc">Tailscale / IPv6 推荐 · 8M 流畅</span>
         </button>
       </div>
 
@@ -169,7 +169,7 @@
             <span>多屏布局</span>
           </button>
 
-          <button id="btnProfileToggle" class="hud-btn has-label active" title="一键切换办公省电模式与游戏极速模式">
+          <button id="btnProfileToggle" class="hud-btn has-label active" title="一键切换办公省电 / 跨网省流 / 游戏极速模式">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
             </svg>
@@ -462,14 +462,16 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">使用模式</div>
-                <div class="setting-desc">办公模式在静止时近乎零占用；游戏模式锁定稳帧更顺滑</div>
+                <div class="setting-desc">办公模式静止零占用；跨网模式低带宽更稳；游戏模式锁定稳帧</div>
               </div>
               <div class="mini-seg" id="segProfile">
                 <button data-val="office" class="active">办公省电</button>
+                <button data-val="remote">跨网省流</button>
                 <button data-val="game">游戏极速</button>
               </div>
               <select id="selProfile" class="hidden">
                 <option value="office" selected>office</option>
+                <option value="remote">remote</option>
                 <option value="game">game</option>
               </select>
             </div>

@@ -34,6 +34,13 @@ function escHtml(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function formatHostPort(ip, port) {
+  const cleanIP = String(ip || '').trim().replace(/^\[|\]$/g, '');
+  const p = Number(port) || 9477;
+  if (!cleanIP) return '';
+  return cleanIP.includes(':') ? `[${cleanIP}]:${p}` : `${cleanIP}:${p}`;
+}
+
 function normAddr(raw) {
   let a = String(raw || '').trim()
     .replace(/：/g, ':')
@@ -42,8 +49,80 @@ function normAddr(raw) {
     .replace(/[/?#].*$/, '')
     .trim();
   if (!a || /[\s@\\]/.test(a)) return '';
-  if (!a.includes(':')) a += ':9477';
-  return a.toLowerCase();
+  if (a.startsWith('[')) {
+    const closeIdx = a.indexOf(']');
+    if (closeIdx <= 1) return '';
+    if (closeIdx === a.length - 1) return (a + ':9477').toLowerCase();
+    if (a[closeIdx + 1] !== ':') return '';
+    const p = Number(a.slice(closeIdx + 2));
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return '';
+    return a.toLowerCase();
+  }
+  const colonCount = (a.match(/:/g) || []).length;
+  if (colonCount > 1) {
+    // Raw unbracketed IPv6 address (e.g. "240e:3b4::5")
+    return `[${a}]:9477`.toLowerCase();
+  }
+  if (colonCount === 0) {
+    return (a + ':9477').toLowerCase();
+  }
+  const idx = a.lastIndexOf(':');
+  const host = a.slice(0, idx);
+  const p = Number(a.slice(idx + 1));
+  if (!host || !Number.isInteger(p) || p < 1 || p > 65535) return '';
+  return `${host}:${p}`.toLowerCase();
+}
+
+function classifyAddrJS(raw) {
+  const norm = normAddr(raw);
+  if (!norm) return { kind: 'lan', label: '局域网', remote: false };
+  let host = norm;
+  if (host.startsWith('[')) {
+    host = host.slice(1, host.indexOf(']'));
+  } else {
+    host = host.slice(0, host.lastIndexOf(':'));
+  }
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+    return { kind: 'lan', label: '本机', remote: false };
+  }
+  if (host.endsWith('.ts.net')) {
+    return { kind: 'tailscale', label: 'Tailscale', remote: true };
+  }
+  if (host.includes(':')) {
+    if (host.startsWith('fd7a:115c:a1e0:')) return { kind: 'tailscale', label: 'Tailscale', remote: true };
+    if (/^(fe80:|fc|fd)/i.test(host)) return { kind: 'vpn', label: 'IPv6 专网', remote: true };
+    return { kind: 'ipv6', label: '公网 IPv6', remote: true };
+  }
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    const a = Number(m[1]), b = Number(m[2]);
+    if (a === 100 && b >= 64 && b <= 127) return { kind: 'tailscale', label: '虚拟组网', remote: true };
+    if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) {
+      return { kind: 'lan', label: '局域网', remote: false };
+    }
+    return { kind: 'wan', label: '公网直连', remote: true };
+  }
+  if (host.endsWith('.local') || !host.includes('.')) {
+    return { kind: 'lan', label: '局域网', remote: false };
+  }
+  return { kind: 'wan', label: '域名直连', remote: true };
+}
+
+function getRouteInfo(dev, probe) {
+  if (probe && probe.network_kind) {
+    const k = probe.network_kind;
+    return { kind: k, label: probe.network_label || classifyAddrJS(probe.active_addr || (dev && dev.addr)).label, remote: k !== 'lan' };
+  }
+  if (dev && dev.networkKind) {
+    return { kind: dev.networkKind, label: dev.networkLabel || classifyAddrJS(dev.addr).label, remote: dev.networkKind !== 'lan' };
+  }
+  const eps = (dev && dev.endpoints) || [];
+  const active = normAddr((probe && probe.active_addr) || (dev && dev.addr) || '');
+  const matched = eps.find((ep) => normAddr(ep.addr) === active);
+  if (matched && matched.kind) {
+    return { kind: matched.kind, label: matched.label || classifyAddrJS(active).label, remote: matched.kind !== 'lan' };
+  }
+  return classifyAddrJS(active);
 }
 
 function showToast(msg) {
@@ -113,20 +192,21 @@ function applyAccent(accent, persist = true) {
 }
 
 function applyDefaultProfile(prof, persist = true) {
-  app.defaultProfile = prof === 'game' ? 'game' : 'office';
+  app.defaultProfile = (prof === 'game' || prof === 'remote') ? prof : 'office';
   document.querySelectorAll('#profileSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.profile === app.defaultProfile));
   if (persist) savePrefs({ defaultProfile: app.defaultProfile });
 }
 
-// Merge saved devices + live UDP LAN discoveries + HTTP probe cache
+// Merge saved devices + live LAN/Mesh discoveries + HTTP probe cache
 function rebuildMergedDevices(liveList) {
   if (liveList) {
     app.liveByKey.clear();
     liveList.forEach((h) => {
-      const addr = `${h.ip}:${h.port}`;
+      const addr = formatHostPort(h.ip, h.port);
+      if (!addr) return;
       if (h.mac) app.liveByKey.set('mac:' + h.mac.toLowerCase(), h);
       if (h.hostname) app.liveByKey.set('host:' + h.hostname.toLowerCase(), h);
-      app.liveByKey.set('addr:' + addr.toLowerCase(), h);
+      app.liveByKey.set('addr:' + normAddr(addr), h);
     });
   }
 
@@ -134,23 +214,41 @@ function rebuildMergedDevices(liveList) {
   const out = [];
 
   for (const s of app.savedDevices) {
-    const live = (s.mac && app.liveByKey.get('mac:' + s.mac.toLowerCase())) ||
+    let live = (s.mac && app.liveByKey.get('mac:' + s.mac.toLowerCase())) ||
       (s.hostname && app.liveByKey.get('host:' + s.hostname.toLowerCase())) ||
       (s.addr && app.liveByKey.get('addr:' + normAddr(s.addr))) || null;
+    if (!live && Array.isArray(s.endpoints)) {
+      for (const ep of s.endpoints) {
+        const hit = app.liveByKey.get('addr:' + normAddr(ep.addr));
+        if (hit) {
+          live = hit;
+          break;
+        }
+      }
+    }
     if (live) {
-      usedLive.add(normAddr(`${live.ip}:${live.port}`));
+      usedLive.add(normAddr(formatHostPort(live.ip, live.port)));
     }
     const probe = app.probeCache.get(s.id);
     // Trust verified HTTP probe result whenever present so NAT-isolated / firewalled hosts never fake "online"
     const isOnline = probe ? !!probe.online : !!live;
-    const useLiveAddr = live && (!probe || probe.online || probe.error_code === 'nat_isolated');
+    const liveAddr = live ? formatHostPort(live.ip, live.port) : '';
+    const useProbeAddr = probe && probe.online && probe.active_addr;
+    const useLiveAddr = liveAddr && (!probe || probe.online || probe.error_code === 'nat_isolated');
+    const resolvedAddr = useProbeAddr ? probe.active_addr : (useLiveAddr ? liveAddr : s.addr);
+    const eps = (probe && probe.info && Array.isArray(probe.info.endpoints) && probe.info.endpoints.length)
+      ? probe.info.endpoints
+      : (s.endpoints || []);
     out.push({
       id: s.id,
       saved: true,
       online: isOnline,
       alias: s.alias || (live && live.hostname) || (probe && probe.hostname) || s.hostname || s.addr,
       hostname: (live && live.hostname) || (probe && probe.hostname) || s.hostname || '',
-      addr: useLiveAddr ? `${live.ip}:${live.port}` : s.addr,
+      addr: resolvedAddr,
+      endpoints: eps,
+      networkKind: (probe && probe.network_kind) || (live && live.network_kind) || '',
+      networkLabel: (probe && probe.network_label) || (live && live.network_label) || '',
       pin: s.pin || '',
       mac: (live && live.mac) || s.mac || '',
       favorite: !!s.favorite,
@@ -163,9 +261,9 @@ function rebuildMergedDevices(liveList) {
 
   const seenAddr = new Set();
   for (const h of app.liveByKey.values()) {
-    const addr = `${h.ip}:${h.port}`;
+    const addr = formatHostPort(h.ip, h.port);
     const nAddr = normAddr(addr);
-    if (usedLive.has(nAddr) || seenAddr.has(nAddr)) continue;
+    if (!nAddr || usedLive.has(nAddr) || seenAddr.has(nAddr)) continue;
     seenAddr.add(nAddr);
     const id = h.mac ? ('mac:' + h.mac.toLowerCase()) : (h.hostname ? ('host:' + h.hostname.toLowerCase()) : ('addr:' + nAddr));
     const probe = app.probeCache.get(id);
@@ -175,7 +273,10 @@ function rebuildMergedDevices(liveList) {
       online: probe ? !!probe.online : true,
       alias: h.hostname || addr,
       hostname: h.hostname || '',
-      addr,
+      addr: (probe && probe.online && probe.active_addr) || addr,
+      endpoints: (probe && probe.info && probe.info.endpoints) || [],
+      networkKind: (probe && probe.network_kind) || h.network_kind || '',
+      networkLabel: (probe && probe.network_label) || h.network_label || '',
       pin: '',
       mac: h.mac || '',
       favorite: false,
@@ -204,8 +305,12 @@ function getSelectedDevice() {
 
 function getOutgoingForDevice(dev) {
   if (!dev) return [];
-  const target = normAddr(dev.addr);
-  return (app.outgoing || []).filter((s) => normAddr(s.addr) === target);
+  const targets = new Set([normAddr(dev.addr)]);
+  (dev.endpoints || []).forEach((ep) => {
+    const n = normAddr(ep.addr);
+    if (n) targets.add(n);
+  });
+  return (app.outgoing || []).filter((s) => targets.has(normAddr(s.addr)));
 }
 
 // Single source of truth for device reachability shared by Sidebar and Main Stage (never contradicts!)
@@ -216,7 +321,7 @@ function getDeviceState(dev) {
   if (outgoing.length > 0) return { key: 'controlling', online: true, probe, outgoing };
   if (probe) {
     if (probe.online) return { key: 'online', online: true, probe, outgoing };
-    if (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked') {
+    if (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked' || probe.error_code === 'policy_blocked') {
       return { key: 'warn', online: false, probe, outgoing };
     }
     return { key: 'offline', online: false, probe, outgoing };
@@ -247,8 +352,9 @@ function renderSidebarDevices(force = false) {
   const list = $('deviceList');
   const sig = JSON.stringify(app.mergedDevices.map((d) => {
     const st = getDeviceState(d);
+    const rt = getRouteInfo(d, st.probe);
     return [
-      d.id, d.alias, st.key, (st.probe && st.probe.error_code) || '', d.favorite, d.displayCount,
+      d.id, d.alias, st.key, (st.probe && st.probe.error_code) || '', rt.label, d.favorite, d.displayCount,
       app.view === 'device' && d.id === app.selectedId,
       st.outgoing.length,
       (st.probe && st.probe.online && typeof st.probe.rtt_ms === 'number') ? st.probe.rtt_ms : -1,
@@ -271,13 +377,16 @@ function renderSidebarDevices(force = false) {
     const probe = st.probe;
     const rtt = probe && probe.online && typeof probe.rtt_ms === 'number' ? ` · ${probe.rtt_ms}ms` : '';
     const multi = d.displayCount > 1 ? ` · ${d.displayCount}屏` : '';
+    const route = getRouteInfo(d, probe);
     let sub;
     if (st.key === 'controlling') {
-      sub = '正在控制';
+      sub = route.remote ? `正在控制 · ${route.label}` : '正在控制';
     } else if (st.key === 'online') {
-      sub = `在线${rtt}${multi}`;
+      sub = route.remote ? `${route.label}${rtt}${multi}` : `在线${rtt}${multi}`;
     } else if (st.key === 'warn') {
-      sub = (probe && probe.error_code === 'nat_isolated') ? '跨网段 · NAT 隔离' : '端口受阻 · 查防火墙';
+      if (probe && probe.error_code === 'nat_isolated') sub = '跨网段 · NAT 隔离';
+      else if (probe && probe.error_code === 'policy_blocked') sub = '接入受限 · 查被控端';
+      else sub = '端口受阻 · 查防火墙';
     } else {
       sub = d.mac ? '离线 · 可唤醒' : '离线';
     }
@@ -327,8 +436,10 @@ function renderDeviceStage() {
   const st = getDeviceState(dev);
   const { key: stateKey, online: isOnline, probe, outgoing } = st;
   const info = probe && probe.info;
+  const route = getRouteInfo(dev, probe);
   const isNAT = !!(probe && probe.error_code === 'nat_isolated');
   const isFirewall = !!(probe && probe.error_code === 'firewall_blocked');
+  const isPolicyBlocked = !!(probe && probe.error_code === 'policy_blocked');
 
   // Crafted Header with crisp status pill & zero redundant IP duplication
   $('devTitle').textContent = dev.alias;
@@ -337,7 +448,9 @@ function renderDeviceStage() {
   if ($('devStatusText')) {
     $('devStatusText').textContent = stateKey === 'controlling'
       ? '控制中'
-      : (stateKey === 'online' ? '在线' : (stateKey === 'warn' ? (isNAT ? '跨网段隔离' : '端口受阻') : '离线'));
+      : (stateKey === 'online'
+        ? (route.remote ? `${route.label} 在线` : '在线')
+        : (stateKey === 'warn' ? (isNAT ? '跨网段隔离' : (isPolicyBlocked ? '接入受限' : '端口受阻')) : '离线'));
   }
 
   const subParts = [];
@@ -351,8 +464,11 @@ function renderDeviceStage() {
     if (primary && primary.width > 0) subParts.push(`${primary.width}×${primary.height}`);
   }
   if (info && info.privacy_active) subParts.push('隐私屏保护中');
+  if (Array.isArray(dev.endpoints) && dev.endpoints.length > 1) {
+    subParts.push(`${dev.endpoints.length} 条路径自动切换`);
+  }
   if (!subParts.length) {
-    subParts.push(isOnline ? '局域网直连已就绪' : (dev.mac ? `已记录网卡 ${dev.mac} · 支持局域网唤醒` : '未配置备注名称 · 可点右上角编辑'));
+    subParts.push(isOnline ? `${route.label}直连已就绪` : (dev.mac ? `已记录网卡 ${dev.mac} · 支持局域网唤醒` : '未配置备注名称 · 可点右上角编辑'));
   }
   $('devSubtitle').textContent = subParts.join(' · ');
 
@@ -375,11 +491,12 @@ function renderDeviceStage() {
       $('heroSpecText').textContent = outgoing.length > 1 ? `已连接 · ${outgoing.length} 个窗口` : `正在控制 · 屏 #${outgoing[0].display_id}`;
     } else if (isOnline) {
       const rttTxt = probe && typeof probe.rtt_ms === 'number' ? ` · ${probe.rtt_ms}ms` : '';
+      const netTag = route.remote ? route.label : '局域网在线';
       $('heroSpecText').textContent = (info && info.allow_preview && heroCard && heroCard.classList.contains('has-thumb'))
-        ? `实时预览${rttTxt}`
-        : `局域网在线${rttTxt}`;
+        ? `实时预览${route.remote ? ' · ' + route.label : ''}${rttTxt}`
+        : `${netTag}${rttTxt}`;
     } else if (stateKey === 'warn') {
-      $('heroSpecText').textContent = isNAT ? '跨网段 · NAT 隔离' : '已发现 · 端口受阻';
+      $('heroSpecText').textContent = isNAT ? '跨网段 · NAT 隔离' : (isPolicyBlocked ? '公网接入受限' : '已发现 · 端口受阻');
     } else {
       $('heroSpecText').textContent = dev.mac ? '离线 · 支持唤醒' : '离线待机';
     }
@@ -398,8 +515,10 @@ function renderDeviceStage() {
     btnDisconnect.classList.add('hidden');
     $('heroCtaLabel').textContent = '重新检测';
     $('heroSubHint').textContent = isNAT
-      ? '已发现该设备，但位于二级路由不同网段（见下方排查建议）'
-      : '已收到局域网信号，请在被控端点击「一键配置防火墙」后重试';
+      ? '已发现该设备，但位于二级路由不同网段（可改路由模式或装 Tailscale/EasyTier）'
+      : (isPolicyBlocked
+        ? '被控端限制了公网直连，请改用虚拟组网地址或在被控端关闭限制'
+        : '已收到局域网信号，请在被控端点击「一键配置防火墙」后重试');
   } else if (!isOnline) {
     img.classList.add('hidden');
     heroCard?.classList.remove('has-thumb');
@@ -414,7 +533,10 @@ function renderDeviceStage() {
       heroCard?.classList.remove('has-thumb');
       $('heroSubHint').textContent = '被控端已关闭桌面预览 · 可直接连入';
     } else {
-      $('heroSubHint').textContent = app.defaultProfile === 'game' ? '游戏高刷模式 · 0ms 本地光标' : '办公超清模式 · 0ms 本地光标';
+      const effectiveProf = (route.remote && app.defaultProfile === 'office') ? 'remote' : app.defaultProfile;
+      $('heroSubHint').textContent = effectiveProf === 'game'
+        ? '游戏高刷模式 · 0ms 本地光标'
+        : (effectiveProf === 'remote' ? `跨网省流模式（${route.label}）· H.265 自适应` : '办公超清模式 · 0ms 本地光标');
     }
   }
 
@@ -440,7 +562,7 @@ function renderDeviceStage() {
     if ($('inlineDiagTitle')) {
       $('inlineDiagTitle').textContent = isNAT
         ? '检测到跨网段 / 二级路由 NAT 隔离'
-        : (isFirewall ? '目标端口被防火墙拦截' : '无法连接目标设备');
+        : (isPolicyBlocked ? '被控端拒绝公网直连' : (isFirewall ? '目标端口被防火墙拦截' : '无法连接目标设备'));
     }
     $('inlineDiagText').textContent = probe.error_hint;
   }
@@ -508,11 +630,20 @@ async function probeSelectedDevice(forceThumb = false) {
   const dev = getSelectedDevice();
   if (!dev) return null;
   try {
-    const res = await apiPost('/api/hub/probe', { addr: dev.addr, pin: dev.pin });
+    const res = await apiPost('/api/hub/probe', {
+      device_id: dev.saved ? dev.id : '',
+      addr: dev.addr,
+      pin: dev.pin,
+    });
     res._ts = Date.now();
     app.probeCache.set(dev.id, res);
+    if (res.online && res.active_addr && normAddr(res.active_addr) !== normAddr(dev.addr)) {
+      dev.addr = res.active_addr;
+      rebuildMergedDevices(null);
+    }
+    const targetDev = getSelectedDevice() || dev;
     if (res.auth_ok && res.info && res.info.allow_preview) {
-      loadHeroThumbnail(dev, forceThumb);
+      loadHeroThumbnail(targetDev, forceThumb);
     } else {
       const img = $('heroThumbImg');
       if (img && getSelectedDevice() && getSelectedDevice().id === dev.id) {
@@ -595,8 +726,9 @@ async function triggerDeviceAction(action) {
   }
 
   if (action.type === 'files') {
+    const targetAddr = (probe && probe.online && probe.active_addr) || dev.addr;
     const r = await apiPost('/api/hub/launch-files', {
-      addr: dev.addr, pin: dev.pin, alias: dev.alias, dir: action.dir || 'desktop',
+      addr: targetAddr, pin: dev.pin, alias: dev.alias, dir: action.dir || 'desktop',
     });
     if (!r.ok) showToast('打开文件传输失败：' + (r.error || ''));
     else showToast(r.reused ? '已切回文件传输窗口' : `已打开 ${dev.alias} 文件传输`);
@@ -604,14 +736,20 @@ async function triggerDeviceAction(action) {
   }
 
   if (action.type === 'session') {
+    const targetAddr = (probe && probe.online && probe.active_addr) || dev.addr;
+    const rt = getRouteInfo(dev, probe);
+    let launchProf = action.profile || app.defaultProfile;
+    if (rt.remote && launchProf === 'office' && !action.explicitProfile) {
+      launchProf = 'remote';
+    }
     const r = await apiPost('/api/hub/launch-session', {
-      addr: dev.addr,
+      addr: targetAddr,
       pin: dev.pin,
       alias: dev.alias,
       hostname: dev.hostname,
       mac: dev.mac,
       display_id: action.displayId || 1,
-      profile: action.profile || app.defaultProfile,
+      profile: launchProf,
       view_only: !!action.viewOnly,
       privacy_screen: !!action.privacyScreen,
       popout: !!action.popout,
@@ -690,6 +828,33 @@ function openEditModal(dev) {
   $('editPin').value = dev.pin || '';
   $('editAddr').value = dev.addr || '';
   $('editErr').classList.add('hidden');
+
+  const altWrap = $('editAltAddrsWrap');
+  const altBox = $('editAltAddrs');
+  const eps = Array.isArray(dev.endpoints) ? dev.endpoints : [];
+  if (altWrap && altBox) {
+    if (eps.length > 1) {
+      altWrap.classList.remove('hidden');
+      const curNorm = normAddr(dev.addr);
+      altBox.innerHTML = eps.map((ep) => {
+        const active = normAddr(ep.addr) === curNorm;
+        return `<button type="button" class="route-pill ${active ? 'active' : ''}" data-ep-addr="${escHtml(ep.addr)}" title="${escHtml(ep.addr)}">
+          <span>${escHtml(ep.label || ep.kind || '地址')}</span>
+          <span class="rp-addr">${escHtml(ep.addr)}</span>
+        </button>`;
+      }).join('');
+      altBox.querySelectorAll('.route-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          $('editAddr').value = btn.dataset.epAddr;
+          altBox.querySelectorAll('.route-pill').forEach((x) => x.classList.toggle('active', x === btn));
+        });
+      });
+    } else {
+      altWrap.classList.add('hidden');
+      altBox.innerHTML = '';
+    }
+  }
+
   $('editModal').classList.remove('hidden');
   setTimeout(() => $('editAlias').focus(), 40);
 }
@@ -705,7 +870,7 @@ async function saveEditModal() {
   errEl.classList.add('hidden');
 
   if (!addr) {
-    errEl.textContent = '请输入有效的局域网地址';
+    errEl.textContent = '请输入有效的连接地址（IPv4、虚拟组网 IP、IPv6 或域名）';
     errEl.classList.remove('hidden');
     return;
   }
@@ -716,7 +881,7 @@ async function saveEditModal() {
   try {
     let probe = null;
     if (pin) {
-      probe = await apiPost('/api/hub/probe', { addr, pin });
+      probe = await apiPost('/api/hub/probe', { addr, pin, exact: true });
       if (probe.online && probe.need_pin) {
         errEl.textContent = probe.error_hint || 'PIN 码验证失败，请核对被控端 6 位连接 PIN';
         errEl.classList.remove('hidden');
@@ -791,11 +956,11 @@ async function runQuickProbe() {
   const addr = normAddr($('qcAddr').value.trim());
   const pin = $('qcPin').value.trim();
   if (!addr) {
-    setQcStatus('err', '请输入被控端局域网 IP 地址（例如 192.168.1.100:9477）');
+    setQcStatus('err', '请输入有效的被控端地址（例如 192.168.1.100:9477、100.88.1.2 或 [240e::1]:9477）');
     return null;
   }
   setQcStatus('', `正在检测 ${addr} 连通性...`);
-  const probe = await apiPost('/api/hub/probe', { addr, pin });
+  const probe = await apiPost('/api/hub/probe', { addr, pin, exact: true });
   if (!probe.online) {
     setQcStatus('err', probe.error_hint || `无法连接到 ${addr}`);
     return probe;
@@ -854,6 +1019,11 @@ async function runQuickLaunch(kind) {
       return;
     }
 
+    const quickRoute = classifyAddrJS(addr);
+    let quickProf = app.qcMode === 'game' ? 'game' : (app.qcMode === 'remote' ? 'remote' : 'office');
+    if (quickRoute.remote && quickProf === 'office' && app.qcMode !== 'view') {
+      quickProf = 'remote';
+    }
     const r = await apiPost('/api/hub/launch-session', {
       addr,
       pin,
@@ -861,7 +1031,7 @@ async function runQuickLaunch(kind) {
       hostname: info.hostname || '',
       mac: info.mac || '',
       display_id: 1,
-      profile: app.qcMode === 'game' ? 'game' : 'office',
+      profile: quickProf,
       view_only: app.qcMode === 'view',
       save_device: true,
     });
@@ -901,7 +1071,67 @@ function renderHostViews() {
   const otherIps = (h.lan_ips || []).filter((ip) => ip !== h.lan_ip);
   $('tpExtraIps').textContent = otherIps.length
     ? `本机其他局域网 IP：${otherIps.map((ip) => `${ip}:${h.port}`).join(' · ')}`
-    : '其他电脑通过此地址连接本机';
+    : '同局域网电脑通过此地址直连本机';
+
+  // Render Mesh VPN (Tailscale / EasyTier / ZeroTier / WireGuard) & Public IPv6 endpoints
+  const remoteBox = $('tpRemoteAddrsBox');
+  if (remoteBox) {
+    const remoteEps = (h.endpoints || []).filter((ep) => ep.kind !== 'lan');
+    const sig = JSON.stringify(remoteEps.map((e) => [e.kind, e.label, e.addr, e.encrypted])) + '|' + (h.pin || '');
+    if (remoteBox.dataset.sig !== sig) {
+      remoteBox.dataset.sig = sig;
+      if (remoteEps.length === 0) {
+        remoteBox.innerHTML = `<div class="set-row">
+          <div class="set-info">
+            <div class="set-title">异地 / 跨网直连地址</div>
+            <div class="set-desc">未检测到 Tailscale / EasyTier / ZeroTier 或公网 IPv6（安装组网工具后自动识别）</div>
+          </div>
+          <div class="set-ctrl">
+            <button id="btnTpRedetectNet" class="btn btn-secondary xs">重新检测</button>
+          </div>
+        </div>`;
+        $('btnTpRedetectNet')?.addEventListener('click', async () => {
+          await refreshState(true);
+          showToast('已重新扫描本机虚拟组网与 IPv6 地址');
+        });
+      } else {
+        remoteBox.innerHTML = remoteEps.map((ep, idx) => {
+          const badgeCls = ep.encrypted ? 'enc' : 'pub';
+          const badgeTxt = ep.encrypted ? '加密隧道' : '公网直连';
+          const desc = ep.encrypted
+            ? `${ep.interface ? ep.interface + ' · ' : ''}异地 / 跨网加密直连`
+            : `${ep.interface ? ep.interface + ' · ' : ''}宽带公网直连（请确保已设 PIN 并放行防火墙）`;
+          return `<div class="set-row">
+            <div class="set-info">
+              <div class="set-title">${escHtml(ep.label || ep.kind)}<span class="net-badge ${badgeCls}">${badgeTxt}</span></div>
+              <div class="set-desc">${escHtml(desc)}</div>
+            </div>
+            <div class="set-ctrl">
+              <span class="addr-val compact" title="${escHtml(ep.addr)}">${escHtml(ep.addr)}</span>
+              <button class="btn btn-secondary xs" data-copy-ep="${idx}">复制</button>
+              <button class="btn btn-secondary xs" data-copy-ep-pin="${idx}">复制+PIN</button>
+            </div>
+          </div>`;
+        }).join('');
+        remoteBox.querySelectorAll('[data-copy-ep]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const ep = remoteEps[Number(btn.dataset.copyEp)];
+            if (!ep) return;
+            window.hubCopyText && window.hubCopyText(ep.addr);
+            showToast(`已复制 ${ep.label} 地址`);
+          });
+        });
+        remoteBox.querySelectorAll('[data-copy-ep-pin]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const ep = remoteEps[Number(btn.dataset.copyEpPin)];
+            if (!ep) return;
+            window.hubCopyText && window.hubCopyText(`${ep.addr}  PIN:${h.pin || ''}`);
+            showToast(`已复制 ${ep.label} 地址与 PIN（可在对方直接粘贴）`);
+          });
+        });
+      }
+    }
+  }
 
   // Port conflict banner (crucial for diagnosing port jumps like 49307!)
   const portAlert = $('tpPortAlert');
@@ -922,6 +1152,7 @@ function renderHostViews() {
   $('swAllowPreview').checked = !!h.allow_preview;
   $('swAutoPrivacy').checked = !!h.auto_privacy_screen;
   $('swAudio').checked = !!h.audio_enabled;
+  if ($('swLanAndVpnOnly')) $('swLanAndVpnOnly').checked = !!h.lan_and_vpn_only;
   $('swElevatedTask').checked = !!h.elevated_task;
   $('swPreventSleep').checked = !!h.prevent_sleep;
 
@@ -956,6 +1187,7 @@ async function saveHostConfig(extraMsg) {
     allow_preview: $('swAllowPreview').checked,
     auto_privacy_screen: $('swAutoPrivacy').checked,
     audio_enabled: $('swAudio').checked,
+    lan_and_vpn_only: $('swLanAndVpnOnly') ? $('swLanAndVpnOnly').checked : false,
     prevent_sleep: $('swPreventSleep').checked,
     receive_dir: app.hostSnap ? app.hostSnap.receive_dir : '',
   });
@@ -1317,8 +1549,8 @@ function bindEvents() {
     }
   });
 
-  ['swAllowControl', 'swAllowPreview', 'swAutoPrivacy', 'swAudio', 'swPreventSleep'].forEach((id) => {
-    $(id).addEventListener('change', () => saveHostConfig('设置已生效'));
+  ['swAllowControl', 'swAllowPreview', 'swAutoPrivacy', 'swAudio', 'swLanAndVpnOnly', 'swPreventSleep'].forEach((id) => {
+    $(id)?.addEventListener('change', () => saveHostConfig('设置已生效'));
   });
   $('swElevatedTask').addEventListener('change', async (e) => {
     const want = e.target.checked;

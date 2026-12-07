@@ -1,17 +1,17 @@
 # AirPane
 
 <p align="center">
-  <strong>单文件一体化局域网超低延迟远程桌面 · Apple 液态玻璃桌面应用 · 纯 Go 零依赖</strong>
+  <strong>单文件一体化局域网 &amp; 跨网超低延迟远程桌面 · 纯 Go 零依赖 · 支持虚拟组网与公网 IPv6</strong>
 </p>
 
 <p align="center">
-  <img alt="Status" src="https://img.shields.io/badge/status-Active%20WIP%20(v0.2--beta)-0A84FF?style=flat-square" />
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.4.0--beta-0A84FF?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" />
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26%20(Pure%20Go%20%2F%20CGO__ENABLED%3D0)-00ADD8?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" />
 </p>
 
-> **开发状态说明（Active WIP）**：AirPane 目前处于积极开源迭代阶段（`v0.2-beta`）。现已从早期的双 exe 全面演进为 **单一融合应用 `AirPane.exe`**，集设备工作台、24/7 轻量化被控常驻、被控端硬件级免采集隐私屏、多屏直达、双栏全速文件传输与 Apple 液态玻璃客制化体验于一体。
+> **开发状态说明（v0.4.0-beta）**：AirPane 已演进为 **单一融合应用 `AirPane.exe`**，支持 **同局域网超低延迟直连** 及 **零服务器异地/跨网直连**（深度整合 Tailscale / EasyTier / ZeroTier / WireGuard 虚拟组网与 IPv4/IPv6 双栈），集设备工作台、24/7 轻量化被控常驻、被控端硬件级免采集隐私屏、多屏直达与双栏全速文件传输于一体。
 
 ---
 
@@ -31,7 +31,11 @@
 4. **纯 Go 流式双栏高速文件传输**
    - 左栏 **本机** ↔ 右栏 **远端被控**（Apple Finder 风格双栏布局），支持此电脑磁盘/桌面/下载/文档快跳、新建文件夹、实时筛选、多选文件与**整个文件夹递归传输**。
    - 传输完全由 Go 后端直接磁盘 ↔ HTTP 512KB 流式读写，不经过浏览器内存，**多 GB 大文件也能跑满 2.5G 局域网带宽，零中转、零会员限速**。
-5. **超低延迟端到端串流架构**
+5. **零服务器异地 / 跨网直连（虚拟组网 + IPv4/IPv6 双栈）**
+   - **虚拟组网深度整合**：自动识别本机 Tailscale / EasyTier / ZeroTier / WireGuard / OpenVPN 隧道地址与宽带公网 IPv6，在「本机被控」一键复制；自动发现同账号下在线的 **Tailscale / EasyTier / ZeroTier** Windows 节点并直接显示在侧边栏。
+   - **多路径自动切换**：连过一次的设备会自动记住其局域网 + 组网 + IPv6 地址；在家自动走局域网满速，出门或跨路由器自动无缝切到虚拟组网/IPv6，无需手动改 IP。
+   - **跨网省流与安全加固**：跨网连接自动切入「跨网省流」模式（H.265 优先、8 Mbps 低带宽自适应、30ms 防抖缓冲）；内置 IPv6 `/64` 防爆破限速、公网空 PIN 强拦截以及一键「仅限局域网与虚拟组网接入」开关。
+6. **超低延迟端到端串流架构**
    - **全显卡真实硬件自检 + 物理限幅**：启动并发实测 `NVIDIA NVENC → Intel QuickSync → AMD AMF → MediaFoundation → libx264`，按屏幕物理刷新率与编码器能力动态限幅，杜绝超限灰屏。
    - 音视频独立 `MediaStream` 解耦 + WebRTC `playout-delay (0,0)` + `DPB = 1` 零重排 + 默认 **0ms 本地硬件光标与指针形态同步**。
    - 支持 **观看模式**（只看不控防误触，灵动岛随时切换操控）、**自由拖拽透明自定义性能悬浮窗**、3 套主题与 5 套苹果强调色。

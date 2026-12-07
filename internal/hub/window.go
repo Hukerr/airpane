@@ -79,7 +79,7 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
-			Title:  "AirPane · 局域网超低延迟远程桌面",
+			Title:  "AirPane · 超低延迟远程桌面",
 			Width:  980,
 			Height: 640,
 			Center: true,
