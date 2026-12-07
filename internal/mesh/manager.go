@@ -26,6 +26,7 @@ import (
 
 	"airpane/internal/discovery"
 	"airpane/internal/protocol"
+	"airpane/internal/updater"
 	"airpane/internal/winapi"
 )
 
@@ -37,8 +38,12 @@ type Manager struct {
 	installDir string
 	runDir     string
 	cfgPath    string
-	latestURL  string
-	listURL    string
+	latestURL    string
+	listURL      string
+	latestWebURL string
+	atomURL      string
+	expandedBase string
+	webBase      string
 
 	metaCli  *http.Client
 	dlCli    *http.Client
@@ -109,8 +114,12 @@ func NewManager(baseDir string, childJob *winapi.ProcessJob, onChange func()) *M
 		installDir: installDir,
 		runDir:     runDir,
 		cfgPath:    cfgPath,
-		latestURL:  EasyTierLatestAPI,
-		listURL:    EasyTierRelListAPI,
+		latestURL:    EasyTierLatestAPI,
+		listURL:      EasyTierRelListAPI,
+		latestWebURL: EasyTierLatestWeb,
+		atomURL:      EasyTierRelAtom,
+		expandedBase: EasyTierExpandedBase,
+		webBase:      updater.GitHubWebBase,
 		metaCli:    &http.Client{Timeout: 12 * time.Second, Transport: netTr},
 		dlCli:      &http.Client{Timeout: 0, Transport: netTr},
 		childJob:   childJob,
@@ -330,8 +339,8 @@ func (m *Manager) fetchLatestRelease(ctx context.Context) (ghRelease, ghAsset, e
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-			return ghRelease{}, ghAsset{}, fmt.Errorf("GitHub API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			return ghRelease{}, ghAsset{}, updater.NewGitHubAPIError(resp.StatusCode, resp.Header, body)
 		}
 		if !listMode {
 			var rel ghRelease
@@ -362,10 +371,110 @@ func (m *Manager) fetchLatestRelease(ctx context.Context) (ghRelease, ghAsset, e
 	if err == nil {
 		return rel, asset, nil
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		return ghRelease{}, ghAsset{}, err
 	}
-	return tryFetch(m.listURL, true)
+	rel, asset, listErr := tryFetch(m.listURL, true)
+	if listErr == nil {
+		return rel, asset, nil
+	}
+	if errors.Is(listErr, context.Canceled) || ctx.Err() != nil {
+		return ghRelease{}, ghAsset{}, listErr
+	}
+	if !m.webFallbackEnabled() {
+		return ghRelease{}, ghAsset{}, listErr
+	}
+	rel, asset, webErr := m.fetchLatestReleaseViaWeb(ctx)
+	if webErr == nil {
+		return rel, asset, nil
+	}
+	if errors.Is(webErr, context.Canceled) || ctx.Err() != nil {
+		return ghRelease{}, ghAsset{}, webErr
+	}
+	return ghRelease{}, ghAsset{}, updater.FormatFallbackCheckError(listErr, webErr, "点「导入本地 zip 包」")
+}
+
+func (m *Manager) webFallbackEnabled() bool {
+	if strings.TrimSpace(m.expandedBase) == "" {
+		return false
+	}
+	defaultAPI := m.latestURL == EasyTierLatestAPI || m.listURL == EasyTierRelListAPI
+	customWeb := m.latestWebURL != EasyTierLatestWeb || m.atomURL != EasyTierRelAtom
+	return defaultAPI || customWeb
+}
+
+func (m *Manager) fetchLatestReleaseViaWeb(ctx context.Context) (ghRelease, ghAsset, error) {
+	ua := "AirPane/" + protocol.Version
+	var tags []string
+	seen := make(map[string]struct{})
+	addTag := func(tag string) {
+		t := strings.TrimSpace(tag)
+		if t == "" || strings.EqualFold(t, "nightly") {
+			return
+		}
+		key := strings.ToLower(t)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		tags = append(tags, t)
+	}
+
+	var lastErr error
+	if strings.TrimSpace(m.latestWebURL) != "" {
+		if tag, err := updater.ResolveLatestReleaseTag(ctx, m.metaCli, m.latestWebURL, ua); err == nil {
+			addTag(tag)
+		} else if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return ghRelease{}, ghAsset{}, err
+		} else {
+			lastErr = err
+		}
+	}
+	if len(tags) == 0 && strings.TrimSpace(m.atomURL) != "" {
+		entries, err := updater.FetchWebReleasesAtom(ctx, m.metaCli, m.atomURL, ua)
+		if err != nil {
+			return ghRelease{}, ghAsset{}, err
+		}
+		for _, e := range entries {
+			addTag(e.TagName)
+			if len(tags) >= 4 {
+				break
+			}
+		}
+	}
+	if len(tags) == 0 {
+		if lastErr != nil {
+			return ghRelease{}, ghAsset{}, lastErr
+		}
+		return ghRelease{}, ghAsset{}, fmt.Errorf("未找到可用的 EasyTier 稳定版本")
+	}
+
+	for _, tag := range tags {
+		webAssets, err := updater.FetchWebExpandedAssets(ctx, m.metaCli, m.expandedBase, m.webBase, tag, ua)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return ghRelease{}, ghAsset{}, err
+			}
+			lastErr = err
+			continue
+		}
+		assets := make([]ghAsset, 0, len(webAssets))
+		for _, wa := range webAssets {
+			assets = append(assets, ghAsset{
+				Name:               wa.Name,
+				Size:               wa.Size,
+				Digest:             wa.Digest,
+				BrowserDownloadURL: wa.DownloadURL,
+			})
+		}
+		if a := MatchWindowsAsset(assets); a != nil {
+			return ghRelease{TagName: tag, Assets: assets}, *a, nil
+		}
+	}
+	if lastErr != nil {
+		return ghRelease{}, ghAsset{}, lastErr
+	}
+	return ghRelease{}, ghAsset{}, fmt.Errorf("未找到可用的 EasyTier Windows x86_64 压缩包")
 }
 
 func (m *Manager) downloadFile(ctx context.Context, rawURL, dstPath string, expectedSize int64, tagName string) (string, error) {

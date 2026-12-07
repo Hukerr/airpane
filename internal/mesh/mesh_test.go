@@ -4,6 +4,7 @@ package mesh
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -371,5 +372,68 @@ func TestPickAvailablePorts(t *testing.T) {
 	pickedPort := pickAvailableListenPort(busyPort)
 	if pickedPort == busyPort {
 		t.Fatalf("expected alternate listen port away from busy port %d", busyPort)
+	}
+}
+
+func TestFetchLatestReleaseWebFallbackOnRateLimit(t *testing.T) {
+	const wantSHA = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	var redirectFail bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/latest", "/api/list":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded for 152.175.44.171."}`))
+		case "/releases/latest":
+			if redirectFail {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Location", "https://github.com/EasyTier/EasyTier/releases/tag/v2.6.4")
+			w.WriteHeader(http.StatusFound)
+		case "/releases.atom":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><link rel="alternate" href="https://github.com/EasyTier/EasyTier/releases/tag/nightly"/></entry>
+  <entry><link rel="alternate" href="https://github.com/EasyTier/EasyTier/releases/tag/v2.6.4"/></entry>
+</feed>`))
+		case "/expanded/v2.6.4":
+			_, _ = w.Write([]byte(`<ul>
+<li>
+  <a href="/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip">easytier-windows-x86_64-v2.6.4.zip</a>
+  <span>sha256:` + wantSHA + `</span>
+  <span>8.4 MB</span>
+</li>
+</ul>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	mgr := NewManager(t.TempDir(), nil, nil)
+	mgr.latestURL = ts.URL + "/api/latest"
+	mgr.listURL = ts.URL + "/api/list"
+	mgr.latestWebURL = ts.URL + "/releases/latest"
+	mgr.atomURL = ts.URL + "/releases.atom"
+	mgr.expandedBase = ts.URL + "/expanded"
+	mgr.webBase = ts.URL
+
+	rel, asset, err := mgr.fetchLatestRelease(context.Background())
+	if err != nil {
+		t.Fatalf("redirect fallback failed: %v", err)
+	}
+	if rel.TagName != "v2.6.4" || asset.Name != "easytier-windows-x86_64-v2.6.4.zip" || parseSHA256Digest(asset.Digest) != wantSHA {
+		t.Fatalf("unexpected fallback result: rel=%+v asset=%+v", rel, asset)
+	}
+
+	// Verify atom fallback skips nightly when /releases/latest fails.
+	redirectFail = true
+	rel2, asset2, err := mgr.fetchLatestRelease(context.Background())
+	if err != nil {
+		t.Fatalf("atom fallback failed: %v", err)
+	}
+	if rel2.TagName != "v2.6.4" || asset2.Name != "easytier-windows-x86_64-v2.6.4.zip" {
+		t.Fatalf("unexpected atom fallback result: rel=%+v asset=%+v", rel2, asset2)
 	}
 }

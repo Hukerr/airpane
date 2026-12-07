@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,11 +27,14 @@ import (
 )
 
 const (
-	RepoOwner     = "Hukerr"
-	RepoName      = "airpane"
-	TargetAsset   = "AirPane.exe"
-	ReleasesAPI   = "https://api.github.com/repos/Hukerr/airpane/releases?per_page=10"
-	ReleasesWeb   = "https://github.com/Hukerr/airpane/releases"
+	RepoOwner          = "Hukerr"
+	RepoName           = "airpane"
+	TargetAsset        = "AirPane.exe"
+	GitHubWebBase      = "https://github.com"
+	ReleasesAPI        = "https://api.github.com/repos/Hukerr/airpane/releases?per_page=10"
+	ReleasesWeb        = "https://github.com/Hukerr/airpane/releases"
+	ReleasesAtom       = "https://github.com/Hukerr/airpane/releases.atom"
+	ExpandedAssetsBase = "https://github.com/Hukerr/airpane/releases/expanded_assets"
 )
 
 // UpdateInfo describes the latest available AirPane release from GitHub.
@@ -78,24 +84,33 @@ type ghAsset struct {
 
 // Manager coordinates checking, downloading, verifying, and atomically self-replacing AirPane.exe.
 type Manager struct {
-	apiURL  string
-	metaCli *http.Client
-	dlCli   *http.Client
+	apiURL       string
+	atomURL      string
+	expandedBase string
+	webBase      string
+	metaCli      *http.Client
+	dlCli        *http.Client
 
-	mu           sync.RWMutex
-	lastInfo     *UpdateInfo
-	progress     ProgressState
-	busy         bool
-	cancelApply  context.CancelFunc
-	relaunchArgs []string
+	mu              sync.RWMutex
+	lastInfo        *UpdateInfo
+	lastETag        string
+	lastCheckedAt   time.Time
+	apiBlockedUntil time.Time
+	progress        ProgressState
+	busy            bool
+	cancelApply     context.CancelFunc
+	relaunchArgs    []string
 }
 
 func NewManager() *Manager {
 	netTr := winapi.NewInternetTransport()
 	return &Manager{
-		apiURL:  ReleasesAPI,
-		metaCli: &http.Client{Timeout: 12 * time.Second, Transport: netTr},
-		dlCli:   &http.Client{Timeout: 0, Transport: netTr},
+		apiURL:       ReleasesAPI,
+		atomURL:      ReleasesAtom,
+		expandedBase: ExpandedAssetsBase,
+		webBase:      GitHubWebBase,
+		metaCli:      &http.Client{Timeout: 12 * time.Second, Transport: netTr},
+		dlCli:        &http.Client{Timeout: 0, Transport: netTr},
 		progress: ProgressState{
 			Stage:   "idle",
 			Message: "就绪",
@@ -271,29 +286,131 @@ func matchReleaseAsset(assets []ghAsset, tagName string) *ghAsset {
 	return nil
 }
 
+func (m *Manager) webFallbackEnabled() bool {
+	if strings.TrimSpace(m.atomURL) == "" {
+		return false
+	}
+	// Keep offline unit tests deterministic if a test overrides only apiURL.
+	return m.apiURL == ReleasesAPI || m.atomURL != ReleasesAtom
+}
+
+func (m *Manager) recentUpdateInfo(maxAge time.Duration) (UpdateInfo, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.lastInfo == nil || !m.lastInfo.HasUpdate || m.lastInfo.DownloadURL == "" {
+		return UpdateInfo{}, false
+	}
+	if time.Since(m.lastCheckedAt) > maxAge {
+		return UpdateInfo{}, false
+	}
+	return *m.lastInfo, true
+}
+
+func (m *Manager) storeLastInfo(info UpdateInfo, etag string, fromAPI bool) {
+	cp := info
+	m.mu.Lock()
+	m.lastInfo = &cp
+	m.lastCheckedAt = time.Now()
+	if fromAPI {
+		m.lastETag = etag
+		m.apiBlockedUntil = time.Time{}
+	} else {
+		// Clear API ETag so a subsequent 304 never serves stale metadata.
+		m.lastETag = ""
+	}
+	m.mu.Unlock()
+}
+
 // Check queries GitHub Releases (including beta prereleases) for a newer AirPane executable asset.
+// Uses ETag conditional requests on api.github.com to save rate-limit quota, and transparently falls
+// back to GitHub's public releases.atom + expanded_assets web endpoints when shared proxy IPs hit
+// HTTP 403/429 rate limits or api.github.com is unreachable.
 func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
+	now := time.Now()
+	m.mu.RLock()
+	etag := m.lastETag
+	blockedUntil := m.apiBlockedUntil
+	var cached *UpdateInfo
+	if m.lastInfo != nil {
+		cp := *m.lastInfo
+		cached = &cp
+	}
+	m.mu.RUnlock()
+
+	if m.webFallbackEnabled() && now.Before(blockedUntil) {
+		info, webErr := m.checkViaWebFeed(ctx)
+		if webErr == nil {
+			m.storeLastInfo(info, "", false)
+			return info, nil
+		}
+		if errors.Is(webErr, context.Canceled) || ctx.Err() != nil {
+			return UpdateInfo{}, webErr
+		}
+		return UpdateInfo{}, FormatFallbackCheckError(&ghAPIError{StatusCode: http.StatusForbidden, RateLimit: true}, webErr, "点「发版页」手动下载")
+	}
+
+	info, newETag, apiErr := m.checkViaAPI(ctx, etag, cached)
+	if apiErr == nil {
+		m.storeLastInfo(info, newETag, true)
+		return info, nil
+	}
+	if errors.Is(apiErr, context.Canceled) || ctx.Err() != nil || !m.webFallbackEnabled() {
+		return UpdateInfo{}, apiErr
+	}
+
+	webInfo, webErr := m.checkViaWebFeed(ctx)
+	if webErr == nil {
+		m.storeLastInfo(webInfo, "", false)
+		return webInfo, nil
+	}
+	if errors.Is(webErr, context.Canceled) || ctx.Err() != nil {
+		return UpdateInfo{}, webErr
+	}
+	return UpdateInfo{}, FormatFallbackCheckError(apiErr, webErr, "点「发版页」手动下载")
+}
+
+func (m *Manager) checkViaAPI(ctx context.Context, etag string, cached *UpdateInfo) (UpdateInfo, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.apiURL, nil)
 	if err != nil {
-		return UpdateInfo{}, err
+		return UpdateInfo{}, "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "AirPane/"+protocol.Version)
+	if etag != "" && cached != nil {
+		req.Header.Set("If-None-Match", etag)
+	}
 
 	resp, err := m.metaCli.Do(req)
 	if err != nil {
-		return UpdateInfo{}, fmt.Errorf("连接 GitHub 检查更新失败: %w", err)
+		return UpdateInfo{}, "", &ghAPIError{Err: err}
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotModified && cached != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		nextETag := resp.Header.Get("ETag")
+		if nextETag == "" {
+			nextETag = etag
+		}
+		return *cached, nextETag, nil
+	}
+
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return UpdateInfo{}, fmt.Errorf("GitHub API 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		apiErr := NewGitHubAPIError(resp.StatusCode, resp.Header, body)
+		var ge *ghAPIError
+		if errors.As(apiErr, &ge) && ge.RateLimit {
+			until := ParseRateLimitReset(resp.Header, time.Now())
+			m.mu.Lock()
+			m.apiBlockedUntil = until
+			m.mu.Unlock()
+		}
+		return UpdateInfo{}, "", apiErr
 	}
 
 	var releases []ghRelease
 	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return UpdateInfo{}, fmt.Errorf("解析版本信息失败: %w", err)
+		return UpdateInfo{}, "", fmt.Errorf("解析版本信息失败: %w", err)
 	}
 
 	cur := protocol.Version
@@ -330,24 +447,164 @@ func (m *Manager) Check(ctx context.Context) (UpdateInfo, error) {
 			best = &cp
 		}
 	}
+	nextETag := strings.TrimSpace(resp.Header.Get("ETag"))
 	if best != nil {
-		m.mu.Lock()
-		m.lastInfo = best
-		m.mu.Unlock()
-		return *best, nil
+		return *best, nextETag, nil
 	}
 
 	// No AirPane.exe release found yet (e.g., only legacy v0.1 split releases exist)
-	info := UpdateInfo{
+	return UpdateInfo{
 		CurrentVersion: cur,
 		LatestVersion:  cur,
 		HasUpdate:      false,
 		ReleaseURL:     ReleasesWeb,
+	}, nextETag, nil
+}
+
+func isReleaseSemVerTag(tag string) bool {
+	v := parseSemVer(tag)
+	return v.Major > 0 || v.Minor > 0 || v.Patch > 0
+}
+
+func (m *Manager) checkViaWebFeed(ctx context.Context) (UpdateInfo, error) {
+	ua := "AirPane/" + protocol.Version
+	entries, err := FetchWebReleasesAtom(ctx, m.metaCli, m.atomURL, ua)
+	if err != nil {
+		return UpdateInfo{}, fmt.Errorf("读取 releases.atom 失败: %w", err)
 	}
-	m.mu.Lock()
-	m.lastInfo = &info
-	m.mu.Unlock()
-	return info, nil
+
+	cur := protocol.Version
+	candidates := make([]WebReleaseEntry, 0, len(entries))
+	for _, e := range entries {
+		if isReleaseSemVerTag(e.TagName) {
+			candidates = append(candidates, e)
+		}
+	}
+	if len(candidates) == 0 {
+		return UpdateInfo{
+			CurrentVersion: cur,
+			LatestVersion:  cur,
+			HasUpdate:      false,
+			ReleaseURL:     ReleasesWeb,
+		}, nil
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return CompareVersions(candidates[i].TagName, candidates[j].TagName) > 0
+	})
+
+	maxInspect := min(4, len(candidates))
+	var lastAssetErr error
+	for i := 0; i < maxInspect; i++ {
+		e := candidates[i]
+		webAssets, aerr := FetchWebExpandedAssets(ctx, m.metaCli, m.expandedBase, m.webBase, e.TagName, ua)
+		var assets []ghAsset
+		if aerr != nil {
+			if errors.Is(aerr, context.Canceled) || ctx.Err() != nil {
+				return UpdateInfo{}, aerr
+			}
+			lastAssetErr = aerr
+		} else {
+			assets = make([]ghAsset, 0, len(webAssets))
+			for _, wa := range webAssets {
+				assets = append(assets, ghAsset{
+					Name:               wa.Name,
+					Size:               wa.Size,
+					Digest:             wa.Digest,
+					BrowserDownloadURL: wa.DownloadURL,
+				})
+			}
+		}
+
+		matched := matchReleaseAsset(assets, e.TagName)
+		if matched == nil && i == 0 && (aerr != nil || len(assets) == 0) {
+			if probed := m.probeDirectReleaseAsset(ctx, e.TagName, ua); probed != nil {
+				matched = probed
+			}
+		}
+		if matched == nil {
+			continue
+		}
+
+		sha := ""
+		if strings.HasPrefix(strings.ToLower(matched.Digest), "sha256:") {
+			sha = strings.TrimSpace(matched.Digest[len("sha256:"):])
+		}
+		latest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(e.TagName), "v"), "V")
+		relName := e.Title
+		if relName == "" {
+			relName = "AirPane v" + latest
+		}
+		relURL := e.HTMLURL
+		if relURL == "" {
+			relURL = ReleasesWeb + "/tag/" + url.PathEscape(e.TagName)
+		}
+		return UpdateInfo{
+			CurrentVersion: cur,
+			LatestVersion:  latest,
+			HasUpdate:      CompareVersions(latest, cur) > 0,
+			IsPrerelease:   parseSemVer(e.TagName).Pre != "",
+			ReleaseName:    relName,
+			ReleaseNotes:   e.Notes,
+			ReleaseURL:     relURL,
+			AssetName:      matched.Name,
+			AssetSize:      matched.Size,
+			DownloadURL:    matched.BrowserDownloadURL,
+			SHA256:         sha,
+			PublishedAt:    e.Updated,
+		}, nil
+	}
+
+	topLatest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(candidates[0].TagName), "v"), "V")
+	if CompareVersions(topLatest, cur) > 0 && lastAssetErr != nil {
+		return UpdateInfo{}, fmt.Errorf("发现新版本 v%s，但读取安装包列表失败: %w", topLatest, lastAssetErr)
+	}
+	return UpdateInfo{
+		CurrentVersion: cur,
+		LatestVersion:  cur,
+		HasUpdate:      false,
+		ReleaseURL:     ReleasesWeb,
+	}, nil
+}
+
+func (m *Manager) probeDirectReleaseAsset(ctx context.Context, tagName, userAgent string) *ghAsset {
+	base := strings.TrimRight(strings.TrimSpace(m.webBase), "/")
+	if base == "" {
+		return nil
+	}
+	ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tagName), "v"), "V")
+	names := make([]string, 0, 2)
+	if ver != "" {
+		names = append(names, fmt.Sprintf("AirPane-v%s.exe", ver))
+	}
+	names = append(names, TargetAsset)
+
+	escTag := url.PathEscape(strings.TrimSpace(tagName))
+	for _, name := range names {
+		u := fmt.Sprintf("%s/%s/%s/releases/download/%s/%s", base, RepoOwner, RepoName, escTag, url.PathEscape(name))
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := m.metaCli.Do(req)
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && (resp.ContentLength <= 0 || resp.ContentLength >= 1024*1024) {
+			size := resp.ContentLength
+			if size < 0 {
+				size = 0
+			}
+			return &ghAsset{
+				Name:               name,
+				Size:               size,
+				BrowserDownloadURL: u,
+			}
+		}
+	}
+	return nil
 }
 
 // StartApply downloads the verified binary, atomically swaps the running AirPane.exe,
@@ -377,10 +634,19 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			m.mu.Unlock()
 		}()
 
-		info, err := m.Check(ctx)
-		if err != nil {
-			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "检查更新失败"})
-			return
+		var info UpdateInfo
+		var err error
+		if !force {
+			if cached, ok := m.recentUpdateInfo(2 * time.Minute); ok {
+				info = cached
+			}
+		}
+		if info.DownloadURL == "" {
+			info, err = m.Check(ctx)
+			if err != nil {
+				m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "检查更新失败"})
+				return
+			}
 		}
 		if info.DownloadURL == "" {
 			m.setProgress(ProgressState{Stage: "error", Error: "未在 GitHub Releases 找到 AirPane.exe 安装包", Message: "无可用更新包"})
