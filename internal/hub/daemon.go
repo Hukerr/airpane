@@ -2228,6 +2228,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 		var req struct {
 			InviteCode string `json:"invite_code"`
+			Passphrase string `json:"passphrase"`
 			AutoStart  *bool  `json:"auto_start"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2238,12 +2239,82 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		if req.AutoStart != nil {
 			startNow = *req.AutoStart
 		}
-		downloading, err := d.mesh.JoinWithInvite(req.InviteCode, startNow)
+		if strings.TrimSpace(req.Passphrase) != "" {
+			downloading, err := d.mesh.JoinWithPassphrase(req.Passphrase, startNow)
+			if err != nil {
+				writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true, "mode": "passphrase", "downloading": downloading, "status": d.mesh.Status(true)})
+			return
+		}
+		payload, downloading, err := d.mesh.JoinWithPayload(req.InviteCode, startNow)
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "downloading": downloading, "status": d.mesh.Status(true)})
+		resp := map[string]any{
+			"ok":          true,
+			"mode":        "invite",
+			"downloading": downloading,
+			"status":      d.mesh.Status(true),
+		}
+		if payload.PIN != "" || payload.Hostname != "" || payload.LANAddr != "" || payload.VirtualIP != "" {
+			resp["hint"] = map[string]any{
+				"pin":        payload.PIN,
+				"hostname":   payload.Hostname,
+				"lan_addr":   payload.LANAddr,
+				"virtual_ip": payload.VirtualIP,
+			}
+		}
+		writeJSON(w, resp)
+	})
+
+	mux.HandleFunc("/api/hub/mesh/share-code", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req struct {
+			IncludePIN bool  `json:"include_pin"`
+			AutoStart  *bool `json:"auto_start"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		autoStart := true
+		if req.AutoStart != nil {
+			autoStart = *req.AutoStart
+		}
+		var downloading bool
+		st := d.mesh.Status(false)
+		if autoStart && !st.Running {
+			var err error
+			downloading, err = d.mesh.StartOrInstall()
+			st = d.mesh.Status(true)
+			if err != nil {
+				writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": st})
+				return
+			}
+		}
+		snap := d.srv.Snapshot(false)
+		meta := mesh.InviteMeta{
+			Hostname: strings.TrimSpace(snap.Hostname),
+		}
+		if req.IncludePIN {
+			meta.PIN = strings.TrimSpace(snap.PIN)
+		}
+		if snap.LANIP != "" && snap.Port > 0 {
+			meta.LANAddr = net.JoinHostPort(strings.TrimSpace(snap.LANIP), strconv.Itoa(snap.Port))
+		}
+		if st.VirtualIP != "" && snap.Port > 0 {
+			meta.VirtualIP = net.JoinHostPort(strings.TrimSpace(st.VirtualIP), strconv.Itoa(snap.Port))
+		}
+		code := d.mesh.BuildShareCode(meta)
+		writeJSON(w, map[string]any{
+			"ok":          code != "",
+			"code":        code,
+			"downloading": downloading,
+			"status":      st,
+		})
 	})
 
 	mux.HandleFunc("/api/hub/mesh/rotate", func(w http.ResponseWriter, r *http.Request) {

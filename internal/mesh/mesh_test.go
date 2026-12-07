@@ -437,3 +437,56 @@ func TestFetchLatestReleaseWebFallbackOnRateLimit(t *testing.T) {
 		t.Fatalf("unexpected atom fallback result: rel=%+v asset=%+v", rel2, asset2)
 	}
 }
+
+func TestInviteMetaRoundTripAndPassphraseDerivation(t *testing.T) {
+	cfg := Config{
+		NetworkName:   "ap-test1234",
+		NetworkSecret: "secret987654",
+		Peers:         DefaultPeers(),
+	}
+	code := BuildInviteCodeWithMeta(cfg, InviteMeta{
+		PIN:       "828102",
+		Hostname:  "DESKTOP-HOME",
+		LANAddr:   "192.168.50.26:9477",
+		VirtualIP: "10.126.126.1:9477",
+	})
+	wrapped := "这是我的电脑连接码：" + code + "。快粘贴试试！"
+	payload, err := ParseInvitePayload(wrapped)
+	if err != nil {
+		t.Fatalf("ParseInvitePayload failed: %v", err)
+	}
+	if payload.NetworkName != "ap-test1234" || payload.NetworkSecret != "secret987654" {
+		t.Fatalf("unexpected credentials: %+v", payload)
+	}
+	if payload.PIN != "828102" || payload.Hostname != "DESKTOP-HOME" || payload.LANAddr != "192.168.50.26:9477" || payload.VirtualIP != "10.126.126.1:9477" {
+		t.Fatalf("unexpected invite metadata: %+v", payload)
+	}
+	// Backwards-compatible ParseInviteCode must still succeed on enriched v1 codes.
+	n, s, _, err := ParseInviteCode(wrapped)
+	if err != nil || n != "ap-test1234" || s != "secret987654" {
+		t.Fatalf("legacy ParseInviteCode failed: n=%q s=%q err=%v", n, s, err)
+	}
+
+	// Deterministic PBKDF2-SHA256 passphrase derivation.
+	if _, _, err := DeriveCredentialsFromPassphrase("12345"); err == nil {
+		t.Fatal("expected short passphrase (<6 runes) to be rejected")
+	}
+	n1, s1, err := DeriveCredentialsFromPassphrase("  home-pc-8866  ")
+	if err != nil {
+		t.Fatalf("DeriveCredentialsFromPassphrase failed: %v", err)
+	}
+	n2, s2, err := DeriveCredentialsFromPassphrase("home-pc-8866")
+	if err != nil || n1 != n2 || s1 != s2 {
+		t.Fatalf("expected deterministic derivation, got (%q,%q) vs (%q,%q) err=%v", n1, s1, n2, s2, err)
+	}
+	if !strings.HasPrefix(n1, "ap-") || len(s1) < 16 {
+		t.Fatalf("unexpected derived shape: name=%q secret=%q", n1, s1)
+	}
+	n3, s3, err := DeriveCredentialsFromPassphrase("home-pc-8867")
+	if err != nil || n1 == n3 || s1 == s3 {
+		t.Fatalf("expected distinct credentials for distinct passphrases")
+	}
+	if err := ValidateConfig(Config{NetworkName: n1, NetworkSecret: s1, Peers: DefaultPeers()}); err != nil {
+		t.Fatalf("derived config failed ValidateConfig: %v", err)
+	}
+}

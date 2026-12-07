@@ -27,7 +27,7 @@
         <div class="sb-section-head">
           <span class="sb-sec-title">我的设备 <span id="sbDevCount" class="sb-count">0</span></span>
           <div class="sb-head-btns">
-            <button id="btnAddDevice" class="sb-tool-btn" title="添加或连接新电脑">
+            <button id="btnAddDevice" class="sb-tool-btn" title="连接新电脑">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             </button>
             <button id="btnRescan" class="sb-tool-btn" title="刷新设备列表">
@@ -42,18 +42,11 @@
           <div class="sb-empty">正在查找设备...</div>
         </div>
 
-        <div class="sb-section-head sb-section-gap">
-          <span class="sb-sec-title">远程协助</span>
-        </div>
-        <div class="sb-nav-group">
-          <button class="nav-item" id="navAssist" data-view="quick">
-            <span class="nav-ic">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2.5" y="4" width="12" height="9" rx="2" />
-                <rect x="9.5" y="11" width="12" height="9" rx="2" />
-              </svg>
-            </span>
-            <span class="nav-label">开始协助</span>
+        <div class="sb-connect-wrap">
+          <button class="sb-connect-btn" id="btnSidebarConnect" type="button">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>连接新电脑</span>
+            <span class="nav-dot hidden" id="sbMeshDot"></span>
           </button>
         </div>
       </div>
@@ -63,7 +56,7 @@
           <span class="nav-ic">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
           </span>
           <span class="nav-label">设置</span>
@@ -99,10 +92,10 @@
     <main class="stage">
       <!-- VIEW 1: FOCUSED DEVICE STAGE -->
       <section id="viewDevice" class="stage-view">
-        <!-- Quiet 1-click reconnect bar (only when previously paired & started without admin rights) -->
+        <!-- Quiet 1-click reconnect bar (when previously paired & started without admin rights) -->
         <div id="meshReconnectBar" class="ctrl-strip accent hidden">
           <div class="ctrl-strip-left">
-            <span class="ctrl-strip-tag">远程设备</span>
+            <span class="ctrl-strip-tag">跨网设备</span>
             <span class="ctrl-strip-text">已绑定的跨网电脑待恢复连接</span>
           </div>
           <button id="btnMeshQuickResume" class="btn btn-primary xs">一键连回</button>
@@ -115,10 +108,9 @@
             </svg>
           </div>
           <h2>暂无可用设备</h2>
-          <p>同一局域网打开 AirPane 会自动出现；不在同一网络时，两台电脑绑定同一配对口令即可互通。</p>
+          <p>同一局域网打开 AirPane 会自动出现；异地电脑点下方按钮，粘贴连接码或输同一暗号即可互通。</p>
           <div class="empty-btns">
-            <button id="btnEmptyMesh" class="btn btn-primary">绑定我的电脑</button>
-            <button id="btnEmptyQuick" class="btn btn-secondary">远程协助</button>
+            <button id="btnEmptyConnect" class="btn btn-primary">连接新电脑</button>
           </div>
         </div>
 
@@ -252,7 +244,7 @@
               </div>
             </div>
             <div class="inline-bar-ctrl">
-              <button id="btnDiagMesh" class="btn btn-primary sm hidden">绑定设备</button>
+              <button id="btnDiagMesh" class="btn btn-primary sm hidden">跨网连接</button>
               <button id="btnDiagRetry" class="btn btn-secondary sm">重试</button>
             </div>
           </div>
@@ -265,68 +257,7 @@
         </div>
       </section>
 
-      <!-- VIEW 2: REMOTE ASSIST (Quick Connect + This PC Credentials) -->
-      <section id="viewQuick" class="stage-view hidden">
-        <div class="narrow-stage">
-          <div class="view-head">
-            <h1>远程协助</h1>
-            <p>输入对方地址和 PIN 码发起连接，或复制本机信息发给对方。</p>
-          </div>
-
-          <div class="group-cap">控制其他电脑</div>
-          <div class="inset-group">
-            <div class="form-row">
-              <label for="qcAddr">对方地址</label>
-              <input id="qcAddr" type="text" placeholder="粘贴「地址+PIN」自动填入，例如 192.168.1.100:9477" />
-            </div>
-            <div class="form-row">
-              <label for="qcPin">连接 PIN 码</label>
-              <input id="qcPin" type="password" placeholder="输入对方 6 位 PIN 码" />
-            </div>
-            <div class="form-row">
-              <label for="qcAlias">备注名称</label>
-              <input id="qcAlias" type="text" placeholder="可选，留空自动获取电脑名" />
-            </div>
-          </div>
-
-          <div id="qcStatusBox" class="status-box hidden"></div>
-
-          <div class="form-foot assist-foot">
-            <button id="btnAssistBind" class="link-btn">不在同一网络？去绑定我的电脑 →</button>
-            <div class="foot-right">
-              <button id="btnQcFiles" class="btn btn-secondary">文件传输</button>
-              <button id="btnQcConnect" class="btn btn-primary">连接桌面</button>
-            </div>
-          </div>
-
-          <div class="group-cap assist-gap">允许他人协助本机</div>
-          <div class="inset-group">
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-title">本机地址</div>
-                <div class="set-desc">同局域网电脑可直接输入此地址</div>
-              </div>
-              <div class="set-ctrl">
-                <span class="addr-val" id="tpAddr">--</span>
-                <button id="btnTpCopyAddr" class="btn btn-secondary xs">复制</button>
-              </div>
-            </div>
-            <div id="tpRemoteAddrsBox"></div>
-            <div class="set-row">
-              <div class="set-info">
-                <div class="set-title">本机连接 PIN 码</div>
-                <div class="set-desc">对方首次连接时需要输入此密码</div>
-              </div>
-              <div class="set-ctrl">
-                <span class="addr-val pin-mono" id="assistPinVal">------</span>
-                <button id="btnTpCopyBoth" class="btn btn-primary xs">复制地址 + PIN</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 3: UNIFIED SETTINGS (4 Clean Underline Tabs: 常规 / 安全 / 网络 / 关于) -->
+      <!-- VIEW 2: SLIM 3-TAB SETTINGS (常规 / 安全 / 关于) -->
       <section id="viewSettings" class="stage-view hidden">
         <div class="narrow-stage">
           <div class="view-head settings-head">
@@ -334,10 +265,6 @@
             <nav class="set-tabs" role="tablist" aria-label="设置分类">
               <button class="set-tab active" data-tab="general" role="tab">常规</button>
               <button class="set-tab" data-tab="security" role="tab">安全</button>
-              <button class="set-tab" data-tab="network" role="tab">
-                <span>网络</span>
-                <span class="tab-dot hidden" id="tabNetworkDot"></span>
-              </button>
               <button class="set-tab" data-tab="about" role="tab">
                 <span>关于</span>
                 <span class="tab-dot accent hidden" id="tabAboutDot"></span>
@@ -401,7 +328,7 @@
               <div class="set-row">
                 <div class="set-info">
                   <div class="set-title">默认画面模式</div>
-                  <div class="set-desc">连入后也可在顶部控制栏随时切换</div>
+                  <div class="set-desc">连入后也可在顶部控制中心随时切换</div>
                 </div>
                 <div class="seg-ctrl" id="profileSeg">
                   <button class="seg-btn" data-profile="office">办公超清</button>
@@ -422,6 +349,105 @@
                   <button id="btnUninstallShortcuts" class="btn btn-secondary xs">移除图标</button>
                 </div>
               </div>
+            </div>
+
+            <!-- Quiet Collapsed Advanced Network Options (everyday pairing lives in + modal!) -->
+            <div class="inset-group set-group-gap">
+              <details id="meshAdvDetails" class="mesh-adv">
+                <summary class="mesh-adv-sum">
+                  <span>高级网络选项（防火墙与跨网引擎）</span>
+                  <span id="meshCompSummary" class="mesh-adv-tag">未开启</span>
+                </summary>
+                <div class="mesh-adv-body">
+                  <div id="meshAdvErrWrap" class="mesh-adv-err hidden">
+                    <div class="mesh-err-row">
+                      <div id="meshAdvErrBox" class="mesh-err-text"></div>
+                      <button id="btnMeshErrRefreshPeers" type="button" class="btn btn-secondary xs hidden">刷新节点</button>
+                      <button id="btnMeshErrImport" type="button" class="btn btn-secondary xs hidden">导入本地包</button>
+                    </div>
+                    <pre id="meshAdvLogBox" class="upd-notes mesh-log hidden"></pre>
+                  </div>
+                  <div class="set-row">
+                    <div class="set-info">
+                      <div class="set-title">跨网互通状态</div>
+                      <div class="set-desc" id="meshAdvStatusDesc">平时直接点左侧「连接新电脑」即可自动管理</div>
+                    </div>
+                    <div class="set-ctrl">
+                      <button id="btnMeshAdvOpenConnect" type="button" class="btn btn-secondary xs">连接码</button>
+                      <button id="btnMeshRotate" type="button" class="btn btn-secondary xs hidden">更换口令</button>
+                      <button id="btnMeshStop" type="button" class="btn btn-danger xs hidden">暂停</button>
+                      <button id="btnMeshStart" type="button" class="btn btn-primary xs">开启</button>
+                    </div>
+                  </div>
+                  <div class="set-row">
+                    <div class="set-info">
+                      <div class="set-title">启动时自动连回已绑定设备</div>
+                      <div class="set-desc" id="meshAutoStartDesc">打开 AirPane 后自动使用当前口令恢复连接</div>
+                    </div>
+                    <label class="apple-switch"><input type="checkbox" id="swMeshAutoStart" /><span class="slider"></span></label>
+                  </div>
+                  <div class="set-row">
+                    <div class="set-info">
+                      <div class="set-title">Windows 防火墙放行</div>
+                      <div class="set-desc">连接超时或被系统拦截时点此一键修复</div>
+                    </div>
+                    <button id="btnTpFirewall" type="button" class="btn btn-secondary xs">一键配置</button>
+                  </div>
+                  <div class="set-row">
+                    <div class="set-info">
+                      <div class="set-title">本机虚拟地址</div>
+                      <div class="set-desc">跨网互通分配的内部地址</div>
+                    </div>
+                    <div class="set-ctrl">
+                      <code id="meshVipVal" class="mono-inline">未分配</code>
+                      <button id="btnMeshCopyVip" type="button" class="btn btn-secondary xs hidden">复制</button>
+                    </div>
+                  </div>
+                  <div class="set-row">
+                    <div class="set-info">
+                      <div class="set-title" id="meshCompTitle">EasyTier 独立组件 (LGPL-3.0)</div>
+                      <div class="set-desc">
+                        <span id="meshCompDesc">按需从官方下载并校验 SHA-256</span>
+                        <span class="mesh-adv-links">
+                          · <button id="btnMeshOpenRel" type="button" class="link-btn">官网</button>
+                          <span id="meshOpenDirWrap" class="hidden"> · <button id="btnMeshOpenDir" type="button" class="link-btn">打开目录</button></span>
+                        </span>
+                      </div>
+                    </div>
+                    <div class="set-ctrl">
+                      <button id="btnMeshDlUpdate" type="button" class="btn btn-secondary xs">下载</button>
+                      <button id="btnMeshImportZip" type="button" class="btn btn-secondary xs">导入 zip</button>
+                      <button id="btnMeshUninstall" type="button" class="btn btn-danger xs hidden">卸载</button>
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <label for="meshAdvName">网络名称</label>
+                    <input id="meshAdvName" type="text" maxlength="64" placeholder="自动生成，如 ap-k7m4x9q2" />
+                  </div>
+                  <div class="form-row">
+                    <label for="meshAdvSecret">网络密钥</label>
+                    <input id="meshAdvSecret" type="password" maxlength="64" placeholder="所有设备保持一致" />
+                  </div>
+                  <div class="form-row">
+                    <label for="meshAdvPeers">引导节点</label>
+                    <input id="meshAdvPeers" type="text" placeholder="多个节点用英文逗号分隔，留空使用默认" />
+                  </div>
+                  <div class="form-row">
+                    <label for="meshAdvIPv4">指定虚拟 IP</label>
+                    <input id="meshAdvIPv4" type="text" placeholder="留空自动分配（推荐）" />
+                  </div>
+                  <div class="mesh-adv-foot">
+                    <div class="set-ctrl">
+                      <button id="btnMeshResetPeer" type="button" class="btn btn-secondary xs">恢复默认</button>
+                      <button id="btnMeshFetchPeers" type="button" class="btn btn-secondary xs">刷新节点</button>
+                    </div>
+                    <button id="btnMeshSaveAdv" type="button" class="btn btn-primary xs">保存并应用</button>
+                  </div>
+                  <div class="mesh-credit">
+                    跨网引擎由开源项目 <button id="btnMeshCreditLink" type="button" class="link-btn">EasyTier</button> (LGPL-3.0) 按需下载并独立运行
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
 
@@ -498,214 +524,7 @@
             </div>
           </div>
 
-          <!-- TAB 3: NETWORK (Device Pairing hides EasyTier complexity!) -->
-          <div id="setTabNetwork" class="set-panel hidden">
-            <div class="pair-head-row">
-              <div>
-                <div class="pair-title-line">
-                  <h2>跨网设备绑定</h2>
-                  <span id="meshStatusPill" class="status-pill offline">
-                    <span class="status-dot"></span>
-                    <span id="meshStatusPillText">未开启</span>
-                  </span>
-                </div>
-                <p class="pair-sub">不在同一路由器或出门在外时，两台电脑输入同一串口令即可自动互通（免费免注册）。</p>
-              </div>
-              <button id="btnMeshStop" class="btn btn-danger xs hidden">暂停连接</button>
-            </div>
-
-            <!-- Contextual Progress / Error Banner -->
-            <div id="meshProgArea" class="mesh-banner hidden">
-              <div id="meshProgWrap" class="upd-prog-wrap hidden">
-                <div class="upd-prog-bar"><div id="meshProgFill" class="upd-prog-fill" style="width:0%"></div></div>
-                <div class="upd-prog-meta">
-                  <span id="meshProgMsg">准备中...</span>
-                  <span class="mesh-prog-right">
-                    <span id="meshProgSpeed">0%</span>
-                    <button id="btnMeshCancelDl" type="button" class="link-btn hidden">取消</button>
-                  </span>
-                </div>
-              </div>
-              <div id="meshErrWrap" class="hidden">
-                <div class="mesh-err-row">
-                  <div id="meshErrBox" class="mesh-err-text"></div>
-                  <button id="btnMeshErrRefreshPeers" type="button" class="btn btn-secondary xs hidden">刷新节点</button>
-                  <button id="btnMeshErrImport" type="button" class="btn btn-secondary xs hidden">导入本地包</button>
-                </div>
-                <pre id="meshLogBox" class="upd-notes mesh-log hidden"></pre>
-              </div>
-            </div>
-
-            <!-- STATE A: NOT PAIRED -->
-            <div id="meshSetupView" class="mesh-split">
-              <div class="mesh-choice-card">
-                <div class="mesh-step-tag"><span class="mesh-step-num">1</span> 第一台电脑</div>
-                <h3>生成配对口令</h3>
-                <p class="mesh-choice-desc">开启后自动生成一串口令，复制发给你的其他电脑即可自动发现。</p>
-                <div class="mesh-choice-spacer"></div>
-                <button id="btnMeshStart" class="btn btn-primary mesh-full-btn">开启并生成口令</button>
-                <div id="meshStartFoot" class="mesh-choice-foot">
-                  首次将自动准备跨网组件（约 31 MB） · <button id="btnMeshQuickImport" type="button" class="link-btn">导入本地包</button>
-                </div>
-              </div>
-
-              <div class="mesh-choice-card">
-                <div class="mesh-step-tag"><span class="mesh-step-num">2</span> 其他电脑</div>
-                <h3>粘贴口令绑定</h3>
-                <p class="mesh-choice-desc">把第一台电脑的口令粘在下面，绑定后以后启动自动连回。</p>
-                <input id="meshSetupJoinInput" class="mesh-join-input" type="text" placeholder="粘贴配对口令（支持整段消息）" />
-                <div id="meshSetupJoinErr" class="mesh-inline-err hidden"></div>
-                <div class="mesh-choice-spacer"></div>
-                <div class="mesh-join-actions">
-                  <button id="btnMeshSetupPaste" type="button" class="btn btn-secondary mesh-act-btn">粘贴</button>
-                  <button id="btnMeshSetupJoin" type="button" class="btn btn-primary mesh-flex-btn mesh-act-btn">立即绑定</button>
-                </div>
-                <div class="mesh-choice-foot">支持直接粘贴微信 / QQ 整段聊天消息</div>
-              </div>
-            </div>
-
-            <!-- STATE B: PAIRED & ACTIVE -->
-            <div id="meshActiveView" class="hidden">
-              <div class="mesh-hero-card">
-                <div class="mesh-hero-top">
-                  <div class="mesh-hero-meta">
-                    <span class="mesh-live-dot"></span>
-                    <span id="meshHeroSummary">跨网自动互通已开启</span>
-                  </div>
-                  <div class="menu-anchor">
-                    <button id="btnMeshMore" type="button" class="tool-btn sm-tool" title="更多口令操作">
-                      <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
-                        <circle cx="5" cy="12" r="1.5" /><circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" />
-                      </svg>
-                    </button>
-                    <div id="meshMoreMenu" class="popover-menu hidden">
-                      <button class="menu-item" id="menuMeshCopyVipPin">复制跨网地址 + PIN</button>
-                      <button class="menu-item" id="menuMeshToggleCode">隐藏完整口令</button>
-                      <button class="menu-item" id="menuMeshRotateCode">更换新口令</button>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="mesh-code-stage">
-                  <div class="mesh-code-head">
-                    <strong>我的配对口令</strong>
-                    <span>在其他电脑粘贴此口令，即可自动出现在「我的设备」中</span>
-                  </div>
-                  <div class="mesh-code-bar">
-                    <input id="meshInviteVal" class="mesh-code-readout" type="text" readonly value="" />
-                    <button id="btnMeshCopyCode" type="button" class="btn btn-primary">复制口令</button>
-                  </div>
-                </div>
-
-                <div class="mesh-inline-join">
-                  <label for="meshActiveJoinInput" class="mesh-ij-label">切换口令</label>
-                  <input id="meshActiveJoinInput" class="mesh-ij-input" type="text" placeholder="粘贴另一台电脑的口令并绑定" />
-                  <button id="btnMeshActivePaste" type="button" class="btn btn-secondary xs">粘贴</button>
-                  <button id="btnMeshActiveJoin" type="button" class="btn btn-secondary xs">绑定</button>
-                </div>
-                <div id="meshActiveJoinErr" class="mesh-inline-err pad hidden"></div>
-              </div>
-
-              <div class="mesh-peers-head">
-                <span class="group-cap inline">已连入的电脑 <span id="meshPeersCount" class="sb-count">0</span></span>
-                <button id="btnMeshRescan" type="button" class="link-btn">刷新</button>
-              </div>
-              <div class="inset-group" id="meshPeersList"></div>
-              <div id="meshProxyTip" class="mesh-tip-line hidden">
-                提示：检测到代理网卡<span id="meshProxyName" class="mono-inline"></span>，若搜不到对方，请在代理软件中将<span class="mono-inline">10.126.126.0/24</span>设为直连。
-              </div>
-            </div>
-
-            <!-- Quiet Bottom Network Settings + Collapsed Technical Details -->
-            <div class="inset-group mesh-bottom-group">
-              <div class="set-row">
-                <div class="set-info">
-                  <div class="set-title">启动时自动连回已绑定设备</div>
-                  <div class="set-desc" id="meshAutoStartDesc">打开 AirPane 后自动使用当前口令恢复连接</div>
-                </div>
-                <label class="apple-switch"><input type="checkbox" id="swMeshAutoStart" /><span class="slider"></span></label>
-              </div>
-
-              <div class="set-row mesh-sub-row hidden" id="meshElevRow">
-                <div class="set-info">
-                  <div class="set-desc">开启「开机自动启动（高权限）」后，重启可免弹窗静默连回</div>
-                </div>
-                <button id="btnMeshEnableElev" type="button" class="btn btn-secondary xs">一键启用</button>
-              </div>
-
-              <div class="set-row">
-                <div class="set-info">
-                  <div class="set-title">Windows 防火墙放行</div>
-                  <div class="set-desc">连接超时或被拦截时点此一键修复</div>
-                </div>
-                <button id="btnTpFirewall" class="btn btn-secondary xs">一键配置</button>
-              </div>
-
-              <details id="meshAdvDetails" class="mesh-adv">
-                <summary class="mesh-adv-sum">
-                  <span>高级选项（底层引擎与节点）</span>
-                  <span id="meshCompSummary" class="mesh-adv-tag">EasyTier</span>
-                </summary>
-                <div class="mesh-adv-body">
-                  <div class="set-row">
-                    <div class="set-info">
-                      <div class="set-title">本机虚拟地址</div>
-                      <div class="set-desc">跨网直连分配的内部地址</div>
-                    </div>
-                    <div class="set-ctrl">
-                      <code id="meshVipVal" class="mono-inline">未分配</code>
-                      <button id="btnMeshCopyVip" type="button" class="btn btn-secondary xs hidden">复制</button>
-                    </div>
-                  </div>
-                  <div class="set-row">
-                    <div class="set-info">
-                      <div class="set-title" id="meshCompTitle">EasyTier 独立组件 (LGPL-3.0)</div>
-                      <div class="set-desc">
-                        <span id="meshCompDesc">按需从官方下载并校验 SHA-256</span>
-                        <span class="mesh-adv-links">
-                          · <button id="btnMeshOpenRel" type="button" class="link-btn">官网</button>
-                          <span id="meshOpenDirWrap" class="hidden"> · <button id="btnMeshOpenDir" type="button" class="link-btn">打开目录</button></span>
-                        </span>
-                      </div>
-                    </div>
-                    <div class="set-ctrl">
-                      <button id="btnMeshDlUpdate" type="button" class="btn btn-secondary xs">下载</button>
-                      <button id="btnMeshImportZip" type="button" class="btn btn-secondary xs">导入 zip</button>
-                      <button id="btnMeshUninstall" type="button" class="btn btn-danger xs hidden">卸载</button>
-                    </div>
-                  </div>
-                  <div class="form-row">
-                    <label for="meshAdvName">网络名称</label>
-                    <input id="meshAdvName" type="text" maxlength="64" placeholder="自动生成，如 ap-k7m4x9q2" />
-                  </div>
-                  <div class="form-row">
-                    <label for="meshAdvSecret">网络密钥</label>
-                    <input id="meshAdvSecret" type="password" maxlength="64" placeholder="所有设备保持一致" />
-                  </div>
-                  <div class="form-row">
-                    <label for="meshAdvPeers">引导节点</label>
-                    <input id="meshAdvPeers" type="text" placeholder="多个节点用英文逗号分隔，留空使用默认" />
-                  </div>
-                  <div class="form-row">
-                    <label for="meshAdvIPv4">指定虚拟 IP</label>
-                    <input id="meshAdvIPv4" type="text" placeholder="留空自动分配（推荐）" />
-                  </div>
-                  <div class="mesh-adv-foot">
-                    <div class="set-ctrl">
-                      <button id="btnMeshResetPeer" type="button" class="btn btn-secondary xs">恢复默认</button>
-                      <button id="btnMeshFetchPeers" type="button" class="btn btn-secondary xs">刷新节点</button>
-                    </div>
-                    <button id="btnMeshSaveAdv" type="button" class="btn btn-primary xs">保存并应用</button>
-                  </div>
-                  <div class="mesh-credit">
-                    跨网引擎由开源项目 <button id="btnMeshCreditLink" type="button" class="link-btn">EasyTier</button> (LGPL-3.0) 按需下载并独立运行
-                  </div>
-                </div>
-              </details>
-            </div>
-          </div>
-
-          <!-- TAB 4: ABOUT & UPDATES -->
+          <!-- TAB 3: ABOUT & UPDATES -->
           <div id="setTabAbout" class="set-panel hidden">
             <div class="inset-group">
               <div class="set-row">
@@ -760,6 +579,114 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- UNIFIED 2-CLICK CONNECT / PAIR MODAL (Replaces both Remote Assist & Settings->Network!) -->
+  <div id="connectModal" class="modal-backdrop hidden">
+    <div class="modal-card connect-modal-card" role="dialog" aria-modal="true" aria-labelledby="cmTitle">
+      <div class="cm-head">
+        <div class="cm-head-left">
+          <h3 id="cmTitle">连接新电脑</h3>
+          <span id="cmMeshPill" class="cm-pill hidden"></span>
+        </div>
+        <button id="btnCmClose" type="button" class="tool-btn sm-tool" title="关闭 (Esc)" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="cm-tabs seg-ctrl" role="tablist" aria-label="连接方式">
+        <button id="cmTabCode" type="button" class="seg-btn active" data-cm-tab="code" role="tab">连接码 / 地址</button>
+        <button id="cmTabPhrase" type="button" class="seg-btn" data-cm-tab="phrase" role="tab">暗号互通</button>
+      </div>
+
+      <!-- TAB A: Smart Paste (Connect Code or LAN IP) + 1-Click Share This PC -->
+      <div id="cmPaneCode" class="cm-pane">
+        <div class="cm-label">连另一台电脑</div>
+        <div class="cm-input-row">
+          <input id="cmInput" class="cm-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴连接码、IP 地址，或微信整段消息" />
+          <button id="btnCmPaste" type="button" class="btn btn-secondary sm">粘贴</button>
+        </div>
+        <div id="cmDetectHint" class="cm-detect-hint hidden"></div>
+
+        <div id="cmPinRow" class="cm-pin-row hidden">
+          <label for="cmPinInput">连接 PIN 码</label>
+          <input id="cmPinInput" class="input-sm pin-mono" type="password" maxlength="12" placeholder="6 位 PIN" />
+        </div>
+
+        <div class="cm-act-row">
+          <button id="btnCmFiles" type="button" class="btn btn-secondary hidden">文件传输</button>
+          <button id="btnCmConnect" type="button" class="btn btn-primary cm-flex-btn">立即连接</button>
+        </div>
+
+        <div class="cm-sep"><span>或让对方连这台电脑</span></div>
+
+        <div class="cm-share-card">
+          <div class="cm-share-top">
+            <div class="cm-share-host" id="cmHostName">本机</div>
+            <div class="cm-share-meta mono" id="cmHostMeta">--</div>
+          </div>
+          <div class="cm-share-btns">
+            <button id="btnCmCopyCode" type="button" class="btn btn-primary sm cm-flex-btn">复制本机连接码</button>
+            <button id="btnCmCopyLan" type="button" class="btn btn-secondary sm" title="仅同局域网可用">复制地址 + PIN</button>
+          </div>
+          <label class="cm-check">
+            <input type="checkbox" id="chkCmIncludePin" checked />
+            <span>连接码附带 PIN（绑自己的电脑，对方粘贴直接进桌面）</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- TAB B: Serverless Shared Passphrase ("Same Account" Experience) -->
+      <div id="cmPanePhrase" class="cm-pane hidden">
+        <p class="cm-phrase-desc">在你的所有电脑上输入<strong>同一句暗号</strong>（至少 6 位），免注册、免复制长链接，自动出现在「我的设备」中。</p>
+        <div class="cm-input-row">
+          <input id="cmPhraseInput" class="cm-input" type="password" maxlength="128" autocomplete="off" spellcheck="false" placeholder="输入自定义暗号，例如 home-pc-8866" />
+          <button id="btnCmPhraseToggle" type="button" class="btn btn-secondary sm">显示</button>
+        </div>
+        <div class="cm-act-row">
+          <button id="btnCmPhraseJoin" type="button" class="btn btn-primary cm-flex-btn">启用暗号并互通</button>
+        </div>
+        <div class="cm-footnote">暗号仅在本地通过 PBKDF2-SHA256 派生加密密钥，不经过任何账号服务器；首次进入桌面仍需校验 6 位 PIN 码。</div>
+
+        <div id="cmPeersWrap" class="cm-peers-wrap hidden">
+          <div class="cm-peers-head">
+            <span id="cmPeersLabel">当前跨网状态</span>
+            <button id="btnCmMeshStop" type="button" class="link-btn danger-link hidden">暂停互通</button>
+          </div>
+          <div id="cmPeersChips" class="cm-peers-chips"></div>
+          <div id="cmProxyTip" class="cm-proxy-tip hidden">
+            检测到代理网卡 <code id="cmProxyName" class="mono-inline"></code>，若搜不到对方请将 <code class="mono-inline">10.126.126.0/24</code> 设为直连。
+          </div>
+        </div>
+      </div>
+
+      <!-- Shared Contextual Progress / Status / Error Box -->
+      <div id="cmStatusArea" class="cm-status-area hidden">
+        <div id="cmProgWrap" class="upd-prog-wrap hidden">
+          <div class="upd-prog-bar"><div id="cmProgFill" class="upd-prog-fill" style="width:0%"></div></div>
+          <div class="upd-prog-meta">
+            <span id="cmProgMsg">准备中...</span>
+            <span class="mesh-prog-right">
+              <span id="cmProgSpeed">0%</span>
+              <button id="btnCmCancelDl" type="button" class="link-btn hidden">取消</button>
+            </span>
+          </div>
+        </div>
+        <div id="cmMsgRow" class="cm-msg-row hidden">
+          <span id="cmMsgText"></span>
+          <div class="cm-msg-acts">
+            <button id="btnCmRefreshPeers" type="button" class="btn btn-secondary xs hidden">刷新节点</button>
+            <button id="btnCmImportZip" type="button" class="btn btn-secondary xs hidden">导入本地包</button>
+          </div>
+        </div>
+        <div id="cmElevNudge" class="cm-elev-nudge hidden">
+          <span>开启开机自启后，重启可免弹窗自动在线</span>
+          <button id="btnCmEnableElev" type="button" class="link-btn">一键开启</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Device Details Sheet (tucks engineer info out of main view) -->

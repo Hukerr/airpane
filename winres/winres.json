@@ -11,7 +11,7 @@
       "0409": {
         "identity": {
           "name": "Hukerr.AirPane",
-          "version": "0.5.10.0"
+          "version": "0.5.11.0"
         },
         "description": "AirPane Ultra-Low-Latency Remote Desktop (LAN / Mesh VPN / IPv6)",
         "minimum-os": "win10",
@@ -35,29 +35,29 @@
     "#1": {
       "0000": {
         "fixed": {
-          "file_version": "0.5.10.0",
-          "product_version": "0.5.10.0"
+          "file_version": "0.5.11.0",
+          "product_version": "0.5.11.0"
         },
         "info": {
           "0409": {
             "CompanyName": "AirPane Open Source (github.com/Hukerr/airpane)",
             "FileDescription": "AirPane - Ultra-Low-Latency Remote Desktop & File Transfer (LAN / Mesh VPN / IPv6)",
-            "FileVersion": "0.5.10-beta",
+            "FileVersion": "0.5.11-beta",
             "InternalName": "AirPane",
             "LegalCopyright": "Copyright (c) 2026 Hukerr (MIT License)",
             "OriginalFilename": "AirPane.exe",
             "ProductName": "AirPane",
-            "ProductVersion": "0.5.10-beta"
+            "ProductVersion": "0.5.11-beta"
           },
           "0804": {
             "CompanyName": "AirPane 开源项目 (github.com/Hukerr/airpane)",
             "FileDescription": "AirPane · 局域网与跨网超低延迟远程桌面与双栏高速文件传输",
-            "FileVersion": "0.5.10-beta",
+            "FileVersion": "0.5.11-beta",
             "InternalName": "AirPane",
             "LegalCopyright": "Copyright (c) 2026 Hukerr (MIT License)",
             "OriginalFilename": "AirPane.exe",
             "ProductName": "AirPane",
-            "ProductVersion": "0.5.10-beta"
+            "ProductVersion": "0.5.11-beta"
           }
         }
       }

@@ -922,25 +922,93 @@ func (m *Manager) isProcessRunning() bool {
 	return isRPCPortalListening(portal)
 }
 
+func equalStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// BuildShareCode ensures local mesh credentials exist and encodes a one-click shareable code
+// with optional host metadata (PIN / hostname / LAN address / virtual IP).
+func (m *Manager) BuildShareCode(meta InviteMeta) string {
+	m.mu.Lock()
+	m.ensureCredentialsLocked()
+	cfg := m.cfg
+	m.mu.Unlock()
+	return BuildInviteCodeWithMeta(cfg, meta)
+}
+
+// JoinWithPayload applies a connection code from another computer, persists only mesh credentials
+// (never PIN), installs/starts EasyTier, and returns the decoded pairing hints for one-click auto-auth.
+func (m *Manager) JoinWithPayload(rawCode string, autoStartNow bool) (payload InvitePayload, downloading bool, err error) {
+	payload, err = ParseInvitePayload(rawCode)
+	if err != nil {
+		return InvitePayload{}, false, err
+	}
+	wasRunning := m.isProcessRunning()
+	m.mu.Lock()
+	same := m.cfg.NetworkName == payload.NetworkName &&
+		m.cfg.NetworkSecret == payload.NetworkSecret &&
+		equalStringSlice(m.cfg.Peers, payload.Peers)
+	if !same {
+		m.cfg.NetworkName = payload.NetworkName
+		m.cfg.NetworkSecret = payload.NetworkSecret
+		m.cfg.Peers = payload.Peers
+		m.cfg = NormalizeConfig(m.cfg)
+		if err := SaveConfig(m.cfgPath, m.cfg); err != nil {
+			m.mu.Unlock()
+			return InvitePayload{}, false, err
+		}
+	}
+	m.mu.Unlock()
+
+	if !autoStartNow || (same && wasRunning) {
+		return payload, false, nil
+	}
+	if wasRunning {
+		_ = m.stopInternal(false)
+	}
+	dl, err := m.StartOrInstall()
+	return payload, dl, err
+}
+
 // JoinWithInvite applies an invite code from another computer, persists it, and installs/starts EasyTier.
 func (m *Manager) JoinWithInvite(rawCode string, autoStartNow bool) (downloading bool, err error) {
-	name, secret, peers, err := ParseInviteCode(rawCode)
+	_, dl, err := m.JoinWithPayload(rawCode, autoStartNow)
+	return dl, err
+}
+
+// JoinWithPassphrase derives deterministic EasyTier network credentials from a user-chosen shared
+// passphrase (server-less "same account" pairing), saves mesh.json, and installs/starts EasyTier.
+func (m *Manager) JoinWithPassphrase(passphrase string, autoStartNow bool) (downloading bool, err error) {
+	name, secret, err := DeriveCredentialsFromPassphrase(passphrase)
 	if err != nil {
 		return false, err
 	}
 	wasRunning := m.isProcessRunning()
 	m.mu.Lock()
-	m.cfg.NetworkName = name
-	m.cfg.NetworkSecret = secret
-	m.cfg.Peers = peers
-	m.cfg = NormalizeConfig(m.cfg)
-	if err := SaveConfig(m.cfgPath, m.cfg); err != nil {
-		m.mu.Unlock()
-		return false, err
+	same := m.cfg.NetworkName == name && m.cfg.NetworkSecret == secret
+	if !same {
+		m.cfg.NetworkName = name
+		m.cfg.NetworkSecret = secret
+		if len(m.cfg.Peers) == 0 {
+			m.cfg.Peers = DefaultPeers()
+		}
+		m.cfg = NormalizeConfig(m.cfg)
+		if err := SaveConfig(m.cfgPath, m.cfg); err != nil {
+			m.mu.Unlock()
+			return false, err
+		}
 	}
 	m.mu.Unlock()
 
-	if !autoStartNow {
+	if !autoStartNow || (same && wasRunning) {
 		return false, nil
 	}
 	if wasRunning {

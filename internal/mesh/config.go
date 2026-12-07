@@ -1,7 +1,10 @@
 package mesh
 
 import (
+	"crypto/pbkdf2"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -12,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -331,9 +335,74 @@ func ValidateConfig(cfg Config) error {
 	return nil
 }
 
+const (
+	passphrasePBKDF2Iter = 120000
+	passphraseMinRunes   = 6
+	passphraseMaxRunes   = 128
+)
+
+var passphraseSalt = []byte("airpane-mesh-passphrase-v1")
+
+// InviteMeta holds optional peer metadata embedded in a one-click shareable invite code.
+// It is never persisted into mesh.json or EasyTier arguments; older AirPane versions ignore it.
+type InviteMeta struct {
+	PIN       string
+	Hostname  string
+	LANAddr   string
+	VirtualIP string
+}
+
+// InvitePayload is the decoded representation of a shareable AirPane connection code.
+type InvitePayload struct {
+	NetworkName   string   `json:"network_name"`
+	NetworkSecret string   `json:"network_secret"`
+	Peers         []string `json:"peers,omitempty"`
+	PIN           string   `json:"pin,omitempty"`
+	Hostname      string   `json:"hostname,omitempty"`
+	LANAddr       string   `json:"lan_addr,omitempty"`
+	VirtualIP     string   `json:"virtual_ip,omitempty"`
+}
+
+// DeriveCredentialsFromPassphrase deterministically derives a high-entropy EasyTier network name
+// and secret from a user-chosen shared passphrase using PBKDF2-SHA256 (zero account server needed).
+// Device access remains protected by each host's own 6-digit PIN.
+func DeriveCredentialsFromPassphrase(raw string) (name, secret string, err error) {
+	p := strings.TrimSpace(raw)
+	n := utf8.RuneCountInString(p)
+	if n < passphraseMinRunes {
+		return "", "", fmt.Errorf("暗号至少需要 %d 个字符（建议字母+数字，例如 home-pc-8866）", passphraseMinRunes)
+	}
+	if n > passphraseMaxRunes {
+		return "", "", fmt.Errorf("暗号长度不能超过 %d 个字符", passphraseMaxRunes)
+	}
+	key, err := pbkdf2.Key(sha256.New, p, passphraseSalt, passphrasePBKDF2Iter, 20)
+	if err != nil {
+		return "", "", fmt.Errorf("派生暗号密钥失败: %w", err)
+	}
+	return "ap-" + hex.EncodeToString(key[:8]), hex.EncodeToString(key[8:20]), nil
+}
+
+func cleanInviteField(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n\t\x00") {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return s
+}
+
 // BuildInviteCode encodes a compact, copy-friendly AirPane mesh invite code.
 // It omits the peer parameter when using the standard official shared node.
 func BuildInviteCode(cfg Config) string {
+	return BuildInviteCodeWithMeta(cfg, InviteMeta{})
+}
+
+// BuildInviteCodeWithMeta encodes a backwards-compatible AirPane connection code with optional
+// one-click pairing hints (PIN, hostname, LAN address, virtual IP).
+func BuildInviteCodeWithMeta(cfg Config, meta InviteMeta) string {
 	cfg = NormalizeConfig(cfg)
 	if cfg.NetworkName == "" || cfg.NetworkSecret == "" {
 		return ""
@@ -346,11 +415,24 @@ func BuildInviteCode(cfg Config) string {
 			q.Add("p", p)
 		}
 	}
+	if pin := cleanInviteField(meta.PIN, 24); pin != "" {
+		q.Set("pin", pin)
+	}
+	if host := cleanInviteField(meta.Hostname, 64); host != "" {
+		q.Set("h", host)
+	}
+	if lan := cleanInviteField(meta.LANAddr, 96); lan != "" {
+		q.Set("l", lan)
+	}
+	if vip := cleanInviteField(meta.VirtualIP, 96); vip != "" {
+		q.Set("v", vip)
+	}
 	return InviteScheme + "://v1?" + q.Encode()
 }
 
-// ParseInviteCode parses an airpane-mesh://v1?n=...&s=... invite code (including friendly paste formats).
-func ParseInviteCode(raw string) (name, secret string, peers []string, err error) {
+// ParseInvitePayload parses an airpane-mesh://v1?n=...&s=... connection code (including optional
+// PIN/host/LAN hints and surrounding WeChat/QQ chat text).
+func ParseInvitePayload(raw string) (InvitePayload, error) {
 	s := strings.TrimSpace(raw)
 	s = strings.Trim(s, `"'`+"`“”‘’<>[]()（）")
 	s = strings.ReplaceAll(s, "？", "?")
@@ -358,26 +440,30 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 	s = strings.ReplaceAll(s, "＝", "=")
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return "", "", nil, fmt.Errorf("请先粘贴另一台电脑的组网口令")
+		return InvitePayload{}, fmt.Errorf("请先粘贴另一台电脑的连接码")
 	}
 
 	// Extract embedded airpane-mesh:// URI if the user copied a surrounding sentence (e.g. from WeChat/QQ)
 	low := strings.ToLower(s)
 	if idx := strings.Index(low, InviteScheme+"://"); idx >= 0 {
 		sub := s[idx:]
-		if end := strings.IndexAny(sub, " \t\r\n"); end > 0 {
+		if end := strings.IndexFunc(sub, func(r rune) bool {
+			return r <= 0x20 || r > 0x7e
+		}); end > 0 {
 			sub = sub[:end]
 		}
+		sub = strings.TrimRight(sub, `.,;:!?)"'`+"`>]")
 		u, uErr := url.Parse(sub)
 		if uErr != nil {
-			return "", "", nil, fmt.Errorf("组网口令格式有误，请重新复制完整口令")
+			return InvitePayload{}, fmt.Errorf("连接码格式有误，请重新复制完整连接码")
 		}
 		q := u.Query()
-		name = strings.TrimSpace(q.Get("n"))
-		secret = strings.TrimSpace(q.Get("s"))
+		name := strings.TrimSpace(q.Get("n"))
+		secret := strings.TrimSpace(q.Get("s"))
 		if name == "" || secret == "" {
-			return "", "", nil, fmt.Errorf("组网口令不完整（缺少名称或密码），请重新复制")
+			return InvitePayload{}, fmt.Errorf("连接码不完整（缺少名称或密码），请重新复制")
 		}
+		var peers []string
 		rawPeers := q["p"]
 		if len(rawPeers) > 0 {
 			peers, _ = filterRetiredPeers(CleanPeerList(rawPeers))
@@ -386,9 +472,17 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 			peers = DefaultPeers()
 		}
 		if vErr := ValidateConfig(Config{NetworkName: name, NetworkSecret: secret, Peers: peers}); vErr != nil {
-			return "", "", nil, vErr
+			return InvitePayload{}, vErr
 		}
-		return name, secret, peers, nil
+		return InvitePayload{
+			NetworkName:   name,
+			NetworkSecret: secret,
+			Peers:         peers,
+			PIN:           cleanInviteField(q.Get("pin"), 24),
+			Hostname:      cleanInviteField(q.Get("h"), 64),
+			LANAddr:       cleanInviteField(q.Get("l"), 96),
+			VirtualIP:     cleanInviteField(q.Get("v"), 96),
+		}, nil
 	}
 
 	// Friendly fallback: "ap-xxxx / secret123" or "ap-xxxx secret123"
@@ -397,7 +491,7 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 		parts := strings.SplitN(norm, "/", 2)
 		n, sec := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 		if n != "" && sec != "" {
-			return n, sec, DefaultPeers(), nil
+			return InvitePayload{NetworkName: n, NetworkSecret: sec, Peers: DefaultPeers()}, nil
 		}
 	}
 	fields := strings.Fields(norm)
@@ -405,10 +499,19 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 		n := strings.TrimPrefix(strings.TrimPrefix(fields[0], "名称:"), "name:")
 		sec := strings.TrimPrefix(strings.TrimPrefix(fields[1], "密码:"), "secret:")
 		if n != "" && sec != "" && !strings.Contains(n, "://") {
-			return n, sec, DefaultPeers(), nil
+			return InvitePayload{NetworkName: n, NetworkSecret: sec, Peers: DefaultPeers()}, nil
 		}
 	}
-	return "", "", nil, fmt.Errorf("无法识别该组网口令，请粘贴完整的 airpane-mesh://... 口令")
+	return InvitePayload{}, fmt.Errorf("无法识别该连接码，请粘贴完整的 airpane-mesh://... 连接码")
+}
+
+// ParseInviteCode parses an airpane-mesh://v1?n=...&s=... invite code (including friendly paste formats).
+func ParseInviteCode(raw string) (name, secret string, peers []string, err error) {
+	p, err := ParseInvitePayload(raw)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return p.NetworkName, p.NetworkSecret, p.Peers, nil
 }
 
 // ParsePeersOutput parses `easytier-cli -o json peer` output and extracts both the local
