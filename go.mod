@@ -1,6 +1,6 @@
 module airpane
 
-go 1.26.1
+go 1.26.11
 
 require (
 	github.com/go-ole/go-ole v1.3.0

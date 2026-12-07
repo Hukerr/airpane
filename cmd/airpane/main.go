@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -24,7 +26,29 @@ import (
 	"airpane/internal/winapi"
 )
 
+func initCrashLog() {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil || cfgDir == "" {
+		return
+	}
+	dir := filepath.Join(cfgDir, "AirPane")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	path := filepath.Join(dir, "crash.log")
+	if st, err := os.Stat(path); err == nil && st.Size() > 1<<20 {
+		_ = os.Truncate(path, 0)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+	_ = f.Close()
+}
+
 func main() {
+	initCrashLog()
 	winapi.EnablePerMonitorDPI()
 
 	// Unified multi-role flags (single AirPane.exe powers daemon, Hub UI, remote session, and dual-pane files!)
