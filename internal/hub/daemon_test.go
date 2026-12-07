@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -485,5 +487,346 @@ func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
 	resBlk := ctrl.probeHost(context.Background(), blockedAddr, "", false)
 	if resBlk.Online || resBlk.ErrorCode != "policy_blocked" || !strings.Contains(resBlk.ErrorHint, "仅限局域网") {
 		t.Fatalf("expected policy_blocked diagnostic, got %+v", resBlk)
+	}
+}
+
+func TestMergeDeviceEndpointsPrunesStaleDHCP(t *testing.T) {
+	existing := []protocol.NetworkEndpoint{
+		{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.13", Addr: "192.168.31.13:9477", Priority: 5},
+		{Kind: "lan", Label: "局域网", Interface: "WLAN", IP: "192.168.31.88", Addr: "192.168.31.88:9477", Priority: 10},
+		{Kind: "ipv6", Label: "IPv6", Interface: "以太网", IP: "240e::1", Addr: "[240e::1]:9477", Priority: 60},
+		{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", IP: "10.126.126.1", Addr: "10.126.126.1:9477", Encrypted: true, Priority: 24},
+		{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", IP: "fd00::1", Addr: "[fd00::1]:9477", Encrypted: true, Priority: 24},
+	}
+	incoming := []protocol.NetworkEndpoint{
+		{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.99", Addr: "192.168.31.99:9477", Priority: 5},
+		{Kind: "easytier", Label: "EasyTier", Interface: "", IP: "10.126.126.2", Addr: "10.126.126.2:9477", Encrypted: true, Priority: 24},
+	}
+	merged := mergeDeviceEndpoints(existing, incoming, "10.126.126.1:9477")
+	has := make(map[string]bool, len(merged))
+	for _, ep := range merged {
+		has[ep.Addr] = true
+	}
+	if has["10.126.126.1:9477"] {
+		t.Fatalf("stale EasyTier IPv4 must be pruned and not re-added via primaryAddr: %+v", merged)
+	}
+	if has["192.168.31.13:9477"] {
+		t.Fatalf("stale Ethernet IPv4 must be replaced by fresh address on same interface: %+v", merged)
+	}
+	for _, want := range []string{"192.168.31.99:9477", "192.168.31.88:9477", "[240e::1]:9477", "10.126.126.2:9477", "[fd00::1]:9477"} {
+		if !has[want] {
+			t.Fatalf("expected %s to remain after merge, got %+v", want, merged)
+		}
+	}
+
+	// Upsert without explicit in.Addr must advance cur.Addr when the old EasyTier DHCP IP is pruned,
+	// and must NEVER merge two distinct machines that happen to share a recycled DHCP IP.
+	store := &DeviceStore{
+		path:    filepath.Join(t.TempDir(), "devices.json"),
+		devices: make(map[string]SavedDevice),
+	}
+	devA := store.Upsert(SavedDevice{
+		Hostname: "DESKTOP-EMF4EP8",
+		MAC:      "fc:9d:05:67:04:d3",
+		Addr:     "10.126.126.1:9477",
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.13", Addr: "192.168.31.13:9477", Priority: 5},
+			{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", IP: "10.126.126.1", Addr: "10.126.126.1:9477", Encrypted: true, Priority: 24},
+		},
+	})
+	updatedA := store.Upsert(SavedDevice{
+		ID: devA.ID,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "easytier", Label: "EasyTier", IP: "10.126.126.2", Addr: "10.126.126.2:9477", Encrypted: true, Priority: 24},
+		},
+	})
+	if updatedA.Addr != "10.126.126.2:9477" {
+		t.Fatalf("expected cur.Addr to follow replacement EasyTier endpoint, got %q", updatedA.Addr)
+	}
+	store.Upsert(SavedDevice{
+		Hostname: "LAPTOP-OTHER",
+		MAC:      "aa:bb:cc:dd:ee:ff",
+		Addr:     "10.126.126.2:9477",
+	})
+	if len(store.List()) != 2 {
+		t.Fatalf("distinct MAC/hostname on recycled IP must not overwrite existing device: %+v", store.List())
+	}
+}
+
+func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
+	const remotePIN = "828102"
+	var selfHits atomic.Int32
+	selfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		selfHits.Add(1)
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "DESKTOP-C7K3L5V",
+				"version":  protocol.Version,
+				"pin_req":  true,
+			})
+		case "/api/info":
+			http.Error(w, "wrong pin", http.StatusUnauthorized)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer selfSrv.Close()
+	selfAddr := strings.TrimPrefix(selfSrv.URL, "http://")
+	selfHost, selfPortStr, err := net.SplitHostPort(selfAddr)
+	if err != nil {
+		t.Fatalf("split selfAddr: %v", err)
+	}
+	selfPort, err := strconv.Atoi(selfPortStr)
+	if err != nil {
+		t.Fatalf("parse selfPort: %v", err)
+	}
+
+	var remoteAddr string
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Intentionally slower than selfSrv (which replies in ~0-1ms) to reproduce the 1ms vs 16ms bug.
+		time.Sleep(30 * time.Millisecond)
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "DESKTOP-EMF4EP8",
+				"version":  protocol.Version,
+				"pin_req":  true,
+			})
+		case "/api/info":
+			if r.Header.Get("X-AirPane-PIN") != remotePIN {
+				http.Error(w, "wrong pin", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "DESKTOP-EMF4EP8",
+				MAC:      "fc:9d:05:67:04:d3",
+				Version:  protocol.Version,
+				Displays: []protocol.DisplayInfo{{ID: 1, Width: 1920, Height: 1080}},
+				Endpoints: []protocol.NetworkEndpoint{
+					{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.13", Addr: "192.168.31.13:9477", Priority: 5},
+					{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", Addr: remoteAddr, Encrypted: true, Priority: 24},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer remoteSrv.Close()
+	remoteAddr = strings.TrimPrefix(remoteSrv.URL, "http://")
+
+	// Fast 3rd PC (or same PIN!) reusing the stale EasyTier IP
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "LAPTOP-OTHER",
+				"version":  protocol.Version,
+				"pin_req":  true,
+			})
+		case "/api/info":
+			_ = json.NewEncoder(w).Encode(protocol.HostInfo{
+				Hostname: "LAPTOP-OTHER",
+				MAC:      "aa:bb:cc:dd:ee:ff",
+				Version:  protocol.Version,
+				Displays: []protocol.DisplayInfo{{ID: 1, Width: 1920, Height: 1080}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer otherSrv.Close()
+	otherAddr := strings.TrimPrefix(otherSrv.URL, "http://")
+
+	deadSrv := httptest.NewServer(http.NotFoundHandler())
+	deadLANAddr := strings.TrimPrefix(deadSrv.URL, "http://")
+	deadSrv.Close()
+
+	// 1. Self DHCP swap: selfAddr must be skipped without any HTTP request, remoteAddr must win & prune selfAddr.
+	store := &DeviceStore{
+		path:    filepath.Join(t.TempDir(), "devices.json"),
+		devices: make(map[string]SavedDevice),
+	}
+	saved := store.Upsert(SavedDevice{
+		Alias:    "DESKTOP-EMF4EP8",
+		Hostname: "DESKTOP-EMF4EP8",
+		MAC:      "fc:9d:05:67:04:d3",
+		PIN:      remotePIN,
+		Addr:     selfAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "lan", Label: "局域网", Interface: "以太网", Addr: deadLANAddr, Priority: 5},
+			{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", Addr: selfAddr, Encrypted: true, Priority: 24},
+			{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", Addr: remoteAddr, Encrypted: true, Priority: 24},
+		},
+	})
+	ctrl := &daemonController{
+		devices:    store,
+		httpCli:    &http.Client{Timeout: 2 * time.Second},
+		pingCli:    &http.Client{Timeout: 2 * time.Second},
+		outgoing:   make(map[string]*OutgoingSession),
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+		selfIdentityFn: func() (map[string]bool, int, string, string) {
+			return map[string]bool{strings.ToLower(selfHost): true}, selfPort, "00:11:22:33:44:55", "DESKTOP-C7K3L5V"
+		},
+	}
+
+	res := ctrl.probeSavedDevice(context.Background(), saved, true)
+	if !res.Online || !res.AuthOK || res.ActiveAddr != remoteAddr {
+		t.Fatalf("expected remoteAddr %s with AuthOK=true, got %+v", remoteAddr, res)
+	}
+	if hits := selfHits.Load(); hits != 0 {
+		t.Fatalf("expected self address to be skipped before probing, got %d HTTP hits", hits)
+	}
+	list := store.List()
+	if len(list) != 1 || list[0].Addr != remoteAddr {
+		t.Fatalf("expected saved device addr updated to %s, got %+v", remoteAddr, list)
+	}
+	for _, ep := range list[0].Endpoints {
+		if ep.Addr == selfAddr {
+			t.Fatalf("expected stale selfAddr %s to be pruned from saved endpoints, got %+v", selfAddr, list[0].Endpoints)
+		}
+	}
+
+	// 2. All saved endpoints occupied by self -> offline host_mismatch (never fake PIN error)
+	onlySelf := SavedDevice{
+		ID:       saved.ID,
+		Hostname: "DESKTOP-EMF4EP8",
+		MAC:      "fc:9d:05:67:04:d3",
+		PIN:      remotePIN,
+		Addr:     selfAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "easytier", Label: "EasyTier", Addr: selfAddr, Encrypted: true, Priority: 24},
+		},
+	}
+	resSelfOnly := ctrl.probeSavedDevice(context.Background(), onlySelf, true)
+	if resSelfOnly.Online || resSelfOnly.ErrorCode != "host_mismatch" {
+		t.Fatalf("expected offline host_mismatch when only self addr remains, got %+v", resSelfOnly)
+	}
+
+	// 3. Third PC reusing old DHCP IP (even with matching PIN & 0ms RTT) must be rejected and must NOT overwrite saved record.
+	store3 := &DeviceStore{
+		path:    filepath.Join(t.TempDir(), "devices.json"),
+		devices: make(map[string]SavedDevice),
+	}
+	saved3 := store3.Upsert(SavedDevice{
+		Alias:    "DESKTOP-EMF4EP8",
+		Hostname: "DESKTOP-EMF4EP8",
+		MAC:      "fc:9d:05:67:04:d3",
+		PIN:      remotePIN,
+		Addr:     otherAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "easytier", Label: "EasyTier", Addr: otherAddr, Encrypted: true, Priority: 24},
+			{Kind: "easytier", Label: "EasyTier", Addr: remoteAddr, Encrypted: true, Priority: 24},
+		},
+	})
+	ctrl3 := &daemonController{
+		devices:    store3,
+		httpCli:    &http.Client{Timeout: 2 * time.Second},
+		pingCli:    &http.Client{Timeout: 2 * time.Second},
+		outgoing:   make(map[string]*OutgoingSession),
+		sessCmds:   make(map[string]*exec.Cmd),
+		filesProcs: make(map[string]*filesWindowEntry),
+	}
+	res3 := ctrl3.probeSavedDevice(context.Background(), saved3, true)
+	if !res3.Online || !res3.AuthOK || res3.ActiveAddr != remoteAddr {
+		t.Fatalf("expected real remoteAddr %s over faster wrong host %s, got %+v", remoteAddr, otherAddr, res3)
+	}
+	got3 := store3.List()
+	if len(got3) != 1 || got3[0].MAC != "fc:9d:05:67:04:d3" || got3[0].Hostname != "DESKTOP-EMF4EP8" {
+		t.Fatalf("wrong host auto-enriched saved device: %+v", got3)
+	}
+
+	// 4. Target offline, only wrong host replies on recycled IP -> host_mismatch (not auth_failed)
+	offlineSaved := SavedDevice{
+		ID:       saved3.ID,
+		Hostname: "DESKTOP-EMF4EP8",
+		MAC:      "fc:9d:05:67:04:d3",
+		PIN:      remotePIN,
+		Addr:     otherAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "lan", Label: "局域网", Addr: deadLANAddr, Priority: 5},
+			{Kind: "easytier", Label: "EasyTier", Addr: otherAddr, Encrypted: true, Priority: 24},
+		},
+	}
+	resMis := ctrl3.probeSavedDevice(context.Background(), offlineSaved, true)
+	if resMis.Online || resMis.ErrorCode != "host_mismatch" || resMis.Hostname != "" {
+		t.Fatalf("expected offline host_mismatch without hijacking hostname, got %+v", resMis)
+	}
+
+	// 5. Renamed remote PC keeping the same MAC must still connect when PIN is valid.
+	renamedSaved := SavedDevice{
+		ID:       saved3.ID,
+		Hostname: "OLD-PC-NAME",
+		MAC:      "fc:9d:05:67:04:d3",
+		PIN:      remotePIN,
+		Addr:     remoteAddr,
+	}
+	resRen := ctrl3.probeSavedDevice(context.Background(), renamedSaved, true)
+	if !resRen.Online || !resRen.AuthOK || resRen.Hostname != "DESKTOP-EMF4EP8" {
+		t.Fatalf("renamed PC with matching MAC should succeed, got %+v", resRen)
+	}
+
+	// 6. Cloned hostname (same hostname as local PC, different MAC) must still allow unauthenticated ping on remote IP.
+	clonedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"hostname": "DESKTOP-C7K3L5V",
+			"version":  protocol.Version,
+			"pin_req":  true,
+		})
+	}))
+	defer clonedSrv.Close()
+	clonedAddr := strings.TrimPrefix(clonedSrv.URL, "http://")
+	clonedSaved := SavedDevice{
+		ID:       "mac:99:88:77:66:55:44",
+		Hostname: "DESKTOP-C7K3L5V",
+		MAC:      "99:88:77:66:55:44",
+		Addr:     clonedAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "easytier", Label: "EasyTier", Addr: selfAddr, Encrypted: true, Priority: 24},
+			{Kind: "easytier", Label: "EasyTier", Addr: clonedAddr, Encrypted: true, Priority: 24},
+		},
+	}
+	resCloned := ctrl.probeSavedDevice(context.Background(), clonedSaved, false)
+	if !resCloned.Online || resCloned.ActiveAddr != clonedAddr {
+		t.Fatalf("cloned hostname on distinct remote IP should stay reachable, got %+v", resCloned)
+	}
+
+	// 7. AuthOK must win over a faster 401 endpoint even when both advertise the same hostname.
+	unauthSameHostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ping":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"hostname": "DESKTOP-EMF4EP8",
+				"version":  protocol.Version,
+				"pin_req":  true,
+			})
+		case "/api/info":
+			http.Error(w, "wrong pin", http.StatusUnauthorized)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer unauthSameHostSrv.Close()
+	unauthSameAddr := strings.TrimPrefix(unauthSameHostSrv.URL, "http://")
+	authPrefSaved := SavedDevice{
+		ID:       saved3.ID,
+		Hostname: "DESKTOP-EMF4EP8",
+		MAC:      "fc:9d:05:67:04:d3",
+		PIN:      remotePIN,
+		Addr:     unauthSameAddr,
+		Endpoints: []protocol.NetworkEndpoint{
+			{Kind: "easytier", Label: "EasyTier", Addr: unauthSameAddr, Encrypted: true, Priority: 24},
+			{Kind: "easytier", Label: "EasyTier", Addr: remoteAddr, Encrypted: true, Priority: 24},
+		},
+	}
+	resAuthPref := ctrl3.probeSavedDevice(context.Background(), authPrefSaved, true)
+	if !resAuthPref.Online || !resAuthPref.AuthOK || resAuthPref.ActiveAddr != remoteAddr {
+		t.Fatalf("expected authenticated route %s to beat faster 401 route %s, got %+v", remoteAddr, unauthSameAddr, resAuthPref)
 	}
 }

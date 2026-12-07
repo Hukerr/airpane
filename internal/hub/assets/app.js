@@ -219,29 +219,53 @@ function rebuildMergedDevices(liveList) {
     });
   }
 
-  const usedLive = new Set();
+  const isSameIdentity = (a, b) => {
+    if (!a || !b) return false;
+    const mA = (a.mac || '').trim().toLowerCase();
+    const mB = (b.mac || '').trim().toLowerCase();
+    if (mA && mB) return mA === mB;
+    const hA = (a.hostname || '').trim().toLowerCase();
+    const hB = (b.hostname || '').trim().toLowerCase();
+    if (hA && hB) return hA === hB;
+    return true;
+  };
+  const usedLive = new Map();
   const usedKeys = new Set();
+  const markAddrOwner = (rawAddr, mac, hostname) => {
+    const key = normAddr(rawAddr);
+    if (!key) return;
+    const list = usedLive.get(key);
+    const owner = { mac: mac || '', hostname: hostname || '' };
+    if (list) list.push(owner);
+    else usedLive.set(key, [owner]);
+  };
   const markDeviceKeys = (id, mac, hostname, addr, endpoints) => {
     if (id) usedKeys.add(id.toLowerCase());
     if (mac) usedKeys.add('mac:' + mac.toLowerCase());
     if (hostname) usedKeys.add('host:' + hostname.toLowerCase());
-    if (addr) usedLive.add(normAddr(addr));
+    if (addr) markAddrOwner(addr, mac, hostname);
     if (Array.isArray(endpoints)) {
       for (const ep of endpoints) {
-        if (ep && ep.addr) usedLive.add(normAddr(ep.addr));
+        if (ep && ep.addr) markAddrOwner(ep.addr, mac, hostname);
       }
     }
   };
   const out = [];
 
   for (const s of app.savedDevices) {
-    let live = (s.mac && app.liveByKey.get('mac:' + s.mac.toLowerCase())) ||
-      (s.hostname && app.liveByKey.get('host:' + s.hostname.toLowerCase())) ||
-      (s.addr && app.liveByKey.get('addr:' + normAddr(s.addr))) || null;
+    let live = (s.mac && app.liveByKey.get('mac:' + s.mac.toLowerCase())) || null;
+    if (!live && s.hostname) {
+      const hit = app.liveByKey.get('host:' + s.hostname.toLowerCase());
+      if (hit && isSameIdentity(s, hit)) live = hit;
+    }
+    if (!live && s.addr) {
+      const hit = app.liveByKey.get('addr:' + normAddr(s.addr));
+      if (hit && isSameIdentity(s, hit)) live = hit;
+    }
     if (!live && Array.isArray(s.endpoints)) {
       for (const ep of s.endpoints) {
         const hit = app.liveByKey.get('addr:' + normAddr(ep.addr));
-        if (hit) {
+        if (hit && isSameIdentity(s, hit)) {
           live = hit;
           break;
         }
@@ -288,7 +312,8 @@ function rebuildMergedDevices(liveList) {
   for (const h of app.liveByKey.values()) {
     const addr = formatHostPort(h.ip, h.port);
     const nAddr = normAddr(addr);
-    if (!nAddr || usedLive.has(nAddr) || seenAddr.has(nAddr)) continue;
+    const owners = usedLive.get(nAddr);
+    if (!nAddr || seenAddr.has(nAddr) || (owners && owners.some((o) => isSameIdentity(o, h)))) continue;
     const id = h.mac ? ('mac:' + h.mac.toLowerCase()) : (h.hostname ? ('host:' + h.hostname.toLowerCase()) : ('addr:' + nAddr));
     if (
       usedKeys.has(id.toLowerCase()) ||
@@ -824,7 +849,11 @@ async function verifyInlinePinAndConnect() {
   btn.disabled = true;
   btn.textContent = '验证中...';
   try {
-    const probe = await apiPost('/api/hub/probe', { addr: dev.addr, pin });
+    const probe = await apiPost('/api/hub/probe', {
+      device_id: dev.saved ? dev.id : '',
+      addr: dev.addr,
+      pin,
+    });
     if (!probe.online) {
       showToast(probe.error_hint || '设备无法连接');
       return;
@@ -834,12 +863,13 @@ async function verifyInlinePinAndConnect() {
       $('inlinePinInput').select();
       return;
     }
-    const preserveAlias = dev.saved && dev.alias && normAddr(dev.alias) !== normAddr(dev.addr);
+    const verifiedAddr = probe.active_addr || dev.addr;
+    const preserveAlias = dev.saved && dev.alias && normAddr(dev.alias) !== normAddr(dev.addr) && normAddr(dev.alias) !== normAddr(verifiedAddr);
     const res = await apiPost('/api/hub/devices/save', {
       id: dev.saved ? dev.id : '',
       alias: preserveAlias ? dev.alias : ((probe.info && probe.info.hostname) || dev.alias),
       hostname: (probe.info && probe.info.hostname) || dev.hostname,
-      addr: dev.addr,
+      addr: verifiedAddr,
       pin,
       mac: (probe.info && probe.info.mac) || dev.mac,
       favorite: dev.favorite,

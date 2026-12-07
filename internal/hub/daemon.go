@@ -109,8 +109,9 @@ type daemonController struct {
 	sessCmds   map[string]*exec.Cmd
 	filesProcs map[string]*filesWindowEntry
 
-	natMu    sync.RWMutex
-	natHints map[string]natDiscoveryHint
+	natMu          sync.RWMutex
+	natHints       map[string]natDiscoveryHint
+	selfIdentityFn func() (ips map[string]bool, port int, mac, hostname string)
 }
 
 func (d *daemonController) setNATHint(addr string, hint natDiscoveryHint) {
@@ -670,6 +671,121 @@ func (d *daemonController) closeSessionsByAddr(addr string) {
 	}
 }
 
+func (d *daemonController) getSelfIdentity() (ips map[string]bool, port int, mac, hostname string) {
+	if d.selfIdentityFn != nil {
+		return d.selfIdentityFn()
+	}
+	ips = make(map[string]bool)
+	if d.srv == nil {
+		return ips, 0, "", ""
+	}
+	snap := d.srv.Snapshot(false)
+	port = snap.Port
+	mac = strings.TrimSpace(snap.LANMAC)
+	hostname = strings.TrimSpace(snap.Hostname)
+	addIP := func(raw string) {
+		raw = strings.ToLower(strings.Trim(strings.TrimSpace(raw), "[]"))
+		if i := strings.IndexByte(raw, '%'); i >= 0 {
+			raw = raw[:i]
+		}
+		if raw != "" {
+			ips[raw] = true
+		}
+	}
+	addIP(snap.LANIP)
+	for _, ip := range snap.LANIPs {
+		addIP(ip)
+	}
+	for _, ep := range snap.Endpoints {
+		addIP(ep.IP)
+	}
+	// Inspect live non-loopback OS unicast addresses so a freshly assigned EasyTier/VPN
+	// DHCP IP is recognized immediately without waiting for Snapshot's cache refresh.
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil && !ipn.IP.IsLoopback() {
+					addIP(ipn.IP.String())
+				}
+			}
+		}
+	}
+	return ips, port, mac, hostname
+}
+
+func isSelfAddr(normAddr string, selfIPs map[string]bool, selfPort int) bool {
+	if selfPort <= 0 || len(selfIPs) == 0 || normAddr == "" {
+		return false
+	}
+	h, pStr, err := net.SplitHostPort(normAddr)
+	if err != nil {
+		return false
+	}
+	p, err := strconv.Atoi(pStr)
+	if err != nil || p != selfPort {
+		return false
+	}
+	h = strings.ToLower(strings.Trim(h, "[]"))
+	if i := strings.IndexByte(h, '%'); i >= 0 {
+		h = h[:i]
+	}
+	return selfIPs[h]
+}
+
+func isSameAsSelf(mac, hostname, selfMAC, selfHostname string) bool {
+	if selfMAC != "" && mac != "" {
+		return strings.EqualFold(strings.TrimSpace(mac), strings.TrimSpace(selfMAC))
+	}
+	if selfHostname != "" && hostname != "" {
+		return strings.EqualFold(strings.TrimSpace(hostname), strings.TrimSpace(selfHostname))
+	}
+	return false
+}
+
+func matchesSavedIdentity(saved SavedDevice, r ProbeResult, savedIsSelf bool, selfIPs map[string]bool, selfPort int, selfMAC, selfHostname string) bool {
+	resMAC := ""
+	if r.Info != nil {
+		resMAC = r.Info.MAC
+	}
+	if !savedIsSelf {
+		if isSelfAddr(r.ActiveAddr, selfIPs, selfPort) {
+			return false
+		}
+		if selfMAC != "" && resMAC != "" && strings.EqualFold(strings.TrimSpace(resMAC), strings.TrimSpace(selfMAC)) {
+			return false
+		}
+		if selfHostname != "" && r.Hostname != "" &&
+			strings.EqualFold(strings.TrimSpace(r.Hostname), strings.TrimSpace(selfHostname)) &&
+			!strings.EqualFold(strings.TrimSpace(saved.Hostname), strings.TrimSpace(selfHostname)) {
+			return false
+		}
+	}
+	return !identityConflicts(saved.MAC, saved.Hostname, resMAC, r.Hostname)
+}
+
+func hostMismatchResult(saved SavedDevice, r ProbeResult) ProbeResult {
+	target := saved.Hostname
+	if target == "" {
+		target = saved.Alias
+	}
+	hint := fmt.Sprintf("原地址 %s 当前响应的是另一台电脑（%s），目标设备可能已更换 IP 或离线，请等待刷新或点击「改地址」更新", r.ActiveAddr, r.Hostname)
+	if target != "" {
+		hint = fmt.Sprintf("原地址 %s 当前响应的是 %s，不是 %s（IP 可能已重新分配），请等待刷新或点击「改地址」更新", r.ActiveAddr, r.Hostname, target)
+	}
+	return ProbeResult{
+		Online:       false,
+		ActiveAddr:   r.ActiveAddr,
+		NetworkKind:  r.NetworkKind,
+		NetworkLabel: r.NetworkLabel,
+		ErrorCode:    "host_mismatch",
+		ErrorHint:    hint,
+	}
+}
+
 func resolveRouteMeta(addr string, endpoints []protocol.NetworkEndpoint) (kind, label string) {
 	norm := normalizeHostAddr(addr)
 	for _, ep := range endpoints {
@@ -856,35 +972,63 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 	}
 	d.clearNATHint(addr)
 
-	// Auto-enrich any matching saved device so it learns Hostname/MAC/GPU/Displays AND all Mesh/IPv6 Endpoints!
+	// Auto-enrich any matching saved device using strict priority (MAC -> Hostname -> Addr)
+	// so a recycled DHCP IP belonging to another machine (or self) never overwrites the wrong record.
 	gpu := ""
 	if len(info.Displays) > 0 {
 		gpu = info.Displays[0].AdapterName
 	}
-	for _, saved := range d.devices.List() {
-		sameAddr := deviceHasAddr(saved, addr)
-		sameMAC := info.MAC != "" && strings.EqualFold(saved.MAC, info.MAC)
-		sameHost := info.Hostname != "" && strings.EqualFold(saved.Hostname, info.Hostname)
-		if sameAddr || sameMAC || sameHost {
-			alias := saved.Alias
-			if alias == "" || strings.EqualFold(normalizeHostAddr(alias), addr) {
-				alias = info.Hostname
-			}
-			d.devices.Upsert(SavedDevice{
-				ID:           saved.ID,
-				Alias:        alias,
-				Hostname:     info.Hostname,
-				Addr:         addr,
-				Endpoints:    info.Endpoints,
-				MAC:          info.MAC,
-				GPU:          gpu,
-				BackendLabel: info.Caps.BackendLabel,
-				DisplayCount: len(info.Displays),
-				Version:      info.Version,
-				LastSeen:     time.Now().Unix(),
-			})
+	selfIPs, selfPort, selfMAC, selfHostname := d.getSelfIdentity()
+	respIsSelf := isSelfAddr(addr, selfIPs, selfPort) || isSameAsSelf(info.MAC, info.Hostname, selfMAC, selfHostname)
+	savedList := d.devices.List()
+	var matchedSaved *SavedDevice
+	for i := range savedList {
+		sv := &savedList[i]
+		if info.MAC != "" && strings.EqualFold(sv.MAC, info.MAC) {
+			matchedSaved = sv
 			break
 		}
+	}
+	if matchedSaved == nil && info.Hostname != "" {
+		for i := range savedList {
+			sv := &savedList[i]
+			if strings.EqualFold(sv.Hostname, info.Hostname) && !identityConflicts(info.MAC, info.Hostname, sv.MAC, sv.Hostname) {
+				matchedSaved = sv
+				break
+			}
+		}
+	}
+	if matchedSaved == nil {
+		for i := range savedList {
+			sv := &savedList[i]
+			if respIsSelf && !isSameAsSelf(sv.MAC, sv.Hostname, selfMAC, selfHostname) {
+				continue
+			}
+			if deviceHasAddr(*sv, addr) && !identityConflicts(info.MAC, info.Hostname, sv.MAC, sv.Hostname) {
+				matchedSaved = sv
+				break
+			}
+		}
+	}
+	if matchedSaved != nil && (!respIsSelf || isSameAsSelf(matchedSaved.MAC, matchedSaved.Hostname, selfMAC, selfHostname)) {
+		saved := *matchedSaved
+		alias := saved.Alias
+		if alias == "" || strings.EqualFold(normalizeHostAddr(alias), addr) {
+			alias = info.Hostname
+		}
+		d.devices.Upsert(SavedDevice{
+			ID:           saved.ID,
+			Alias:        alias,
+			Hostname:     info.Hostname,
+			Addr:         addr,
+			Endpoints:    info.Endpoints,
+			MAC:          info.MAC,
+			GPU:          gpu,
+			BackendLabel: info.Caps.BackendLabel,
+			DisplayCount: len(info.Displays),
+			Version:      info.Version,
+			LastSeen:     time.Now().Unix(),
+		})
 	}
 	return res
 }
@@ -899,6 +1043,10 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 		label string
 		prio  int
 	}
+	selfIPs, selfPort, selfMAC, selfHostname := d.getSelfIdentity()
+	savedIsSelf := isSameAsSelf(saved.MAC, saved.Hostname, selfMAC, selfHostname)
+	skippedSelf := make(map[string]bool)
+
 	var cands []cand
 	seen := make(map[string]bool)
 	addCand := func(rawAddr, kind, label string, prio int) {
@@ -911,6 +1059,10 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 			return
 		}
 		seen[key] = true
+		if !savedIsSelf && isSelfAddr(norm, selfIPs, selfPort) {
+			skippedSelf[key] = true
+			return
+		}
 		if kind == "" || label == "" {
 			k, l := resolveRouteMeta(norm, saved.Endpoints)
 			if kind == "" {
@@ -935,6 +1087,13 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 		addCand(ep.Addr, ep.Kind, ep.Label, ep.Priority)
 	}
 	if len(cands) == 0 {
+		if len(skippedSelf) > 0 {
+			return ProbeResult{
+				Online:    false,
+				ErrorCode: "host_mismatch",
+				ErrorHint: "该设备上次记录的地址已被本机占用（组网或局域网 IP 已重新分配），请等待对方上线后刷新，或点击「改地址」更新",
+			}
+		}
 		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "设备地址为空"}
 	}
 	if len(cands) == 1 {
@@ -942,6 +1101,12 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 		if res.NetworkKind == "" || res.NetworkLabel == "" || (res.NetworkLabel == "虚拟组网" && cands[0].label != "") {
 			res.NetworkKind = cands[0].kind
 			res.NetworkLabel = cands[0].label
+		}
+		if res.Online && !matchesSavedIdentity(saved, res, savedIsSelf, selfIPs, selfPort, selfMAC, selfHostname) {
+			return hostMismatchResult(saved, res)
+		}
+		if res.Online && !savedIsSelf && len(skippedSelf) > 0 {
+			d.devices.RemoveEndpoints(saved.ID, skippedSelf)
 		}
 		return res
 	}
@@ -983,8 +1148,17 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 	wg.Wait()
 
 	bestIdx := -1
+	var mismatchRes ProbeResult
+	hasMismatch := false
 	for i, r := range results {
 		if !r.Online {
+			continue
+		}
+		if !matchesSavedIdentity(saved, r, savedIsSelf, selfIPs, selfPort, selfMAC, selfHostname) {
+			if !hasMismatch {
+				mismatchRes = r
+				hasMismatch = true
+			}
 			continue
 		}
 		if bestIdx == -1 {
@@ -992,7 +1166,13 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 			continue
 		}
 		cur := results[bestIdx]
-		// Always prefer LAN when reachable; otherwise pick higher-priority (lower number) route, tie-break by RTT
+		// Prefer verified authenticated endpoints first, then higher-priority (lower number) route, tie-break by RTT.
+		if r.AuthOK != cur.AuthOK {
+			if r.AuthOK {
+				bestIdx = i
+			}
+			continue
+		}
 		curPrio := endpointPriorityForKind(cur.NetworkKind)
 		newPrio := endpointPriorityForKind(r.NetworkKind)
 		if newPrio < curPrio || (newPrio == curPrio && r.RTTMs < cur.RTTMs) {
@@ -1001,22 +1181,41 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 	}
 	if bestIdx >= 0 {
 		best := results[bestIdx]
-		if best.ActiveAddr != "" && !strings.EqualFold(normalizeHostAddr(saved.Addr), normalizeHostAddr(best.ActiveAddr)) {
-			// Remember the working route while preserving all previously learned endpoints (including LAN)!
-			d.devices.Upsert(SavedDevice{
-				ID:        saved.ID,
-				Addr:      best.ActiveAddr,
-				Endpoints: saved.Endpoints,
-				LastSeen:  time.Now().Unix(),
-			})
+		if !savedIsSelf && len(skippedSelf) > 0 {
+			d.devices.RemoveEndpoints(saved.ID, skippedSelf)
+		}
+		if best.ActiveAddr != "" {
+			curAddr := saved.Addr
+			for _, cur := range d.devices.List() {
+				if cur.ID == saved.ID {
+					curAddr = cur.Addr
+					break
+				}
+			}
+			if !strings.EqualFold(normalizeHostAddr(curAddr), normalizeHostAddr(best.ActiveAddr)) {
+				// Remember the winning route without re-injecting stale pre-probe saved.Endpoints!
+				var bestEps []protocol.NetworkEndpoint
+				if best.Info != nil {
+					bestEps = best.Info.Endpoints
+				}
+				d.devices.Upsert(SavedDevice{
+					ID:        saved.ID,
+					Addr:      best.ActiveAddr,
+					Endpoints: bestEps,
+					LastSeen:  time.Now().Unix(),
+				})
+			}
 		}
 		return best
 	}
-	// None online: preserve diagnostic from primary candidate (or any policy/NAT diagnostic if present)
+	// None online: preserve diagnostic from policy/NAT/firewall first, then host mismatch, else primary candidate.
 	for _, r := range results {
 		if r.ErrorCode == "policy_blocked" || r.ErrorCode == "nat_isolated" || r.ErrorCode == "firewall_blocked" {
 			return r
 		}
+	}
+	if hasMismatch {
+		return hostMismatchResult(saved, mismatchRes)
 	}
 	return results[0]
 }
@@ -1317,18 +1516,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/discover", func(w http.ResponseWriter, r *http.Request) {
 		snap := d.srv.Snapshot(false)
-		selfIPs := make(map[string]bool)
-		if snap.LANIP != "" {
-			selfIPs[strings.ToLower(snap.LANIP)] = true
-		}
-		for _, ip := range snap.LANIPs {
-			selfIPs[strings.ToLower(ip)] = true
-		}
-		for _, ep := range snap.Endpoints {
-			if ep.IP != "" {
-				selfIPs[strings.ToLower(ep.IP)] = true
-			}
-		}
+		selfIPs, _, _, _ := d.getSelfIdentity()
 
 		// Concurrently discover: (1) LAN + ZeroTier UDP hosts AND (2) Tailscale / EasyTier Mesh peers!
 		var (
@@ -1384,13 +1572,13 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}
 			for i := range savedSnapshot {
 				sv := &savedSnapshot[i]
-				if h.Hostname != "" && strings.EqualFold(sv.Hostname, h.Hostname) {
+				if h.Hostname != "" && strings.EqualFold(sv.Hostname, h.Hostname) && !identityConflicts(h.MAC, h.Hostname, sv.MAC, sv.Hostname) {
 					return sv
 				}
 			}
 			for i := range savedSnapshot {
 				sv := &savedSnapshot[i]
-				if deviceHasAddr(*sv, hAddr) || (repAddr != "" && deviceHasAddr(*sv, repAddr)) {
+				if (deviceHasAddr(*sv, hAddr) || (repAddr != "" && deviceHasAddr(*sv, repAddr))) && !identityConflicts(h.MAC, h.Hostname, sv.MAC, sv.Hostname) {
 					return sv
 				}
 			}

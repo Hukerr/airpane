@@ -75,45 +75,136 @@ func makeEndpointFromAddr(rawAddr string) (protocol.NetworkEndpoint, bool) {
 	}, true
 }
 
+func identityConflicts(macA, hostA, macB, hostB string) bool {
+	mA := strings.ToLower(strings.TrimSpace(macA))
+	mB := strings.ToLower(strings.TrimSpace(macB))
+	if mA != "" && mB != "" {
+		return mA != mB
+	}
+	hA := strings.ToLower(strings.TrimSpace(hostA))
+	hB := strings.ToLower(strings.TrimSpace(hostB))
+	if hA != "" && hB != "" {
+		return hA != hB
+	}
+	return false
+}
+
+func endpointIPFamily(ipStr, normAddr string) string {
+	raw := strings.Trim(strings.TrimSpace(ipStr), "[]")
+	if raw == "" && normAddr != "" {
+		if h, _, err := net.SplitHostPort(normAddr); err == nil {
+			raw = strings.Trim(h, "[]")
+		}
+	}
+	if i := strings.IndexByte(raw, '%'); i >= 0 {
+		raw = raw[:i]
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		return ""
+	}
+	if ip.To4() != nil {
+		return "v4"
+	}
+	return "v6"
+}
+
+func normalizeEndpoint(ep protocol.NetworkEndpoint) (protocol.NetworkEndpoint, bool) {
+	norm := protocol.NormalizeHostAddr(ep.Addr)
+	if norm == "" {
+		return protocol.NetworkEndpoint{}, false
+	}
+	ep.Addr = norm
+	if ep.IP == "" {
+		if h, _, err := net.SplitHostPort(norm); err == nil {
+			ep.IP = strings.Trim(h, "[]")
+		}
+	}
+	if ep.Kind == "" || ep.Label == "" {
+		k, l, _ := protocol.ClassifyHostAddr(norm)
+		if ep.Kind == "" {
+			ep.Kind = k
+		}
+		if ep.Label == "" {
+			ep.Label = l
+		}
+	}
+	if ep.Priority <= 0 {
+		ep.Priority = endpointPriorityForKind(ep.Kind)
+	}
+	return ep, true
+}
+
 func mergeDeviceEndpoints(existing, incoming []protocol.NetworkEndpoint, primaryAddr string) []protocol.NetworkEndpoint {
+	out, _ := mergeDeviceEndpointsWithPruned(existing, incoming, primaryAddr)
+	return out
+}
+
+func mergeDeviceEndpointsWithPruned(existing, incoming []protocol.NetworkEndpoint, primaryAddr string) ([]protocol.NetworkEndpoint, map[string]protocol.NetworkEndpoint) {
 	byAddr := make(map[string]protocol.NetworkEndpoint)
+	pruned := make(map[string]protocol.NetworkEndpoint)
 	add := func(ep protocol.NetworkEndpoint, overwrite bool) {
-		norm := protocol.NormalizeHostAddr(ep.Addr)
-		if norm == "" {
+		ep, ok := normalizeEndpoint(ep)
+		if !ok {
 			return
 		}
-		ep.Addr = norm
-		if ep.IP == "" {
-			if h, _, err := net.SplitHostPort(norm); err == nil {
-				ep.IP = strings.Trim(h, "[]")
-			}
-		}
-		if ep.Kind == "" || ep.Label == "" {
-			k, l, _ := protocol.ClassifyHostAddr(norm)
-			if ep.Kind == "" {
-				ep.Kind = k
-			}
-			if ep.Label == "" {
-				ep.Label = l
-			}
-		}
-		if ep.Priority <= 0 {
-			ep.Priority = endpointPriorityForKind(ep.Kind)
-		}
-		key := strings.ToLower(norm)
+		key := strings.ToLower(ep.Addr)
 		prev, exists := byAddr[key]
 		if !exists || overwrite || (prev.Kind == "vpn" && ep.Kind != "vpn") || (prev.Label == "虚拟组网" && ep.Label != "虚拟组网") {
+			if exists && ep.Interface == "" && prev.Interface != "" {
+				ep.Interface = prev.Interface
+			}
 			byAddr[key] = ep
 		}
 	}
-	for _, ep := range existing {
+
+	normIncoming := make([]protocol.NetworkEndpoint, 0, len(incoming))
+	incomingKeys := make(map[string]bool, len(incoming))
+	replaceByKindFam := make(map[string]bool)
+	replaceByIfaceFam := make(map[string]bool)
+	for _, raw := range incoming {
+		ep, ok := normalizeEndpoint(raw)
+		if !ok {
+			continue
+		}
+		normIncoming = append(normIncoming, ep)
+		incomingKeys[strings.ToLower(ep.Addr)] = true
+		fam := endpointIPFamily(ep.IP, ep.Addr)
+		if fam != "" {
+			// EasyTier DHCP assigns a single virtual IP per address family; drop superseded IPs so
+			// recycled peer/self addresses never linger in devices.json after restarts.
+			if ep.Kind == "easytier" {
+				replaceByKindFam[ep.Kind+"|"+fam] = true
+			}
+			if iface := strings.ToLower(strings.TrimSpace(ep.Interface)); iface != "" {
+				replaceByIfaceFam[iface+"|"+fam] = true
+			}
+		}
+	}
+
+	for _, raw := range existing {
+		ep, ok := normalizeEndpoint(raw)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(ep.Addr)
+		if len(normIncoming) > 0 && !incomingKeys[key] {
+			fam := endpointIPFamily(ep.IP, ep.Addr)
+			iface := strings.ToLower(strings.TrimSpace(ep.Interface))
+			if fam != "" && (replaceByKindFam[ep.Kind+"|"+fam] || (iface != "" && replaceByIfaceFam[iface+"|"+fam])) {
+				pruned[key] = ep
+				continue
+			}
+		}
 		add(ep, false)
 	}
-	for _, ep := range incoming {
+	for _, ep := range normIncoming {
 		add(ep, true)
 	}
 	if ep, ok := makeEndpointFromAddr(primaryAddr); ok {
-		add(ep, false)
+		if _, wasPruned := pruned[strings.ToLower(ep.Addr)]; !wasPruned {
+			add(ep, false)
+		}
 	}
 	out := make([]protocol.NetworkEndpoint, 0, len(byAddr))
 	for _, ep := range byAddr {
@@ -128,7 +219,7 @@ func mergeDeviceEndpoints(existing, incoming []protocol.NetworkEndpoint, primary
 	if len(out) > 8 {
 		out = out[:8]
 	}
-	return out
+	return out, pruned
 }
 
 func deviceHasAddr(d SavedDevice, normAddr string) bool {
@@ -249,7 +340,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	}
 	if matchKey == "" && inHost != "" {
 		for k, ex := range s.devices {
-			if strings.EqualFold(ex.Hostname, inHost) {
+			if strings.EqualFold(ex.Hostname, inHost) && !identityConflicts(inMAC, inHost, ex.MAC, ex.Hostname) {
 				matchKey = k
 				break
 			}
@@ -257,7 +348,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	}
 	if matchKey == "" && inAddr != "" {
 		for k, ex := range s.devices {
-			if deviceHasAddr(ex, inAddr) {
+			if deviceHasAddr(ex, inAddr) && !identityConflicts(inMAC, inHost, ex.MAC, ex.Hostname) {
 				matchKey = k
 				break
 			}
@@ -289,7 +380,29 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 		cur.Addr = strings.TrimSpace(in.Addr)
 	}
 	if len(in.Endpoints) > 0 || cur.Addr != "" {
-		cur.Endpoints = mergeDeviceEndpoints(cur.Endpoints, in.Endpoints, cur.Addr)
+		merged, pruned := mergeDeviceEndpointsWithPruned(cur.Endpoints, in.Endpoints, cur.Addr)
+		cur.Endpoints = merged
+		if strings.TrimSpace(in.Addr) == "" && cur.Addr != "" && len(pruned) > 0 {
+			curKey := strings.ToLower(protocol.NormalizeHostAddr(cur.Addr))
+			if oldEP, wasPruned := pruned[curKey]; wasPruned {
+				oldFam := endpointIPFamily(oldEP.IP, oldEP.Addr)
+				replacement := ""
+				for _, raw := range in.Endpoints {
+					if ep, ok := normalizeEndpoint(raw); ok {
+						if ep.Kind == oldEP.Kind && endpointIPFamily(ep.IP, ep.Addr) == oldFam {
+							replacement = ep.Addr
+							break
+						}
+						if replacement == "" {
+							replacement = ep.Addr
+						}
+					}
+				}
+				if replacement != "" {
+					cur.Addr = replacement
+				}
+			}
+		}
 	}
 	if in.PIN != "" {
 		cur.PIN = in.PIN
@@ -370,6 +483,39 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 	s.devices[id] = cur
 	s.saveLocked()
 	return cur, true
+}
+
+func (s *DeviceStore) RemoveEndpoints(id string, drop map[string]bool) bool {
+	if id == "" || len(drop) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.devices[id]
+	if !ok {
+		return false
+	}
+	kept := make([]protocol.NetworkEndpoint, 0, len(cur.Endpoints))
+	changed := false
+	for _, ep := range cur.Endpoints {
+		key := strings.ToLower(protocol.NormalizeHostAddr(ep.Addr))
+		if key != "" && drop[key] {
+			changed = true
+			continue
+		}
+		kept = append(kept, ep)
+	}
+	if !changed {
+		return false
+	}
+	cur.Endpoints = kept
+	curKey := strings.ToLower(protocol.NormalizeHostAddr(cur.Addr))
+	if curKey != "" && drop[curKey] && len(kept) > 0 {
+		cur.Addr = kept[0].Addr
+	}
+	s.devices[id] = cur
+	s.saveLocked()
+	return true
 }
 
 func (s *DeviceStore) Delete(id string) {
