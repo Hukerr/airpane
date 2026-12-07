@@ -19,6 +19,7 @@ import (
 	"airpane/internal/filesui"
 	"airpane/internal/host"
 	"airpane/internal/hub"
+	"airpane/internal/mesh"
 	"airpane/internal/updater"
 	"airpane/internal/winapi"
 )
@@ -52,6 +53,9 @@ func main() {
 	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
 	applyFirewallTCP := flag.String("apply-firewall-tcp", "", "内部参数：提权配置本机 TCP 防火墙放行端口")
 	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
+	easyTierSup := flag.Bool("easytier-supervisor", false, "内部参数：提权托管内置 EasyTier 跨网组网进程")
+	easyTierDir := flag.String("easytier-dir", "", "内部参数：EasyTier 数据根目录")
+	easyTierParent := flag.Int("easytier-parent", 0, "内部参数：主守护进程 PID")
 
 	flag.Parse()
 
@@ -59,6 +63,14 @@ func main() {
 	if *applyFirewallTCP != "" || *applyFirewallUDP != "" {
 		if err := winapi.ApplyFirewallRulesLocal(*applyFirewallTCP, *applyFirewallUDP); err != nil {
 			log.Fatalf("配置 Windows 防火墙规则失败: %v", err)
+		}
+		return
+	}
+
+	// Role 0b: UAC-elevated EasyTier mesh supervisor (exits automatically on stop signal or parent daemon exit)
+	if *easyTierSup {
+		if err := mesh.RunSupervisor(*easyTierDir, *easyTierParent); err != nil {
+			log.Fatalf("EasyTier 托管进程退出: %v", err)
 		}
 		return
 	}

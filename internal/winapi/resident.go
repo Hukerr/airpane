@@ -461,6 +461,11 @@ type shellExecuteInfoW struct {
 	hProcess       uintptr
 }
 
+// IsCurrentProcessElevated reports whether the current process holds an elevated administrator token.
+func IsCurrentProcessElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
 // ShellExecuteRunAs launches an executable with native Windows UAC elevation ("runas")
 // via shell32!ShellExecuteExW — completely avoiding PowerShell or cmd.exe wrappers.
 func ShellExecuteRunAs(exe, params string, wait bool) error {

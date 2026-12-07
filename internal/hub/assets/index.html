@@ -55,6 +55,18 @@
           <span class="nav-meta" id="sbIncomingBadge"></span>
         </button>
 
+        <button class="nav-item" id="navMesh" data-view="mesh">
+          <span class="nav-ic">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18" />
+            </svg>
+          </span>
+          <span class="nav-label">跨网组网</span>
+          <span class="nav-dot hidden" id="sbMeshDot"></span>
+          <span class="nav-meta" id="sbMeshBadge"></span>
+        </button>
+
         <button class="nav-item" id="navSettings" data-view="settings">
           <span class="nav-ic">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -96,9 +108,10 @@
             </svg>
           </div>
           <h2>暂未发现其他电脑</h2>
-          <p>在被控电脑打开 AirPane 即可自动发现（支持局域网、Tailscale、EasyTier、ZeroTier）；也可直接输入 IP / IPv6 连接。</p>
+          <p>在被控电脑打开 AirPane 即可自动发现；如果两台电脑连的不是同一个路由器，或出门在外，可一键开启「跨网组网」免注册直连。</p>
           <div class="empty-btns">
             <button id="btnEmptyRescan" class="btn btn-primary">重新扫描</button>
+            <button id="btnEmptyMesh" class="btn btn-secondary">开启跨网组网</button>
             <button id="btnEmptyQuick" class="btn btn-secondary">手动输入地址</button>
           </div>
         </div>
@@ -240,6 +253,7 @@
               </div>
             </div>
             <div class="inline-bar-ctrl">
+              <button id="btnDiagMesh" class="btn btn-primary sm hidden">开启跨网组网</button>
               <button id="btnDiagRetry" class="btn btn-secondary sm">重新检测</button>
               <button id="btnDiagEdit" class="btn btn-secondary sm">修改地址</button>
             </div>
@@ -436,7 +450,160 @@
         </div>
       </section>
 
-      <!-- VIEW 4: SETTINGS -->
+      <!-- VIEW 4: BUILT-IN EASYTIER MESH VPN -->
+      <section id="viewMesh" class="stage-view hidden">
+        <div class="narrow-stage">
+          <div class="view-head">
+            <div class="mesh-head-line">
+              <h1>跨网组网</h1>
+              <span id="meshStatusPill" class="status-pill offline">
+                <span class="status-dot"></span>
+                <span id="meshStatusPillText">未开启</span>
+              </span>
+            </div>
+            <p>两台电脑连的不是同一个路由器，或者出门在外时，用同一个「组网口令」就能自动连成局域网，免费且无需注册账号。</p>
+          </div>
+
+          <div id="meshProxyBanner" class="alert-bar hidden">
+            <div>
+              <strong>检测到代理软件正在运行</strong>
+              <p>本机当前开启了代理虚拟网卡（<span id="meshProxyName" class="mono-inline"></span>）。如遇组网后连不上对方，请在代理软件中将 <span class="mono-inline">10.126.126.0/24</span> 设为直连。</p>
+            </div>
+          </div>
+
+          <div class="group-cap">一键组网</div>
+          <div class="inset-group">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-title" id="meshMainTitle">未开启跨网组网</div>
+                <div class="set-desc" id="meshMainDesc">首次开启会自动从 EasyTier 官方下载核心组件（约 31 MB），并弹一次 Windows 管理员权限确认用来创建虚拟网卡。</div>
+              </div>
+              <div class="set-ctrl">
+                <button id="btnMeshStart" class="btn btn-primary xs">一键开启组网</button>
+                <button id="btnMeshJoin" class="btn btn-secondary xs">粘贴口令加入</button>
+                <button id="btnMeshRescan" class="btn btn-secondary xs hidden">扫描设备</button>
+                <button id="btnMeshStop" class="btn btn-danger xs hidden">停止组网</button>
+              </div>
+            </div>
+
+            <div id="meshProgArea" class="upd-extra hidden">
+              <div id="meshProgWrap" class="upd-prog-wrap hidden">
+                <div class="upd-prog-bar"><div id="meshProgFill" class="upd-prog-fill" style="width:0%"></div></div>
+                <div class="upd-prog-meta">
+                  <span id="meshProgMsg">准备中...</span>
+                  <span class="mesh-prog-right">
+                    <span id="meshProgSpeed">0%</span>
+                    <button id="btnMeshCancelDl" class="link-btn hidden">取消</button>
+                  </span>
+                </div>
+              </div>
+              <div id="meshErrBox" class="mesh-err-box hidden"></div>
+              <pre id="meshLogBox" class="upd-notes mesh-log hidden"></pre>
+            </div>
+
+            <div id="meshVipRow" class="set-row hidden">
+              <div class="set-info">
+                <div class="set-title">本机虚拟地址 <span class="net-badge enc">加密隧道</span></div>
+                <div class="set-desc">同组网电脑可直接通过此地址远程控制或传输文件</div>
+              </div>
+              <div class="set-ctrl">
+                <span class="addr-val compact" id="meshVipVal">分配中...</span>
+                <button id="btnMeshCopyVip" class="btn btn-secondary xs">复制</button>
+                <button id="btnMeshCopyVipPin" class="btn btn-secondary xs">复制+PIN</button>
+              </div>
+            </div>
+
+            <div id="meshCodeRow" class="set-row hidden">
+              <div class="set-info">
+                <div class="set-title">组网口令</div>
+                <div class="set-desc">发给另一台电脑，在它的「跨网组网 → 粘贴口令加入」里粘贴即可自动互通</div>
+                <div class="mesh-code-line">
+                  <code id="meshInviteVal" class="mesh-code-chip">airpane-mesh://••••••••••••</code>
+                </div>
+              </div>
+              <div class="set-ctrl mesh-code-btns">
+                <button id="btnMeshCopyCode" class="btn btn-primary xs">复制口令</button>
+                <button id="btnMeshToggleCode" class="btn btn-secondary xs">显示</button>
+                <button id="btnMeshRotateCode" class="btn btn-secondary xs">换新口令</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="meshPeersSection" class="hidden">
+            <div class="group-cap">同组网在线电脑 <span id="meshPeersCount" class="sb-count">0</span></div>
+            <div class="inset-group" id="meshPeersList"></div>
+          </div>
+
+          <div class="group-cap">开机自动连接</div>
+          <div class="inset-group">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-title">启动 AirPane 时自动连回组网</div>
+                <div class="set-desc">重启电脑后自动使用当前口令重新连接（需配合下方高权限守护以跳过权限弹窗）</div>
+              </div>
+              <label class="apple-switch"><input type="checkbox" id="swMeshAutoStart" /><span class="slider"></span></label>
+            </div>
+            <div class="set-row" id="meshElevRow">
+              <div class="set-info">
+                <div class="set-title">开机免弹窗静默启动 <span id="meshElevBadge" class="net-badge hidden">已启用</span></div>
+                <div class="set-desc" id="meshElevDesc">创建虚拟网卡需要管理员权限，启用「高权限开机常驻守护」后每次开机自动静默连回</div>
+              </div>
+              <div class="set-ctrl">
+                <button id="btnMeshEnableElev" class="btn btn-secondary xs">一键启用</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="group-cap">组件管理与高级设置</div>
+          <div class="inset-group">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-title" id="meshCompTitle">EasyTier 组件 · 尚未下载</div>
+                <div class="set-desc" id="meshCompDesc">按需从官方 GitHub 下载并校验 SHA-256；如果被控端下载较慢，可把官方 zip 拷过来本地导入</div>
+              </div>
+              <div class="set-ctrl mesh-comp-btns">
+                <button id="btnMeshDlUpdate" class="btn btn-secondary xs">下载组件</button>
+                <button id="btnMeshImportZip" class="btn btn-secondary xs">导入本地 zip</button>
+                <button id="btnMeshOpenRel" class="btn btn-secondary xs">官网下载页</button>
+                <button id="btnMeshOpenDir" class="btn btn-secondary xs hidden">目录</button>
+                <button id="btnMeshUninstall" class="btn btn-danger xs hidden">卸载</button>
+              </div>
+            </div>
+
+            <details id="meshAdvDetails" class="mesh-adv">
+              <summary class="mesh-adv-sum">高级参数设置（一般无需修改）</summary>
+              <div class="mesh-adv-body">
+                <div class="form-row">
+                  <label for="meshAdvName">组网名称</label>
+                  <input id="meshAdvName" type="text" maxlength="64" placeholder="自动生成，如 ap-k7m4x9q2" />
+                </div>
+                <div class="form-row">
+                  <label for="meshAdvSecret">组网密码</label>
+                  <input id="meshAdvSecret" type="password" maxlength="64" placeholder="两台电脑保持一致" />
+                </div>
+                <div class="form-row">
+                  <label for="meshAdvPeers">牵线节点</label>
+                  <input id="meshAdvPeers" type="text" placeholder="tcp://public.easytier.top:11010" />
+                </div>
+                <div class="form-row">
+                  <label for="meshAdvIPv4">虚拟 IP（可选）</label>
+                  <input id="meshAdvIPv4" type="text" placeholder="留空自动分配（推荐），如 10.126.126.2" />
+                </div>
+                <div class="mesh-adv-foot">
+                  <button id="btnMeshResetPeer" type="button" class="btn btn-secondary xs">恢复官方公益节点</button>
+                  <button id="btnMeshSaveAdv" type="button" class="btn btn-primary xs">保存并应用</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div class="mesh-credit">
+            跨网组网由开源项目 <button id="btnMeshCreditLink" type="button" class="link-btn">EasyTier</button> (LGPL-3.0) 按需下载并以独立进程驱动 · 仅在两台电脑无法直连时经公益节点牵线中转
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SETTINGS -->
       <section id="viewSettings" class="stage-view hidden">
         <div class="narrow-stage">
           <div class="view-head">
@@ -563,6 +730,23 @@
       <div class="modal-actions">
         <button id="btnEditCancel" class="btn btn-secondary sm">取消</button>
         <button id="btnEditSave" class="btn btn-primary sm">保存更改</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Glass Join Mesh Invite Modal -->
+  <div id="meshJoinModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>加入已有跨网组网</h3>
+      <p class="modal-sub">粘贴另一台电脑复制的「组网口令」（支持直接粘贴微信 / QQ 发来的整段消息），无需注册账号。</p>
+      <div class="m-field">
+        <label for="meshJoinInput">组网口令</label>
+        <input id="meshJoinInput" type="text" placeholder="airpane-mesh://v1?n=ap-...&s=..." />
+      </div>
+      <div id="meshJoinErr" class="err-hint hidden"></div>
+      <div class="modal-actions">
+        <button id="btnMeshJoinCancel" class="btn btn-secondary sm">取消</button>
+        <button id="btnMeshJoinConfirm" class="btn btn-primary sm">确认并加入</button>
       </div>
     </div>
   </div>

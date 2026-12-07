@@ -44,6 +44,9 @@ func TestStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(cursorInfo{}); got != 24 {
 		t.Fatalf("cursorInfo size = %d, want 24", got)
 	}
+	if got := unsafe.Sizeof(openFileNameW{}); got != 152 {
+		t.Fatalf("openFileNameW size = %d, want 152", got)
+	}
 	if got := unsafe.Sizeof(shellExecuteInfoW{}); got != 112 {
 		t.Fatalf("shellExecuteInfoW size = %d, want 112", got)
 	}

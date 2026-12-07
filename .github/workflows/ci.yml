@@ -55,7 +55,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
           go test -run=^$ ./...
           if ($LASTEXITCODE -ne 0) { throw "test compilation failed" }
-          go test -count=1 ./internal/protocol ./internal/discovery ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub
+          go test -count=1 ./internal/protocol ./internal/discovery ./internal/mesh ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub
           if ($LASTEXITCODE -ne 0) { throw "core unit tests failed" }
           go test -count=1 -run "TestStructSizes|TestClipboard|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestProxy|TestDirectLAN" ./internal/winapi
           if ($LASTEXITCODE -ne 0) { throw "winapi unit tests failed" }

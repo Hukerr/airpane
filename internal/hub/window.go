@@ -111,6 +111,13 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 	_ = w.Bind("hubCloseToTray", func() {
 		w.Terminate()
 	})
+	_ = w.Bind("hubPickZipFile", func() string {
+		p, err := winapi.PickZipFile(hwnd, "选择 EasyTier 官方 Windows 压缩包 (.zip)")
+		if err != nil {
+			return ""
+		}
+		return p
+	})
 
 	w.Navigate(fmt.Sprintf("http://%s/", ln.Addr().String()))
 	w.Run()

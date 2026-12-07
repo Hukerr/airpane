@@ -1,0 +1,1145 @@
+//go:build windows
+
+package mesh
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"airpane/internal/discovery"
+	"airpane/internal/protocol"
+	"airpane/internal/winapi"
+)
+
+// Manager owns the lifecycle of AirPane's on-demand EasyTier mesh VPN engine:
+// official GitHub Release download (with SHA-256 verification), offline ZIP import,
+// safe direct or UAC-elevated supervision, and live peer/virtual-IP status reporting.
+type Manager struct {
+	baseDir    string
+	installDir string
+	runDir     string
+	cfgPath    string
+	latestURL  string
+	listURL    string
+
+	metaCli  *http.Client
+	dlCli    *http.Client
+	childJob *winapi.ProcessJob
+
+	onChange func()
+
+	mu              sync.RWMutex
+	cfg             Config
+	stage           string
+	percent         int
+	downloadedBytes int64
+	totalBytes      int64
+	speedBps        float64
+	message         string
+	lastErr         string
+	busyDownload    bool
+	cancelDownload  context.CancelFunc
+
+	directCmd *exec.Cmd
+	directLog *os.File
+	stopNonce string
+
+	statusCacheMu   sync.Mutex
+	cachedAt        time.Time
+	cachedRunning   bool
+	cachedVIP       string
+	cachedPeers     []PeerStatus
+	cachedTaskAt    time.Time
+	cachedTaskValue bool
+	cachedProxyAt   time.Time
+	cachedProxyOn   bool
+	cachedProxyName string
+}
+
+// NewManager creates an EasyTier Manager backed by %APPDATA%\AirPane (when baseDir is empty).
+func NewManager(baseDir string, childJob *winapi.ProcessJob, onChange func()) *Manager {
+	if strings.TrimSpace(baseDir) == "" {
+		baseDir = DefaultBaseDir()
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err == nil {
+		baseDir = absBase
+	}
+	cfgPath := filepath.Join(baseDir, "mesh.json")
+	installDir := installDirForBase(baseDir)
+	runDir := runDirForBase(baseDir)
+	cfg := LoadConfig(cfgPath)
+
+	if cfg.Version == "" {
+		if vb, err := os.ReadFile(filepath.Join(installDir, "version.txt")); err == nil {
+			cfg.Version = strings.TrimSpace(string(vb))
+		}
+	}
+
+	netTr := winapi.NewInternetTransport()
+	return &Manager{
+		baseDir:    baseDir,
+		installDir: installDir,
+		runDir:     runDir,
+		cfgPath:    cfgPath,
+		latestURL:  EasyTierLatestAPI,
+		listURL:    EasyTierRelListAPI,
+		metaCli:    &http.Client{Timeout: 12 * time.Second, Transport: netTr},
+		dlCli:      &http.Client{Timeout: 0, Transport: netTr},
+		childJob:   childJob,
+		onChange:   onChange,
+		cfg:        cfg,
+		stage:      "idle",
+		message:    "未开启",
+	}
+}
+
+func (m *Manager) coreExePath() string {
+	return filepath.Join(m.installDir, "easytier-core.exe")
+}
+
+func (m *Manager) cliExePath() string {
+	return filepath.Join(m.installDir, "easytier-cli.exe")
+}
+
+// IsInstalled reports whether both easytier-core.exe and easytier-cli.exe exist in installDir.
+func (m *Manager) IsInstalled() bool {
+	return hasPEMagic(m.coreExePath()) && hasPEMagic(m.cliExePath())
+}
+
+// InstallDir returns the directory where EasyTier binaries are stored.
+func (m *Manager) InstallDir() string {
+	return m.installDir
+}
+
+func (m *Manager) notifyChanged() {
+	if m.onChange != nil {
+		go m.onChange()
+	}
+}
+
+func (m *Manager) invalidateLiveCache() {
+	m.statusCacheMu.Lock()
+	m.cachedAt = time.Time{}
+	m.statusCacheMu.Unlock()
+}
+
+func (m *Manager) setProgress(stage string, pct int, dl, total int64, speed float64, msg, errStr string) {
+	m.mu.Lock()
+	m.stage = stage
+	m.percent = pct
+	m.downloadedBytes = dl
+	m.totalBytes = total
+	m.speedBps = speed
+	m.message = msg
+	m.lastErr = errStr
+	m.mu.Unlock()
+}
+
+// ensureCredentials populates a fresh random network name & secret if none are configured yet.
+func (m *Manager) ensureCredentialsLocked() {
+	if m.cfg.NetworkName == "" || m.cfg.NetworkSecret == "" {
+		m.cfg.NetworkName, m.cfg.NetworkSecret = GenerateCredentials()
+		m.cfg = NormalizeConfig(m.cfg)
+		_ = SaveConfig(m.cfgPath, m.cfg)
+	}
+}
+
+// MaybeAutoStart starts EasyTier quietly on daemon startup when AutoStart + Enabled are set.
+// If the daemon is already elevated (e.g. via AirPane's high-privilege scheduled task),
+// it connects silently with zero UAC popup; otherwise it marks stage "needs_auth" politely.
+func (m *Manager) MaybeAutoStart() {
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	if !cfg.Enabled || !cfg.AutoStart || !m.IsInstalled() {
+		return
+	}
+	if cfg.NetworkName == "" || cfg.NetworkSecret == "" {
+		return
+	}
+	if winapi.IsCurrentProcessElevated() {
+		go func() {
+			if err := m.Start(); err != nil {
+				m.setProgress("error", 0, 0, 0, 0, "自动启动跨网组网失败", err.Error())
+			}
+		}()
+		return
+	}
+	// Do not ambush the user with an unexpected UAC popup on non-elevated launch.
+	m.setProgress("needs_auth", 0, 0, 0, 0, "等待管理员授权启动（开启「高权限开机常驻守护」后可免弹窗自动连）", "")
+}
+
+// CancelDownload aborts an active EasyTier release download.
+func (m *Manager) CancelDownload() {
+	m.mu.Lock()
+	c := m.cancelDownload
+	m.mu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
+// StartDownload fetches the latest official EasyTier Windows x86_64 ZIP from GitHub Releases
+// in the background, verifies SHA-256 digest when provided, extracts safely, and optionally
+// launches EasyTier right after extraction completes.
+func (m *Manager) StartDownload(autoStart bool) error {
+	m.mu.Lock()
+	if m.busyDownload {
+		m.mu.Unlock()
+		return fmt.Errorf("正在下载 EasyTier 组件，请稍候")
+	}
+	if autoStart {
+		m.ensureCredentialsLocked()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.busyDownload = true
+	m.cancelDownload = cancel
+	m.stage = "checking"
+	m.percent = 0
+	m.downloadedBytes = 0
+	m.totalBytes = 0
+	m.speedBps = 0
+	m.message = "正在连接 GitHub 获取 EasyTier 最新官方版本..."
+	m.lastErr = ""
+	m.mu.Unlock()
+
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.busyDownload = false
+			m.cancelDownload = nil
+			m.mu.Unlock()
+			cancel()
+		}()
+
+		rel, asset, err := m.fetchLatestRelease(ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				m.setProgress("idle", 0, 0, 0, 0, "已取消下载", "")
+				return
+			}
+			m.setProgress("error", 0, 0, 0, 0, "获取 EasyTier 版本失败（也可手动下载官方 zip 后点「导入本地 zip 包」）", err.Error())
+			return
+		}
+
+		tmpDir := filepath.Join(os.TempDir(), "AirPane")
+		_ = os.MkdirAll(tmpDir, 0o755)
+		tmpZip := filepath.Join(tmpDir, fmt.Sprintf("easytier-%d.zip.tmp", time.Now().UnixNano()))
+		defer os.Remove(tmpZip)
+
+		m.setProgress("downloading", 0, 0, asset.Size, 0,
+			fmt.Sprintf("正在下载 EasyTier %s（约 %.1f MB）...", rel.TagName, float64(asset.Size)/(1024*1024)), "")
+
+		gotHash, err := m.downloadFile(ctx, asset.BrowserDownloadURL, tmpZip, asset.Size, rel.TagName)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				m.setProgress("idle", 0, 0, 0, 0, "已取消下载", "")
+				return
+			}
+			m.setProgress("error", 0, 0, 0, 0, "下载 EasyTier 失败（如果访问 GitHub 较慢，可点「导入本地 zip 包」）", err.Error())
+			return
+		}
+
+		wantHash := parseSHA256Digest(asset.Digest)
+		if wantHash != "" {
+			m.setProgress("verifying", 96, asset.Size, asset.Size, 0, "正在校验文件 SHA-256 完整性...", "")
+			if !strings.EqualFold(gotHash, wantHash) {
+				m.setProgress("error", 0, 0, 0, 0, "SHA-256 校验未通过，已自动丢弃损坏文件", fmt.Sprintf("期望 %s，实际 %s", wantHash[:12], gotHash[:12]))
+				return
+			}
+		}
+
+		m.setProgress("extracting", 98, asset.Size, asset.Size, 0, "正在安全解压 EasyTier 组件...", "")
+		wasRunning := m.isProcessRunning()
+		if wasRunning {
+			_ = m.stopInternal(false)
+		}
+
+		ver, err := ExtractEasyTierZip(tmpZip, m.installDir, rel.TagName)
+		if err != nil {
+			m.setProgress("error", 0, 0, 0, 0, "解压 EasyTier 组件失败", err.Error())
+			return
+		}
+		if ver == "" {
+			ver = rel.TagName
+		}
+
+		m.mu.Lock()
+		m.cfg.Version = ver
+		_ = SaveConfig(m.cfgPath, m.cfg)
+		m.mu.Unlock()
+
+		if autoStart || wasRunning {
+			if err := m.startInternal(); err != nil {
+				if strings.Contains(err.Error(), "UAC") || strings.Contains(err.Error(), "取消") {
+					m.setProgress("needs_auth", 100, asset.Size, asset.Size, 0,
+						fmt.Sprintf("EasyTier %s 已下载就绪，点击「一键开启」并允许管理员授权即可连接", ver), "")
+					return
+				}
+				m.setProgress("error", 0, 0, 0, 0, "EasyTier 已安装，但启动失败", err.Error())
+				return
+			}
+			return
+		}
+
+		m.setProgress("idle", 100, asset.Size, asset.Size, 0, fmt.Sprintf("EasyTier %s 已就绪", ver), "")
+	}()
+
+	return nil
+}
+
+func (m *Manager) fetchLatestRelease(ctx context.Context) (ghRelease, ghAsset, error) {
+	tryFetch := func(u string, listMode bool) (ghRelease, ghAsset, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return ghRelease{}, ghAsset{}, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "AirPane/"+protocol.Version)
+		resp, err := m.metaCli.Do(req)
+		if err != nil {
+			return ghRelease{}, ghAsset{}, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			return ghRelease{}, ghAsset{}, fmt.Errorf("GitHub API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		if !listMode {
+			var rel ghRelease
+			if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+				return ghRelease{}, ghAsset{}, err
+			}
+			if a := MatchWindowsAsset(rel.Assets); a != nil {
+				return rel, *a, nil
+			}
+			return ghRelease{}, ghAsset{}, fmt.Errorf("最新发版未包含 Windows x86_64 压缩包")
+		}
+		var rels []ghRelease
+		if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
+			return ghRelease{}, ghAsset{}, err
+		}
+		for _, rel := range rels {
+			if rel.Draft {
+				continue
+			}
+			if a := MatchWindowsAsset(rel.Assets); a != nil {
+				return rel, *a, nil
+			}
+		}
+		return ghRelease{}, ghAsset{}, fmt.Errorf("未找到可用的 EasyTier Windows x86_64 压缩包")
+	}
+
+	rel, asset, err := tryFetch(m.latestURL, false)
+	if err == nil {
+		return rel, asset, nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return ghRelease{}, ghAsset{}, err
+	}
+	return tryFetch(m.listURL, true)
+}
+
+func (m *Manager) downloadFile(ctx context.Context, rawURL, dstPath string, expectedSize int64, tagName string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "AirPane/"+protocol.Version)
+	resp, err := m.dlCli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("下载返回 HTTP %d", resp.StatusCode)
+	}
+	total := expectedSize
+	if resp.ContentLength > 0 {
+		total = resp.ContentLength
+	}
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	hasher := sha256.New()
+	buf := make([]byte, 64*1024)
+	var downloaded int64
+	started := time.Now()
+	lastTick := time.Time{}
+
+	for {
+		n, rErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, wErr := f.Write(buf[:n]); wErr != nil {
+				return "", wErr
+			}
+			_, _ = hasher.Write(buf[:n])
+			downloaded += int64(n)
+			now := time.Now()
+			if lastTick.IsZero() || now.Sub(lastTick) >= 160*time.Millisecond {
+				elapsed := now.Sub(started).Seconds()
+				speed := 0.0
+				if elapsed > 0.1 {
+					speed = float64(downloaded) / elapsed
+				}
+				pct := 0
+				if total > 0 {
+					pct = int((downloaded * 95) / total)
+					if pct > 95 {
+						pct = 95
+					}
+				}
+				msg := fmt.Sprintf("正在下载 EasyTier %s (%.1f / %.1f MB)...",
+					tagName, float64(downloaded)/(1024*1024), float64(max(total, downloaded))/(1024*1024))
+				m.setProgress("downloading", pct, downloaded, total, speed, msg, "")
+				lastTick = now
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return "", rErr
+		}
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// ImportZip installs EasyTier from a user-selected local official Windows .zip package.
+func (m *Manager) ImportZip(zipPath string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(zipPath))
+	if clean == "" || !strings.EqualFold(filepath.Ext(clean), ".zip") {
+		return "", fmt.Errorf("请选择 .zip 格式的 EasyTier 官方 Windows 压缩包")
+	}
+	st, err := os.Stat(clean)
+	if err != nil || st.IsDir() {
+		return "", fmt.Errorf("找不到指定的压缩包文件")
+	}
+
+	m.mu.Lock()
+	if m.busyDownload {
+		m.mu.Unlock()
+		return "", fmt.Errorf("正在下载 EasyTier，请先等待完成或取消")
+	}
+	m.busyDownload = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.busyDownload = false
+		m.mu.Unlock()
+	}()
+
+	wasRunning := m.isProcessRunning()
+	if wasRunning {
+		_ = m.stopInternal(false)
+	}
+
+	m.setProgress("extracting", 60, 0, 0, 0, "正在导入并校验本地 EasyTier 压缩包...", "")
+	ver, err := ExtractEasyTierZip(clean, m.installDir, "")
+	if err != nil {
+		m.setProgress("error", 0, 0, 0, 0, "导入失败", err.Error())
+		return "", err
+	}
+	if ver == "" {
+		ver = m.probeBinaryVersion()
+		if ver != "" {
+			_ = os.WriteFile(filepath.Join(m.installDir, "version.txt"), []byte(ver+"\n"), 0o644)
+		}
+	}
+	if ver == "" {
+		ver = "本地导入版"
+	}
+
+	m.mu.Lock()
+	m.cfg.Version = ver
+	m.ensureCredentialsLocked()
+	_ = SaveConfig(m.cfgPath, m.cfg)
+	m.mu.Unlock()
+
+	m.setProgress("idle", 100, 0, 0, 0, fmt.Sprintf("已成功导入 EasyTier (%s)", ver), "")
+	if wasRunning {
+		_ = m.startInternal()
+	}
+	return ver, nil
+}
+
+func (m *Manager) probeBinaryVersion() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.coreExePath(), "--version")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return SniffVersionFromFilename("v" + strings.TrimPrefix(strings.TrimSpace(string(out)), "easytier-core "))
+}
+
+// Start launches the managed easytier-core.exe process (auto-generating credentials if empty).
+// When the AirPane daemon is already elevated, it spawns directly (zero UAC popup);
+// otherwise it launches the UAC-elevated AirPane.exe --easytier-supervisor helper.
+func (m *Manager) Start() error {
+	m.mu.RLock()
+	busy := m.busyDownload
+	m.mu.RUnlock()
+	if busy {
+		return fmt.Errorf("正在下载或导入 EasyTier，请稍候")
+	}
+	return m.startInternal()
+}
+
+func (m *Manager) startInternal() error {
+	if !m.IsInstalled() {
+		return fmt.Errorf("尚未安装 EasyTier 组件")
+	}
+
+	m.mu.Lock()
+	m.ensureCredentialsLocked()
+	cfg := NormalizeConfig(m.cfg)
+	if err := ValidateConfig(cfg); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.cfg = cfg
+	m.cfg.Enabled = true
+	_ = SaveConfig(m.cfgPath, m.cfg)
+	m.mu.Unlock()
+
+	if m.isProcessRunning() {
+		m.invalidateLiveCache()
+		m.setProgress("running", 100, 0, 0, 0, "跨网组网运行中", "")
+		return nil
+	}
+
+	if err := os.MkdirAll(m.runDir, 0o755); err != nil {
+		return err
+	}
+	hostName, _ := os.Hostname()
+	nonce := randomToken(20)
+	spec, err := validateRuntimeSpec(runtimeSpec{
+		NetworkName:   cfg.NetworkName,
+		NetworkSecret: cfg.NetworkSecret,
+		Hostname:      hostName,
+		Peers:         cfg.Peers,
+		CustomIPv4:    cfg.CustomIPv4,
+		RPCPortal:     cfg.RPCPortal,
+		ListenPort:    cfg.ListenPort,
+		DevName:       cfg.DevName,
+		StopNonce:     nonce,
+	})
+	if err != nil {
+		return err
+	}
+
+	_ = os.Remove(stopReqPath(m.runDir))
+	_ = os.Remove(supervisorErrPath(m.runDir))
+	specBytes, err := json.MarshalIndent(spec, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmpSpec := runtimeSpecPath(m.runDir) + ".tmp"
+	if err := os.WriteFile(tmpSpec, specBytes, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpSpec, runtimeSpecPath(m.runDir)); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	m.stopNonce = nonce
+	m.mu.Unlock()
+
+	if winapi.IsCurrentProcessElevated() {
+		m.setProgress("starting", 100, 0, 0, 0, "正在后台启动跨网组网...", "")
+		if err := m.startDirectElevated(spec); err != nil {
+			m.setProgress("error", 0, 0, 0, 0, "启动跨网组网失败", err.Error())
+			return err
+		}
+	} else {
+		m.setProgress("starting", 100, 0, 0, 0, "请在弹出的 Windows 权限窗口点「是」以创建虚拟网卡...", "")
+		exePath, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		params := fmt.Sprintf("--easytier-supervisor --easytier-dir=%s --easytier-parent=%d",
+			syscall.EscapeArg(m.baseDir), os.Getpid())
+		if err := winapi.ShellExecuteRunAs(exePath, params, false); err != nil {
+			if strings.Contains(err.Error(), "UAC") || strings.Contains(err.Error(), "取消") {
+				m.setProgress("needs_auth", 0, 0, 0, 0, "已取消管理员授权，点击「一键开启」可重新启动", "")
+			} else {
+				m.setProgress("error", 0, 0, 0, 0, "拉起提权组网进程失败", err.Error())
+			}
+			return err
+		}
+	}
+
+	// Wait briefly for easytier-core RPC portal or early exit error so UI feedback is immediate.
+	deadline := time.Now().Add(4500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if eb, err := os.ReadFile(supervisorErrPath(m.runDir)); err == nil {
+			msg := strings.TrimSpace(string(eb))
+			if msg != "" {
+				m.setProgress("error", 0, 0, 0, 0, "EasyTier 启动异常", msg)
+				return errors.New(msg)
+			}
+		}
+		if isRPCPortalListening(spec.RPCPortal) {
+			break
+		}
+		time.Sleep(180 * time.Millisecond)
+	}
+
+	m.invalidateLiveCache()
+	if m.isProcessRunning() {
+		m.setProgress("running", 100, 0, 0, 0, "跨网组网已启动，正在协商虚拟 IP 与节点...", "")
+		m.notifyChanged()
+		// Trigger one more delayed refresh after DHCP IP finishes assigning (~2.5s)
+		go func() {
+			time.Sleep(2500 * time.Millisecond)
+			m.invalidateLiveCache()
+			m.notifyChanged()
+		}()
+		return nil
+	}
+
+	tail := readTailLog(coreLogPath(m.runDir), 2048)
+	errMsg := "EasyTier 进程未能成功保持运行，请检查是否被杀毒软件拦截或端口被占用"
+	if tail != "" {
+		errMsg = tail
+	}
+	m.setProgress("error", 0, 0, 0, 0, "跨网组网启动失败", errMsg)
+	return errors.New(errMsg)
+}
+
+func (m *Manager) startDirectElevated(spec runtimeSpec) error {
+	coreExe := m.coreExePath()
+	ensureEasyTierFirewallRule(coreExe)
+
+	logFile, err := os.OpenFile(coreLogPath(m.runDir), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	cmd := buildCoreCommand(coreExe, spec)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return err
+	}
+	if m.childJob != nil {
+		m.childJob.AssignPID(cmd.Process.Pid)
+	}
+	m.mu.Lock()
+	m.directCmd = cmd
+	m.directLog = logFile
+	m.mu.Unlock()
+
+	go func() {
+		waitErr := cmd.Wait()
+		_ = logFile.Close()
+		m.mu.Lock()
+		if m.directCmd == cmd {
+			m.directCmd = nil
+			m.directLog = nil
+			if m.cfg.Enabled && waitErr != nil && m.stage == "running" {
+				m.stage = "error"
+				m.message = "跨网组网进程已退出"
+				m.lastErr = waitErr.Error()
+			}
+		}
+		m.mu.Unlock()
+		m.invalidateLiveCache()
+		m.notifyChanged()
+	}()
+	return nil
+}
+
+// StartOrInstall is the single-button user entrypoint: downloads EasyTier first if missing,
+// or starts it immediately if already installed.
+func (m *Manager) StartOrInstall() (downloading bool, err error) {
+	m.mu.RLock()
+	busy := m.busyDownload
+	m.mu.RUnlock()
+	if busy {
+		return true, nil
+	}
+	if !m.IsInstalled() {
+		if err := m.StartDownload(true); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, m.Start()
+}
+
+// Stop terminates the managed EasyTier process cleanly (zero second UAC prompt) and persists Enabled=false.
+func (m *Manager) Stop() error {
+	return m.stopInternal(true)
+}
+
+// Shutdown stops EasyTier during AirPane daemon exit WITHOUT erasing the user's Enabled preference.
+func (m *Manager) Shutdown() {
+	m.CancelDownload()
+	_ = m.stopInternal(false)
+}
+
+func (m *Manager) stopInternal(persistDisabled bool) error {
+	m.mu.Lock()
+	if persistDisabled {
+		m.cfg.Enabled = false
+		_ = SaveConfig(m.cfgPath, m.cfg)
+	}
+	dCmd := m.directCmd
+	dLog := m.directLog
+	nonce := m.stopNonce
+	portal := m.cfg.RPCPortal
+	m.mu.Unlock()
+
+	if dCmd != nil && dCmd.Process != nil {
+		_ = dCmd.Process.Kill()
+		if dLog != nil {
+			_ = dLog.Close()
+		}
+	}
+
+	// Signal elevated supervisor (if running) to terminate easytier-core.exe immediately without UAC.
+	if nonce == "" {
+		if rawSpec, err := os.ReadFile(runtimeSpecPath(m.runDir)); err == nil {
+			var spec runtimeSpec
+			if json.Unmarshal(rawSpec, &spec) == nil {
+				nonce = spec.StopNonce
+			}
+		}
+	}
+	if supAlive, supPID := m.supervisorPID(); supAlive {
+		_ = os.MkdirAll(m.runDir, 0o755)
+		_ = os.WriteFile(stopReqPath(m.runDir), []byte(nonce), 0o600)
+		winapi.WaitForProcessExit(supPID, 3500*time.Millisecond)
+	} else if isRPCPortalListening(portal) {
+		_ = os.MkdirAll(m.runDir, 0o755)
+		_ = os.WriteFile(stopReqPath(m.runDir), []byte(nonce), 0o600)
+		deadline := time.Now().Add(2500 * time.Millisecond)
+		for time.Now().Before(deadline) && isRPCPortalListening(portal) {
+			time.Sleep(120 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(stopReqPath(m.runDir))
+
+	m.invalidateLiveCache()
+	if persistDisabled {
+		m.setProgress("idle", 0, 0, 0, 0, "已停止跨网组网", "")
+	}
+	m.notifyChanged()
+	return nil
+}
+
+func (m *Manager) supervisorPID() (bool, int) {
+	b, err := os.ReadFile(supervisorPIDPath(m.runDir))
+	if err != nil {
+		return false, 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return false, 0
+	}
+	return winapi.IsProcessAlive(pid), pid
+}
+
+func (m *Manager) isProcessRunning() bool {
+	m.mu.RLock()
+	dCmd := m.directCmd
+	portal := m.cfg.RPCPortal
+	m.mu.RUnlock()
+
+	if dCmd != nil && dCmd.Process != nil && winapi.IsProcessAlive(dCmd.Process.Pid) {
+		return true
+	}
+	if alive, _ := m.supervisorPID(); alive {
+		return true
+	}
+	return isRPCPortalListening(portal)
+}
+
+// JoinWithInvite applies an invite code from another computer, persists it, and installs/starts EasyTier.
+func (m *Manager) JoinWithInvite(rawCode string, autoStartNow bool) (downloading bool, err error) {
+	name, secret, peers, err := ParseInviteCode(rawCode)
+	if err != nil {
+		return false, err
+	}
+	wasRunning := m.isProcessRunning()
+	m.mu.Lock()
+	m.cfg.NetworkName = name
+	m.cfg.NetworkSecret = secret
+	m.cfg.Peers = peers
+	m.cfg = NormalizeConfig(m.cfg)
+	if err := SaveConfig(m.cfgPath, m.cfg); err != nil {
+		m.mu.Unlock()
+		return false, err
+	}
+	m.mu.Unlock()
+
+	if !autoStartNow {
+		return false, nil
+	}
+	if wasRunning {
+		_ = m.stopInternal(false)
+	}
+	return m.StartOrInstall()
+}
+
+// RotateCredentials generates a brand-new random network name & secret (and restarts if running).
+func (m *Manager) RotateCredentials() error {
+	wasRunning := m.isProcessRunning()
+	name, secret := GenerateCredentials()
+	m.mu.Lock()
+	m.cfg.NetworkName = name
+	m.cfg.NetworkSecret = secret
+	m.cfg = NormalizeConfig(m.cfg)
+	err := SaveConfig(m.cfgPath, m.cfg)
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if wasRunning {
+		_ = m.stopInternal(false)
+		return m.Start()
+	}
+	return nil
+}
+
+// ConfigPatch represents partial user updates from /api/hub/mesh/config.
+type ConfigPatch struct {
+	AutoStart     *bool    `json:"auto_start"`
+	NetworkName   *string  `json:"network_name"`
+	NetworkSecret *string  `json:"network_secret"`
+	Peers         []string `json:"peers"`
+	HasPeers      bool     `json:"has_peers"`
+	CustomIPv4    *string  `json:"custom_ipv4"`
+	Restart       bool     `json:"restart"`
+}
+
+// UpdateConfig validates and saves advanced EasyTier settings, optionally restarting if running.
+func (m *Manager) UpdateConfig(p ConfigPatch) error {
+	m.mu.Lock()
+	next := m.cfg
+	if p.AutoStart != nil {
+		next.AutoStart = *p.AutoStart
+	}
+	if p.NetworkName != nil {
+		next.NetworkName = strings.TrimSpace(*p.NetworkName)
+	}
+	if p.NetworkSecret != nil {
+		next.NetworkSecret = strings.TrimSpace(*p.NetworkSecret)
+	}
+	if p.HasPeers {
+		cleaned := CleanPeerList(p.Peers)
+		if len(cleaned) == 0 {
+			next.Peers = []string{DefaultPeerNode}
+		} else {
+			next.Peers = cleaned
+		}
+	}
+	if p.CustomIPv4 != nil {
+		next.CustomIPv4 = strings.TrimSpace(*p.CustomIPv4)
+	}
+	next = NormalizeConfig(next)
+	// Only enforce non-empty credentials when user explicitly edited them or wants to restart.
+	if p.NetworkName != nil || p.NetworkSecret != nil || p.CustomIPv4 != nil || p.Restart {
+		if err := ValidateConfig(next); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
+	if err := SaveConfig(m.cfgPath, next); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.cfg = next
+	m.mu.Unlock()
+
+	if p.Restart && m.isProcessRunning() {
+		_ = m.stopInternal(false)
+		return m.Start()
+	}
+	return nil
+}
+
+// Uninstall stops EasyTier and removes downloaded binaries & runtime logs (keeping mesh.json credentials optional? clears version & enabled).
+func (m *Manager) Uninstall() error {
+	m.CancelDownload()
+	_ = m.stopInternal(true)
+
+	winapi.RemoveDirWithRetry(m.installDir, 10, 200*time.Millisecond)
+	winapi.RemoveDirWithRetry(m.runDir, 6, 150*time.Millisecond)
+	if _, err := os.Stat(m.installDir); err == nil {
+		return fmt.Errorf("部分 EasyTier 文件仍被占用，请稍后重试或重启 AirPane 后删除")
+	}
+
+	m.mu.Lock()
+	m.cfg.Enabled = false
+	m.cfg.Version = ""
+	_ = SaveConfig(m.cfgPath, m.cfg)
+	m.stage = "idle"
+	m.percent = 0
+	m.message = "已卸载 EasyTier 组件"
+	m.lastErr = ""
+	m.mu.Unlock()
+	m.invalidateLiveCache()
+	m.notifyChanged()
+	return nil
+}
+
+func (m *Manager) queryLiveRPC(force bool) (running bool, vip string, peers []PeerStatus) {
+	m.statusCacheMu.Lock()
+	if !force && !m.cachedAt.IsZero() && time.Since(m.cachedAt) < 1800*time.Millisecond {
+		r, v, p := m.cachedRunning, m.cachedVIP, append([]PeerStatus(nil), m.cachedPeers...)
+		m.statusCacheMu.Unlock()
+		return r, v, p
+	}
+	m.statusCacheMu.Unlock()
+
+	running = m.isProcessRunning()
+	if running && hasPEMagic(m.cliExePath()) {
+		m.mu.RLock()
+		portal := m.cfg.RPCPortal
+		devName := m.cfg.DevName
+		m.mu.RUnlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+		cmd := exec.CommandContext(ctx, m.cliExePath(), "-p", portal, "-o", "json", "peer")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+		if raw, err := cmd.Output(); err == nil && len(raw) > 0 {
+			vip, peers = ParsePeersOutput(raw)
+		}
+		cancel()
+
+		if vip == "" {
+			nCtx, nCancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+			nCmd := exec.CommandContext(nCtx, m.cliExePath(), "-p", portal, "-o", "json", "node")
+			nCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+			if raw, err := nCmd.Output(); err == nil && len(raw) > 0 {
+				vip = ParseNodeIPv4(raw)
+			}
+			nCancel()
+		}
+		if vip == "" {
+			vip = findInterfaceIPv4(devName)
+		}
+	}
+
+	m.statusCacheMu.Lock()
+	m.cachedAt = time.Now()
+	m.cachedRunning = running
+	m.cachedVIP = vip
+	m.cachedPeers = append([]PeerStatus(nil), peers...)
+	m.statusCacheMu.Unlock()
+	return running, vip, peers
+}
+
+func findInterfaceIPv4(targetName string) string {
+	want := strings.ToLower(strings.TrimSpace(targetName))
+	if want == "" {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if (iface.Flags & net.FlagUp) == 0 {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(iface.Name), want) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+				if ip4 := ipNet.IP.To4(); ip4 != nil && !ip4.IsLinkLocalUnicast() && !ip4.IsLoopback() {
+					return ip4.String()
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// DetectProxyTUN checks if a local proxy TUN adapter (e.g. singbox_tun, Clash, Mihomo, WARP) is active.
+func DetectProxyTUN() (bool, string) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false, ""
+	}
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+			continue
+		}
+		if discovery.IsMeshVPNAdapter(iface.Name) {
+			continue
+		}
+		low := strings.ToLower(strings.TrimSpace(iface.Name))
+		for _, kw := range []string{"singbox", "sing-box", "clash", "mihomo", "flclash", "v2ray", "nekoray", "warp"} {
+			if strings.Contains(low, kw) {
+				return true, iface.Name
+			}
+		}
+		for _, tok := range strings.FieldsFunc(low, func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+		}) {
+			if tok == "tun" || (strings.HasPrefix(tok, "tun") && len(tok) <= 5) {
+				// Confirm digits after "tun"
+				allDig := len(tok) > 3
+				for i := 3; i < len(tok); i++ {
+					if tok[i] < '0' || tok[i] > '9' {
+						allDig = false
+						break
+					}
+				}
+				if tok == "tun" || allDig {
+					return true, iface.Name
+				}
+			}
+		}
+	}
+	return false, ""
+}
+
+func (m *Manager) cachedEnvChecks(force bool) (elevatedTask, hasProxy bool, proxyName string) {
+	m.statusCacheMu.Lock()
+	defer m.statusCacheMu.Unlock()
+	now := time.Now()
+	if force || m.cachedTaskAt.IsZero() || now.Sub(m.cachedTaskAt) > 10*time.Second {
+		m.cachedTaskValue = winapi.IsElevatedTaskInstalled()
+		m.cachedTaskAt = now
+	}
+	if force || m.cachedProxyAt.IsZero() || now.Sub(m.cachedProxyAt) > 8*time.Second {
+		m.cachedProxyOn, m.cachedProxyName = DetectProxyTUN()
+		m.cachedProxyAt = now
+	}
+	return m.cachedTaskValue, m.cachedProxyOn, m.cachedProxyName
+}
+
+// InvalidateTaskCache forces the next Status call to refresh the scheduled task flag.
+func (m *Manager) InvalidateTaskCache() {
+	m.statusCacheMu.Lock()
+	m.cachedTaskAt = time.Time{}
+	m.statusCacheMu.Unlock()
+}
+
+// Status returns a snapshot of installation, download progress, running state, virtual IP, and peers.
+func (m *Manager) Status(force bool) Status {
+	installed := m.IsInstalled()
+
+	m.mu.RLock()
+	cfg := m.cfg
+	stage := m.stage
+	pct := m.percent
+	dl := m.downloadedBytes
+	total := m.totalBytes
+	speed := m.speedBps
+	msg := m.message
+	errStr := m.lastErr
+	busy := m.busyDownload
+	m.mu.RUnlock()
+
+	if cfg.Version == "" && installed {
+		if vb, err := os.ReadFile(filepath.Join(m.installDir, "version.txt")); err == nil {
+			cfg.Version = strings.TrimSpace(string(vb))
+		}
+	}
+
+	var running bool
+	var vip string
+	var peers []PeerStatus
+	if !busy && installed {
+		running, vip, peers = m.queryLiveRPC(force)
+		if running {
+			stage = "running"
+			errStr = ""
+			if len(peers) > 0 {
+				msg = fmt.Sprintf("已连通 %d 台组网电脑", len(peers))
+			} else if vip != "" {
+				msg = "已开启，等待另一台电脑输入口令加入..."
+			} else {
+				msg = "正在向组网节点申请虚拟地址..."
+			}
+		} else if stage == "running" {
+			stage = "idle"
+			if eb, err := os.ReadFile(supervisorErrPath(m.runDir)); err == nil {
+				if t := strings.TrimSpace(string(eb)); t != "" {
+					stage = "error"
+					errStr = t
+					msg = "EasyTier 进程意外停止"
+				}
+			}
+			if stage == "idle" {
+				msg = "未开启"
+			}
+		}
+	}
+
+	directCnt, relayCnt := 0, 0
+	for _, p := range peers {
+		if p.Direct {
+			directCnt++
+		} else {
+			relayCnt++
+		}
+	}
+
+	elevatedTask, hasProxy, proxyName := m.cachedEnvChecks(force)
+	lastLog := ""
+	if stage == "error" {
+		lastLog = readTailLog(coreLogPath(m.runDir), 1536)
+	}
+
+	return Status{
+		Installed:        installed,
+		Version:          cfg.Version,
+		InstallDir:       m.installDir,
+		Stage:            stage,
+		Running:          running,
+		Percent:          pct,
+		DownloadedBytes:  dl,
+		TotalBytes:       total,
+		SpeedBps:         speed,
+		Message:          msg,
+		Error:            errStr,
+		LastLog:          lastLog,
+		VirtualIP:        vip,
+		InviteCode:       BuildInviteCode(cfg),
+		Peers:            peers,
+		DirectCount:      directCnt,
+		RelayCount:       relayCnt,
+		ElevatedDaemon:   winapi.IsCurrentProcessElevated(),
+		ElevatedTask:     elevatedTask,
+		ProxyTUNDetected: hasProxy,
+		ProxyTUNName:     proxyName,
+		Config:           cfg,
+	}
+}

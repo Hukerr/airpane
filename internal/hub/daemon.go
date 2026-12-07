@@ -30,6 +30,7 @@ import (
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
 	"airpane/internal/host"
+	"airpane/internal/mesh"
 	"airpane/internal/protocol"
 	"airpane/internal/updater"
 	"airpane/internal/winapi"
@@ -88,6 +89,7 @@ type daemonController struct {
 	srv        *host.Server
 	devices    *DeviceStore
 	upd        *updater.Manager
+	mesh       *mesh.Manager
 	childJob   *winapi.ProcessJob
 	hubAPIBase string
 	hubToken   string
@@ -155,7 +157,7 @@ func buildNATIsolatedHint(hostname, reportedIP, gatewayIP string, port int) stri
 		hostLabel = repAddr
 	}
 	return fmt.Sprintf(
-		"检测到跨网段 / 二级路由 NAT 隔离：已收到 %s 的发现信号（被控端本机 IP 为 %s），但数据包经路由器 %s NAT 转发，局域网无法直接连入。建议将二级路由器改为「有线中继 / AP 模式」；或直接在两台电脑安装免费的 Tailscale / EasyTier / ZeroTier 虚拟组网（AirPane 会自动识别并跨网直连）。",
+		"已收到 %s（%s）的信号，但中间隔着副路由器（%s），像一扇单向门拦住了连接。解决办法（3 选 1）：① 点「开启跨网组网」，两台电脑填同一口令自动打通（免费免注册，外地也能连）；② 让两台电脑连同一个 Wi-Fi；③ 把副路由器改成「有线中继」模式。",
 		hostLabel, repAddr, gatewayIP,
 	)
 }
@@ -1046,11 +1048,17 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 	upd := updater.NewManager()
 	upd.SetRelaunchArgs(relaunchArgs)
 
+	meshMgr := mesh.NewManager("", job, func() {
+		srv.Snapshot(true)
+	})
+	defer meshMgr.Shutdown()
+
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
 		srv:        srv,
 		devices:    LoadDeviceStore(),
 		upd:        upd,
+		mesh:       meshMgr,
 		childJob:   job,
 		hubToken:   generateHubToken(),
 		quitCh:     make(chan struct{}),
@@ -1126,6 +1134,9 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 		}()
 	}
 
+	// Cleanly resume built-in EasyTier if the user enabled auto-start (0 popups when elevated)
+	meshMgr.MaybeAutoStart()
+
 	if !startInTray {
 		ctrl.openOrFocusHub()
 	}
@@ -1155,7 +1166,7 @@ func (d *daemonController) wrapIPC(next http.Handler) http.Handler {
 		}
 		// Require POST for all mutating endpoints (except explicit read-only GET routes)
 		switch r.URL.Path {
-		case "/api/hub/state", "/api/hub/thumbnail", "/api/hub/update/status", "/api/hub/prefs":
+		case "/api/hub/state", "/api/hub/thumbnail", "/api/hub/update/status", "/api/hub/prefs", "/api/hub/mesh/status":
 		default:
 			if r.Method != http.MethodPost {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1254,8 +1265,8 @@ func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.
 	if res.ErrorCode == "timeout" {
 		res.ErrorCode = "firewall_blocked"
 		res.ErrorHint = fmt.Sprintf(
-			"已发现 %s（%s），但 TCP 端口 %d 连接超时：大概率是被控端 Windows 防火墙拦截了入站连接，请在被控端「本机被控」点击「一键配置防火墙」后重试。",
-			hostLabel, candAddr, port,
+			"已找到 %s（%s），但连接被拦住了：通常是被控端的 Windows 防火墙没放行。请在被控端「本机被控」里点一下「一键配置防火墙」再试。",
+			hostLabel, candAddr,
 		)
 	}
 	return h, res, ""
@@ -1291,13 +1302,17 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/state", func(w http.ResponseWriter, r *http.Request) {
 		force := r.URL.Query().Get("refresh") == "1"
-		writeJSON(w, map[string]any{
+		resp := map[string]any{
 			"host":            d.srv.Snapshot(force),
 			"devices":         d.devices.List(),
 			"outgoing":        d.listOutgoing(),
 			"prefs":           protocol.LoadUIPrefs(),
 			"current_version": protocol.Version,
-		})
+		}
+		if d.mesh != nil {
+			resp["mesh"] = d.mesh.Status(force)
+		}
+		writeJSON(w, resp)
 	})
 
 	mux.HandleFunc("/api/hub/discover", func(w http.ResponseWriter, r *http.Request) {
@@ -1877,6 +1892,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		err := winapi.RequestInstallElevatedTask(req.Enable)
 		d.srv.InvalidateTaskCache()
+		if d.mesh != nil {
+			d.mesh.InvalidateTaskCache()
+		}
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1966,14 +1984,173 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
+	// Built-in EasyTier mesh VPN management endpoints (on-demand download + independent process)
+	mux.HandleFunc("/api/hub/mesh/status", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		force := r.URL.Query().Get("refresh") == "1"
+		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(force)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/start", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		downloading, err := d.mesh.StartOrInstall()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "downloading": downloading, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/stop", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		if err := d.mesh.Stop(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/join", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req struct {
+			InviteCode string `json:"invite_code"`
+			AutoStart  *bool  `json:"auto_start"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		startNow := true
+		if req.AutoStart != nil {
+			startNow = *req.AutoStart
+		}
+		downloading, err := d.mesh.JoinWithInvite(req.InviteCode, startNow)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "downloading": downloading, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/rotate", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		if err := d.mesh.RotateCredentials(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/config", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req mesh.ConfigPatch
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if err := d.mesh.UpdateConfig(req); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/download", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req struct {
+			AutoStart bool `json:"auto_start"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := d.mesh.StartDownload(req.AutoStart); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(false)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(false)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh != nil {
+			d.mesh.CancelDownload()
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/import", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req struct {
+			ZipPath string `json:"zip_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		ver, err := d.mesh.ImportZip(req.ZipPath)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "version": ver, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/open-dir", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		dir := d.mesh.InstallDir()
+		_ = os.MkdirAll(dir, 0o755)
+		cmd := exec.Command("explorer.exe", dir)
+		if cmd.Start() == nil {
+			go func() { _ = cmd.Wait() }()
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/uninstall", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		if err := d.mesh.Uninstall(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
+	})
+
 	mux.HandleFunc("/api/hub/open-url", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			URL string `json:"url"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		u, err := url.Parse(strings.TrimSpace(req.URL))
-		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") ||
-			(u.Path != "/Hukerr/airpane" && !strings.HasPrefix(u.Path, "/Hukerr/airpane/")) {
+		allowedPath := u != nil && (u.Path == "/Hukerr/airpane" || strings.HasPrefix(u.Path, "/Hukerr/airpane/") ||
+			u.Path == "/EasyTier/EasyTier" || strings.HasPrefix(u.Path, "/EasyTier/EasyTier/"))
+		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || !allowedPath {
 			http.Error(w, "url not allowed", http.StatusBadRequest)
 			return
 		}

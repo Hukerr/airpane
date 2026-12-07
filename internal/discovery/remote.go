@@ -348,7 +348,71 @@ func discoverTailscalePeers(ctx context.Context, defaultPort int) []MeshPeer {
 	return ParseTailscaleStatusJSON(raw, defaultPort)
 }
 
+func readManagedEasyTierRPCPortal(appDataDir string) string {
+	const def = "127.0.0.1:15898"
+	b, err := os.ReadFile(filepath.Join(appDataDir, "AirPane", "mesh.json"))
+	if err != nil {
+		return def
+	}
+	var cfg struct {
+		RPCPortal string `json:"rpc_portal"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return def
+	}
+	p := strings.TrimSpace(cfg.RPCPortal)
+	if strings.HasPrefix(p, "127.0.0.1:") {
+		return p
+	}
+	return def
+}
+
+func runEasyTierCLICheck(ctx context.Context, exe, rpcPortal string, defaultPort int) []MeshPeer {
+	if exe == "" {
+		return nil
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+	var args []string
+	if rpcPortal != "" {
+		args = append(args, "-p", rpcPortal)
+	}
+	args = append(args, "-o", "json", "peer")
+	cmd := exec.CommandContext(runCtx, exe, args...)
+	hideCmdWindow(cmd)
+	raw, err := cmd.Output()
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return ParseEasyTierPeersJSON(raw, defaultPort)
+}
+
 func discoverEasyTierPeers(ctx context.Context, defaultPort int) []MeshPeer {
+	var (
+		out  []MeshPeer
+		seen = make(map[string]bool)
+	)
+	merge := func(list []MeshPeer) {
+		for _, p := range list {
+			k := strings.ToLower(p.IP)
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, p)
+		}
+	}
+
+	// 1. AirPane's managed EasyTier (runs on dedicated RPC portal 127.0.0.1:15898 to avoid conflicts)
+	if appData, err := os.UserConfigDir(); err == nil && appData != "" {
+		managedCLI := filepath.Join(appData, "AirPane", "easytier", "easytier-cli.exe")
+		if st, err := os.Stat(managedCLI); err == nil && !st.IsDir() {
+			portal := readManagedEasyTierRPCPortal(appData)
+			merge(runEasyTierCLICheck(ctx, managedCLI, portal, defaultPort))
+		}
+	}
+
+	// 2. Standalone user-installed EasyTier (default RPC portal 127.0.0.1:15888)
 	pf := os.Getenv("ProgramFiles")
 	localApp := os.Getenv("LOCALAPPDATA")
 	exe := findExecutable("easytier-cli.exe", []string{
@@ -356,18 +420,10 @@ func discoverEasyTierPeers(ctx context.Context, defaultPort int) []MeshPeer {
 		filepath.Join(localApp, "Programs", "EasyTier", "easytier-cli.exe"),
 		filepath.Join(localApp, "EasyTier", "easytier-cli.exe"),
 	})
-	if exe == "" {
-		return nil
+	if exe != "" {
+		merge(runEasyTierCLICheck(ctx, exe, "", defaultPort))
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, exe, "-o", "json", "peer")
-	hideCmdWindow(cmd)
-	raw, err := cmd.Output()
-	if err != nil || len(raw) == 0 {
-		return nil
-	}
-	return ParseEasyTierPeersJSON(raw, defaultPort)
+	return out
 }
 
 // ParseTailscaleStatusJSON parses the output of `tailscale status --json` and returns online
@@ -458,6 +514,7 @@ func ParseEasyTierPeersJSON(raw []byte, defaultPort int) []MeshPeer {
 		defaultPort = protocol.DefaultHTTPPort
 	}
 	var items []struct {
+		CIDR     string `json:"cidr"`
 		IPv4     string `json:"ipv4"`
 		Hostname string `json:"hostname"`
 		Cost     string `json:"cost"`
@@ -473,6 +530,9 @@ func ParseEasyTierPeersJSON(raw []byte, defaultPort int) []MeshPeer {
 			continue
 		}
 		rawIP := strings.TrimSpace(it.IPv4)
+		if rawIP == "" {
+			rawIP = strings.TrimSpace(it.CIDR)
+		}
 		if idx := strings.Index(rawIP, "/"); idx > 0 {
 			rawIP = rawIP[:idx]
 		}

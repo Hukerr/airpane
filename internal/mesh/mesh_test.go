@@ -1,0 +1,305 @@
+//go:build windows
+
+package mesh
+
+import (
+	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestInviteCodeRoundTripAndFriendlyPaste(t *testing.T) {
+	name, secret := GenerateCredentials()
+	if !strings.HasPrefix(name, "ap-") || len(secret) != 12 {
+		t.Fatalf("unexpected generated credentials: name=%q secret=%q", name, secret)
+	}
+
+	// Default peer omitted for compact invite link
+	code := BuildInviteCode(Config{
+		NetworkName:   name,
+		NetworkSecret: secret,
+		Peers:         []string{DefaultPeerNode},
+	})
+	if strings.Contains(code, "public.easytier.top") {
+		t.Fatalf("expected default peer omitted in compact invite code, got %q", code)
+	}
+	gn, gs, gp, err := ParseInviteCode("这是我的口令：" + code + " 请复制到另一台电脑")
+	if err != nil {
+		t.Fatalf("ParseInviteCode failed: %v", err)
+	}
+	if gn != name || gs != secret || len(gp) != 1 || gp[0] != DefaultPeerNode {
+		t.Fatalf("roundtrip mismatch: name=%q secret=%q peers=%v", gn, gs, gp)
+	}
+
+	// Custom peer preserved & validated
+	customCode := BuildInviteCode(Config{
+		NetworkName:   "my-room",
+		NetworkSecret: "s3cr3t!",
+		Peers:         []string{"udp://relay.example.com:11010", "tcp://backup.example.com:11012"},
+	})
+	gn, gs, gp, err = ParseInviteCode(customCode)
+	if err != nil || gn != "my-room" || gs != "s3cr3t!" || len(gp) != 2 {
+		t.Fatalf("custom peer roundtrip failed: err=%v name=%q secret=%q peers=%v", err, gn, gs, gp)
+	}
+
+	// Friendly slash paste
+	gn, gs, _, err = ParseInviteCode("ap-abc123 / pass9876")
+	if err != nil || gn != "ap-abc123" || gs != "pass9876" {
+		t.Fatalf("slash paste failed: err=%v name=%q secret=%q", err, gn, gs)
+	}
+
+	// Invalid / empty code rejected
+	if _, _, _, err := ParseInviteCode("   "); err == nil {
+		t.Fatal("expected error for empty invite code")
+	}
+	if _, _, _, err := ParseInviteCode("airpane-mesh://v1?n=onlyname"); err == nil {
+		t.Fatal("expected error when secret is missing")
+	}
+}
+
+func TestCleanPeerListAndValidation(t *testing.T) {
+	peers := CleanPeerList([]string{
+		"public.easytier.top:11010, udp://peer2.test:11010",
+		"http://evil.invalid:80",
+		"tcp://bad host with space:11010",
+		"tcp://public.easytier.top:11010", // duplicate
+	})
+	if len(peers) != 2 || peers[0] != "tcp://public.easytier.top:11010" || peers[1] != "udp://peer2.test:11010" {
+		t.Fatalf("unexpected cleaned peers: %v", peers)
+	}
+
+	if err := ValidateConfig(Config{NetworkName: "ok", NetworkSecret: "ok", CustomIPv4: "not-an-ip", Peers: peers}); err == nil {
+		t.Fatal("expected error for invalid custom_ipv4")
+	}
+	if err := ValidateConfig(Config{NetworkName: "ok", NetworkSecret: "ok", CustomIPv4: "10.126.126.5", Peers: peers}); err != nil {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+}
+
+func TestParsePeersAndNodeOutput(t *testing.T) {
+	rawPeers := []byte(`[
+		{"cidr":"10.126.126.1/24","ipv4":"10.126.126.1","hostname":"CTRL-PC","cost":"Local","lat_ms":"-","loss_rate":"0.0%","tunnel_proto":"-","nat_type":"PortRestricted"},
+		{"cidr":"10.126.126.2/24","ipv4":"","hostname":"DESKTOP-EMF4EP8","cost":"p2p","lat_ms":"3.4","loss_rate":"0.0%","tunnel_proto":"udp","nat_type":"Restricted"},
+		{"cidr":"10.126.126.3/24","ipv4":"10.126.126.3","hostname":"OFFICE-PC","cost":"relay(1)","lat_ms":"28.1","loss_rate":"0.2%","tunnel_proto":"tcp","nat_type":"Symmetric"}
+	]`)
+	vip, peers := ParsePeersOutput(rawPeers)
+	if vip != "10.126.126.1" {
+		t.Fatalf("expected local VIP 10.126.126.1, got %q", vip)
+	}
+	if len(peers) != 2 {
+		t.Fatalf("expected 2 remote peers, got %d (%+v)", len(peers), peers)
+	}
+	if peers[0].IPv4 != "10.126.126.2" || !peers[0].Direct || peers[0].ModeLabel != "点对点直连" {
+		t.Fatalf("unexpected direct peer: %+v", peers[0])
+	}
+	if peers[1].IPv4 != "10.126.126.3" || peers[1].Direct || peers[1].ModeLabel != "公益节点中转" {
+		t.Fatalf("unexpected relay peer: %+v", peers[1])
+	}
+
+	if got := ParseNodeIPv4([]byte(`{"ipv4_addr":"10.126.126.9/24","hostname":"CTRL-PC"}`)); got != "10.126.126.9" {
+		t.Fatalf("expected 10.126.126.9 from ipv4_addr, got %q", got)
+	}
+}
+
+func buildTestZip(t *testing.T, dst string, files map[string][]byte) string {
+	t.Helper()
+	f, err := os.Create(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestExtractEasyTierZipSafetyAndFlattening(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Valid archive with top-level wrapper folder
+	goodZip := filepath.Join(tmp, "easytier-windows-x86_64-v2.6.4.zip")
+	buildTestZip(t, goodZip, map[string][]byte{
+		"easytier-windows-x86_64/easytier-core.exe": []byte("MZfake-core"),
+		"easytier-windows-x86_64/easytier-cli.exe":  []byte("MZfake-cli"),
+		"easytier-windows-x86_64/wintun.dll":        []byte("MZfake-wintun"),
+		"easytier-windows-x86_64/Packet.dll":        []byte("MZfake-packet"),
+		"easytier-windows-x86_64/ignored.ps1":       []byte("should-not-extract"),
+	})
+	dest := filepath.Join(tmp, "install")
+	ver, err := ExtractEasyTierZip(goodZip, dest, "")
+	if err != nil {
+		t.Fatalf("ExtractEasyTierZip failed: %v", err)
+	}
+	if ver != "v2.6.4" {
+		t.Fatalf("expected sniffed version v2.6.4, got %q", ver)
+	}
+	for _, must := range []string{"easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll"} {
+		if _, err := os.Stat(filepath.Join(dest, must)); err != nil {
+			t.Fatalf("expected extracted file %s: %v", must, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dest, "ignored.ps1")); !os.IsNotExist(err) {
+		t.Fatal("unexpected .ps1 extracted from archive")
+	}
+
+	// 2. Zip-Slip traversal blocked
+	slipZip := filepath.Join(tmp, "evil.zip")
+	buildTestZip(t, slipZip, map[string][]byte{
+		"../escaped.exe":    []byte("MZbad"),
+		"easytier-core.exe": []byte("MZcore"),
+		"easytier-cli.exe":  []byte("MZcli"),
+	})
+	if _, err := ExtractEasyTierZip(slipZip, filepath.Join(tmp, "install2"), "v2.6.4"); err == nil {
+		t.Fatal("expected Zip-Slip archive to be rejected")
+	}
+
+	// 3. Missing MZ PE header rejected
+	badPEZip := filepath.Join(tmp, "badpe.zip")
+	buildTestZip(t, badPEZip, map[string][]byte{
+		"easytier-core.exe": []byte("not-a-pe"),
+		"easytier-cli.exe":  []byte("not-a-pe"),
+	})
+	if _, err := ExtractEasyTierZip(badPEZip, filepath.Join(tmp, "install3"), "v2.6.4"); err == nil {
+		t.Fatal("expected non-PE easytier-core.exe to be rejected")
+	}
+}
+
+func TestBuildCoreCommandHidesSecretsFromArgs(t *testing.T) {
+	spec := runtimeSpec{
+		NetworkName:   "ap-secretroom",
+		NetworkSecret: "super-secret-token-999",
+		Hostname:      "MY-WIN-PC",
+		Peers:         []string{DefaultPeerNode},
+		RPCPortal:     DefaultRPCPortal,
+		ListenPort:    DefaultListenPort,
+		DevName:       DefaultDevName,
+	}
+	cmd := buildCoreCommand(`C:\dummy\easytier-core.exe`, spec)
+	joinedArgs := strings.Join(cmd.Args, " ")
+	if strings.Contains(joinedArgs, "super-secret-token-999") || strings.Contains(joinedArgs, "ap-secretroom") {
+		t.Fatalf("credentials must NEVER appear in command line argv: %s", joinedArgs)
+	}
+	hasNameEnv, hasSecEnv := false, false
+	for _, kv := range cmd.Env {
+		if kv == "ET_NETWORK_NAME=ap-secretroom" {
+			hasNameEnv = true
+		}
+		if kv == "ET_NETWORK_SECRET=super-secret-token-999" {
+			hasSecEnv = true
+		}
+	}
+	if !hasNameEnv || !hasSecEnv {
+		t.Fatalf("expected ET_NETWORK_NAME & ET_NETWORK_SECRET in cmd.Env")
+	}
+}
+
+func TestMatchWindowsAssetAndDownloadSHA256Verification(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "easytier-windows-x86_64-v2.6.4.zip")
+	goodHash := buildTestZip(t, zipPath, map[string][]byte{
+		"easytier-windows-x86_64/easytier-core.exe": []byte("MZcore-bin"),
+		"easytier-windows-x86_64/easytier-cli.exe":  []byte("MZcli-bin"),
+		"easytier-windows-x86_64/wintun.dll":        []byte("MZwintun"),
+	})
+	zipBytes, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var serveDigest string
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest":
+			_ = json.NewEncoder(w).Encode(ghRelease{
+				TagName: "v2.6.4",
+				Assets: []ghAsset{
+					{Name: "easytier-gui-windows-x86_64-v2.6.4.zip", BrowserDownloadURL: ts.URL + "/wrong"},
+					{Name: "easytier-windows-arm64-v2.6.4.zip", BrowserDownloadURL: ts.URL + "/wrong"},
+					{
+						Name:               "easytier-windows-x86_64-v2.6.4.zip",
+						Size:               int64(len(zipBytes)),
+						Digest:             serveDigest,
+						BrowserDownloadURL: ts.URL + "/asset.zip",
+					},
+				},
+			})
+		case "/asset.zip":
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	// 1. Mismatched SHA-256 fails and does NOT install
+	serveDigest = "sha256:" + strings.Repeat("0", 64)
+	baseBad := filepath.Join(tmp, "bad")
+	mBad := NewManager(baseBad, nil, nil)
+	mBad.latestURL = ts.URL + "/latest"
+	mBad.listURL = ts.URL + "/none"
+	mBad.metaCli = ts.Client()
+	mBad.dlCli = ts.Client()
+	if err := mBad.StartDownload(false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := mBad.Status(false)
+		if st.Stage == "error" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if mBad.IsInstalled() || mBad.Status(false).Stage != "error" {
+		t.Fatalf("expected failed SHA-256 verification, got %+v", mBad.Status(false))
+	}
+
+	// 2. Valid SHA-256 installs cleanly
+	serveDigest = "sha256:" + goodHash
+	baseGood := filepath.Join(tmp, "good")
+	mGood := NewManager(baseGood, nil, nil)
+	mGood.latestURL = ts.URL + "/latest"
+	mGood.listURL = ts.URL + "/none"
+	mGood.metaCli = ts.Client()
+	mGood.dlCli = ts.Client()
+	if err := mGood.StartDownload(false); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if mGood.IsInstalled() && mGood.Status(false).Stage == "idle" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !mGood.IsInstalled() || mGood.Status(false).Version != "v2.6.4" {
+		t.Fatalf("expected clean EasyTier install v2.6.4, got %+v", mGood.Status(false))
+	}
+}
