@@ -2073,6 +2073,19 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
 	})
 
+	mux.HandleFunc("/api/hub/mesh/refresh-peers", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		peers, err := d.mesh.RefreshCommunityPeers(r.Context())
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "peers": peers, "status": d.mesh.Status(true)})
+	})
+
 	mux.HandleFunc("/api/hub/mesh/download", func(w http.ResponseWriter, r *http.Request) {
 		if d.mesh == nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})

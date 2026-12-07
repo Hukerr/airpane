@@ -12,9 +12,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,12 +61,15 @@ type Manager struct {
 	directCmd *exec.Cmd
 	directLog *os.File
 	stopNonce string
+	startedAt time.Time
 
 	statusCacheMu   sync.Mutex
 	cachedAt        time.Time
 	cachedRunning   bool
 	cachedVIP       string
 	cachedPeers     []PeerStatus
+	cachedConnUp    int
+	cachedConnTotal int
 	cachedTaskAt    time.Time
 	cachedTaskValue bool
 	cachedProxyAt   time.Time
@@ -83,7 +89,13 @@ func NewManager(baseDir string, childJob *winapi.ProcessJob, onChange func()) *M
 	cfgPath := filepath.Join(baseDir, "mesh.json")
 	installDir := installDirForBase(baseDir)
 	runDir := runDirForBase(baseDir)
+	rawCfgBytes, rawReadErr := os.ReadFile(cfgPath)
 	cfg := LoadConfig(cfgPath)
+	if rawReadErr == nil && (strings.Contains(strings.ToLower(string(rawCfgBytes)), "public.easytier.top") ||
+		strings.Contains(strings.ToLower(string(rawCfgBytes)), "public.easytier.cn")) {
+		// Transparently migrate legacy mesh.json away from the retired official NXDOMAIN node.
+		_ = SaveConfig(cfgPath, cfg)
+	}
 
 	if cfg.Version == "" {
 		if vb, err := os.ReadFile(filepath.Join(installDir, "version.txt")); err == nil {
@@ -584,6 +596,7 @@ func (m *Manager) startInternal() error {
 
 	m.mu.Lock()
 	m.stopNonce = nonce
+	m.startedAt = time.Now()
 	m.mu.Unlock()
 
 	if winapi.IsCurrentProcessElevated() {
@@ -869,9 +882,9 @@ func (m *Manager) UpdateConfig(p ConfigPatch) error {
 		next.NetworkSecret = strings.TrimSpace(*p.NetworkSecret)
 	}
 	if p.HasPeers {
-		cleaned := CleanPeerList(p.Peers)
+		cleaned, _ := filterRetiredPeers(CleanPeerList(p.Peers))
 		if len(cleaned) == 0 {
-			next.Peers = []string{DefaultPeerNode}
+			next.Peers = DefaultPeers()
 		} else {
 			next.Peers = cleaned
 		}
@@ -926,12 +939,128 @@ func (m *Manager) Uninstall() error {
 	return nil
 }
 
-func (m *Manager) queryLiveRPC(force bool) (running bool, vip string, peers []PeerStatus) {
+var communityTCPPeerRe = regexp.MustCompile(`tcp://[A-Za-z0-9._\-]+:\d{1,5}`)
+
+func isSafePublicPeerURI(raw string) bool {
+	if !IsValidPeerURI(raw) || isRetiredDefaultPeer(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "tcp") {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil || portStr == "22020" {
+		// Skip EasyTier web-console ports (22020), only keep mesh relay ports.
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	lowHost := strings.ToLower(host)
+	return lowHost != "localhost" && !strings.HasSuffix(lowHost, ".local")
+}
+
+// RefreshCommunityPeers fetches active public EasyTier relay nodes from the community uptime page
+// (merged with DefaultPeerNodes), probes TCP reachability in parallel, saves up to 4 fastest nodes,
+// and restarts EasyTier if currently running.
+func (m *Manager) RefreshCommunityPeers(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	}
+	seen := make(map[string]bool)
+	var candidates []string
+	addCand := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if !isSafePublicPeerURI(s) {
+			return
+		}
+		k := strings.ToLower(s)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		candidates = append(candidates, s)
+	}
+
+	reqCtx, reqCancel := context.WithTimeout(ctx, 5500*time.Millisecond)
+	if req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, CommunityUptimeStatus, nil); err == nil {
+		req.Header.Set("User-Agent", "AirPane/"+protocol.Version)
+		if resp, err := m.metaCli.Do(req); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				for _, match := range communityTCPPeerRe.FindAllString(string(body), 32) {
+					addCand(match)
+				}
+			}
+		}
+	}
+	reqCancel()
+
+	// Always include built-in verified fallback nodes in the probe pool.
+	for _, p := range DefaultPeerNodes {
+		addCand(p)
+	}
+
+	type probeRes struct {
+		uri string
+		rtt time.Duration
+		ok  bool
+	}
+	ch := make(chan probeRes, len(candidates))
+	for _, c := range candidates {
+		go func(uri string) {
+			u, _ := url.Parse(uri)
+			start := time.Now()
+			d := net.Dialer{Timeout: 1800 * time.Millisecond}
+			conn, err := d.DialContext(ctx, "tcp4", u.Host)
+			if err != nil {
+				ch <- probeRes{uri: uri}
+				return
+			}
+			_ = conn.Close()
+			ch <- probeRes{uri: uri, rtt: time.Since(start), ok: true}
+		}(c)
+	}
+
+	var live []probeRes
+	for range candidates {
+		r := <-ch
+		if r.ok {
+			live = append(live, r)
+		}
+	}
+	if len(live) == 0 {
+		return nil, fmt.Errorf("暂时无法连通任何公益节点，请检查本机网络或代理设置后重试")
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].rtt < live[j].rtt })
+	limit := min(4, len(live))
+	picked := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		picked = append(picked, live[i].uri)
+	}
+
+	if err := m.UpdateConfig(ConfigPatch{
+		Peers:    picked,
+		HasPeers: true,
+		Restart:  true,
+	}); err != nil {
+		return nil, err
+	}
+	return picked, nil
+}
+
+func (m *Manager) queryLiveRPC(force bool) (running bool, vip string, peers []PeerStatus, connUp, connTotal int) {
 	m.statusCacheMu.Lock()
 	if !force && !m.cachedAt.IsZero() && time.Since(m.cachedAt) < 1800*time.Millisecond {
-		r, v, p := m.cachedRunning, m.cachedVIP, append([]PeerStatus(nil), m.cachedPeers...)
+		r, v, p, cu, ct := m.cachedRunning, m.cachedVIP, append([]PeerStatus(nil), m.cachedPeers...), m.cachedConnUp, m.cachedConnTotal
 		m.statusCacheMu.Unlock()
-		return r, v, p
+		return r, v, p, cu, ct
 	}
 	m.statusCacheMu.Unlock()
 
@@ -962,6 +1091,15 @@ func (m *Manager) queryLiveRPC(force bool) (running bool, vip string, peers []Pe
 		if vip == "" {
 			vip = findInterfaceIPv4(devName)
 		}
+		if vip == "" || len(peers) == 0 {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			cCmd := exec.CommandContext(cCtx, m.cliExePath(), "-p", portal, "-o", "json", "connector")
+			cCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+			if raw, err := cCmd.Output(); err == nil && len(raw) > 0 {
+				connUp, connTotal = ParseConnectorsOutput(raw)
+			}
+			cCancel()
+		}
 	}
 
 	m.statusCacheMu.Lock()
@@ -969,8 +1107,10 @@ func (m *Manager) queryLiveRPC(force bool) (running bool, vip string, peers []Pe
 	m.cachedRunning = running
 	m.cachedVIP = vip
 	m.cachedPeers = append([]PeerStatus(nil), peers...)
+	m.cachedConnUp = connUp
+	m.cachedConnTotal = connTotal
 	m.statusCacheMu.Unlock()
-	return running, vip, peers
+	return running, vip, peers, connUp, connTotal
 }
 
 func findInterfaceIPv4(targetName string) string {
@@ -1080,6 +1220,7 @@ func (m *Manager) Status(force bool) Status {
 	msg := m.message
 	errStr := m.lastErr
 	busy := m.busyDownload
+	started := m.startedAt
 	m.mu.RUnlock()
 
 	if cfg.Version == "" && installed {
@@ -1091,8 +1232,10 @@ func (m *Manager) Status(force bool) Status {
 	var running bool
 	var vip string
 	var peers []PeerStatus
+	var connUp, connTotal int
+	relayWarn := ""
 	if !busy && installed {
-		running, vip, peers = m.queryLiveRPC(force)
+		running, vip, peers, connUp, connTotal = m.queryLiveRPC(force)
 		if running {
 			stage = "running"
 			errStr = ""
@@ -1101,7 +1244,17 @@ func (m *Manager) Status(force bool) Status {
 			} else if vip != "" {
 				msg = "已开启，等待另一台电脑输入口令加入..."
 			} else {
-				msg = "正在向组网节点申请虚拟地址..."
+				if started.IsZero() {
+					if fi, err := os.Stat(runtimeSpecPath(m.runDir)); err == nil {
+						started = fi.ModTime()
+					}
+				}
+				if connUp == 0 && connTotal > 0 && !started.IsZero() && time.Since(started) >= 8*time.Second {
+					relayWarn = "暂未连上任何牵线节点（可能节点失效或被网络/代理拦截），可点「在线获取新节点」自动测速切换，或在下方高级设置填写自建节点。"
+					msg = "牵线节点未连通"
+				} else {
+					msg = "正在向组网节点申请虚拟地址..."
+				}
 			}
 		} else if stage == "running" {
 			stage = "idle"
@@ -1129,7 +1282,7 @@ func (m *Manager) Status(force bool) Status {
 
 	elevatedTask, hasProxy, proxyName := m.cachedEnvChecks(force)
 	lastLog := ""
-	if stage == "error" {
+	if stage == "error" || relayWarn != "" {
 		lastLog = readTailLog(coreLogPath(m.runDir), 1536)
 	}
 
@@ -1151,6 +1304,10 @@ func (m *Manager) Status(force bool) Status {
 		Peers:            peers,
 		DirectCount:      directCnt,
 		RelayCount:       relayCnt,
+		ConnectedRelays:  connUp,
+		TotalRelays:      connTotal,
+		RelayWarning:     relayWarn,
+		DefaultPeers:     DefaultPeers(),
 		ElevatedDaemon:   winapi.IsCurrentProcessElevated(),
 		ElevatedTask:     elevatedTask,
 		ProxyTUNDetected: hasProxy,

@@ -1294,11 +1294,18 @@ function renderMeshView() {
   const pillTxt = $('meshStatusPillText');
   if (pill && pillTxt) {
     if (st.running) {
-      pill.className = 'status-pill online';
       if (peers.length > 0) {
+        pill.className = 'status-pill online';
         pillTxt.textContent = st.direct_count > 0 ? `已连通 · 直连 (${peers.length}台)` : `已连通 · 中转 (${peers.length}台)`;
+      } else if (st.virtual_ip) {
+        pill.className = 'status-pill online';
+        pillTxt.textContent = '已开启 · 等待加入';
+      } else if (st.relay_warning) {
+        pill.className = 'status-pill warn';
+        pillTxt.textContent = '节点未连通';
       } else {
-        pillTxt.textContent = st.virtual_ip ? '已开启 · 等待加入' : '分配地址中';
+        pill.className = 'status-pill online';
+        pillTxt.textContent = '分配地址中';
       }
     } else if (activeDl || isStarting) {
       pill.className = 'status-pill controlling';
@@ -1321,7 +1328,8 @@ function renderMeshView() {
   const errBox = $('meshErrBox');
   const logBox = $('meshLogBox');
   const showProg = activeDl || isStarting;
-  const showErr = st.stage === 'error' && (st.error || st.message);
+  const showRelayWarn = !!(st.running && !st.virtual_ip && st.relay_warning);
+  const showErr = (st.stage === 'error' && (st.error || st.message)) || showRelayWarn;
   progWrap.classList.toggle('hidden', !showProg);
   if (showProg) {
     $('meshProgFill').style.width = `${st.percent || (isStarting ? 100 : 0)}%`;
@@ -1332,8 +1340,12 @@ function renderMeshView() {
   }
   errWrap.classList.toggle('hidden', !showErr);
   if (showErr) {
-    errBox.textContent = `${st.message || '操作失败'}${st.error ? '：' + st.error : ''}`;
-    $('btnMeshErrImport').classList.toggle('hidden', !!st.installed);
+    errBox.textContent = showRelayWarn
+      ? st.relay_warning
+      : `${st.message || '操作失败'}${st.error ? '：' + st.error : ''}`;
+    $('btnMeshErrRefreshPeers')?.classList.toggle('hidden', !showRelayWarn);
+    if ($('btnMeshErrRefreshPeers')) $('btnMeshErrRefreshPeers').disabled = busy;
+    $('btnMeshErrImport').classList.toggle('hidden', !!st.installed || showRelayWarn);
     const showLog = !!st.last_log;
     logBox.classList.toggle('hidden', !showLog);
     if (showLog) logBox.textContent = st.last_log;
@@ -2018,6 +2030,28 @@ function bindEvents() {
   $('btnMeshStop')?.addEventListener('click', handleMeshStop);
   $('btnMeshQuickImport')?.addEventListener('click', handleMeshImportZip);
   $('btnMeshErrImport')?.addEventListener('click', handleMeshImportZip);
+  const handleMeshRefreshPeers = async () => {
+    if (app.meshBusy) return;
+    app.meshBusy = true;
+    renderMeshView();
+    showToast('正在测速筛选可用公益节点...');
+    try {
+      const res = await apiPost('/api/hub/mesh/refresh-peers', {});
+      if (res.status) updateMeshState(res.status);
+      if (res.ok) {
+        const cnt = Array.isArray(res.peers) ? res.peers.length : 0;
+        showToast(`已切换 ${cnt} 个可用节点；如对方节点不同，请重新复制口令发给对方`);
+        setTimeout(() => { refreshMeshStatus(true); runDiscover(); }, 2500);
+      } else {
+        showToast('获取失败：' + (res.error || '请检查网络'));
+      }
+    } finally {
+      app.meshBusy = false;
+      renderMeshView();
+    }
+  };
+  $('btnMeshErrRefreshPeers')?.addEventListener('click', handleMeshRefreshPeers);
+  $('btnMeshFetchPeers')?.addEventListener('click', handleMeshRefreshPeers);
 
   $('btnMeshSetupPaste')?.addEventListener('click', () => pasteIntoMeshInput('meshSetupJoinInput', 'meshSetupJoinErr'));
   $('btnMeshSetupJoin')?.addEventListener('click', () => submitMeshJoin('meshSetupJoinInput', 'meshSetupJoinErr', 'btnMeshSetupJoin'));
@@ -2134,8 +2168,11 @@ function bindEvents() {
     }
   });
   $('btnMeshResetPeer')?.addEventListener('click', () => {
-    $('meshAdvPeers').value = 'tcp://public.easytier.top:11010';
-    showToast('已填入默认公益节点，点「保存并应用」生效');
+    const defs = (app.meshState && Array.isArray(app.meshState.default_peers) && app.meshState.default_peers.length > 0)
+      ? app.meshState.default_peers
+      : ['tcp://et-cn-02.kivotos.online:11010', 'tcp://net.vpspersonxu.xyz:11010', 'tcp://et.sumnight.top:11010', 'tcp://183.230.36.171:11010'];
+    $('meshAdvPeers').value = defs.join(', ');
+    showToast('已填入默认多节点列表，点「保存并应用」生效');
   });
   $('btnMeshSaveAdv')?.addEventListener('click', async () => {
     const name = $('meshAdvName').value.trim();

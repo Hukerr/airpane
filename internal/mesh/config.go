@@ -15,17 +15,78 @@ import (
 )
 
 const (
-	DefaultPeerNode   = "tcp://public.easytier.top:11010"
+	DefaultPeerNode   = "tcp://et-cn-02.kivotos.online:11010"
 	DefaultRPCPortal  = "127.0.0.1:15898"
 	DefaultListenPort = 29488
 	DefaultDevName    = "easytier-ap"
 
-	InviteScheme       = "airpane-mesh"
-	EasyTierRepoWeb    = "https://github.com/EasyTier/EasyTier"
-	EasyTierRelWeb     = "https://github.com/EasyTier/EasyTier/releases"
-	EasyTierLatestAPI  = "https://api.github.com/repos/EasyTier/EasyTier/releases/latest"
-	EasyTierRelListAPI = "https://api.github.com/repos/EasyTier/EasyTier/releases?per_page=8"
+	InviteScheme          = "airpane-mesh"
+	EasyTierRepoWeb       = "https://github.com/EasyTier/EasyTier"
+	EasyTierRelWeb        = "https://github.com/EasyTier/EasyTier/releases"
+	EasyTierLatestAPI     = "https://api.github.com/repos/EasyTier/EasyTier/releases/latest"
+	EasyTierRelListAPI    = "https://api.github.com/repos/EasyTier/EasyTier/releases?per_page=8"
+	CommunityUptimeStatus = "https://info.qtet.cn/uptime/status/easytier"
 )
+
+// DefaultPeerNodes is a live-verified multi-node public EasyTier bootstrap pool
+// (replacing the retired public.easytier.top / public.easytier.cn NXDOMAIN).
+// Both computers share this same pool by default so they meet reliably as long as
+// any single node is reachable, then automatically upgrade to direct P2P.
+// Includes one raw-IP fallback in case DNS resolution hiccups.
+var DefaultPeerNodes = []string{
+	"tcp://et-cn-02.kivotos.online:11010",
+	"tcp://net.vpspersonxu.xyz:11010",
+	"tcp://et.sumnight.top:11010",
+	"tcp://183.230.36.171:11010",
+}
+
+// DefaultPeers returns a fresh copy of DefaultPeerNodes.
+func DefaultPeers() []string {
+	out := make([]string, len(DefaultPeerNodes))
+	copy(out, DefaultPeerNodes)
+	return out
+}
+
+func isRetiredDefaultPeer(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "public.easytier.top" || host == "public.easytier.cn"
+}
+
+func filterRetiredPeers(peers []string) ([]string, bool) {
+	if len(peers) == 0 {
+		return nil, false
+	}
+	out := make([]string, 0, len(peers))
+	removed := false
+	for _, p := range peers {
+		if isRetiredDefaultPeer(p) {
+			removed = true
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, removed
+}
+
+func isDefaultPeerList(peers []string) bool {
+	if len(peers) != len(DefaultPeerNodes) {
+		return false
+	}
+	want := make(map[string]bool, len(DefaultPeerNodes))
+	for _, p := range DefaultPeerNodes {
+		want[strings.ToLower(p)] = true
+	}
+	for _, p := range peers {
+		if !want[strings.ToLower(strings.TrimSpace(p))] {
+			return false
+		}
+	}
+	return true
+}
 
 // Config persists the user's built-in EasyTier mesh VPN settings in %APPDATA%\AirPane\mesh.json.
 type Config struct {
@@ -86,6 +147,10 @@ type Status struct {
 	Peers            []PeerStatus `json:"peers,omitempty"`
 	DirectCount      int          `json:"direct_count"`
 	RelayCount       int          `json:"relay_count"`
+	ConnectedRelays  int          `json:"connected_relays"`
+	TotalRelays      int          `json:"total_relays"`
+	RelayWarning     string       `json:"relay_warning,omitempty"`
+	DefaultPeers     []string     `json:"default_peers,omitempty"`
 	ElevatedDaemon   bool         `json:"elevated_daemon"`
 	ElevatedTask     bool         `json:"elevated_task"`
 	ProxyTUNDetected bool         `json:"proxy_tun_detected"`
@@ -156,9 +221,9 @@ func NormalizeConfig(cfg Config) Config {
 	if cfg.DevName == "" || !devNameRe.MatchString(cfg.DevName) {
 		cfg.DevName = DefaultDevName
 	}
-	cfg.Peers = CleanPeerList(cfg.Peers)
+	cfg.Peers, _ = filterRetiredPeers(CleanPeerList(cfg.Peers))
 	if len(cfg.Peers) == 0 {
-		cfg.Peers = []string{DefaultPeerNode}
+		cfg.Peers = DefaultPeers()
 	}
 	return cfg
 }
@@ -272,8 +337,7 @@ func BuildInviteCode(cfg Config) string {
 	q := url.Values{}
 	q.Set("n", cfg.NetworkName)
 	q.Set("s", cfg.NetworkSecret)
-	isDefaultPeers := len(cfg.Peers) == 1 && strings.EqualFold(cfg.Peers[0], DefaultPeerNode)
-	if !isDefaultPeers {
+	if !isDefaultPeerList(cfg.Peers) {
 		for _, p := range cfg.Peers {
 			q.Add("p", p)
 		}
@@ -312,10 +376,10 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 		}
 		rawPeers := q["p"]
 		if len(rawPeers) > 0 {
-			peers = CleanPeerList(rawPeers)
+			peers, _ = filterRetiredPeers(CleanPeerList(rawPeers))
 		}
 		if len(peers) == 0 {
-			peers = []string{DefaultPeerNode}
+			peers = DefaultPeers()
 		}
 		if vErr := ValidateConfig(Config{NetworkName: name, NetworkSecret: secret, Peers: peers}); vErr != nil {
 			return "", "", nil, vErr
@@ -329,7 +393,7 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 		parts := strings.SplitN(norm, "/", 2)
 		n, sec := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 		if n != "" && sec != "" {
-			return n, sec, []string{DefaultPeerNode}, nil
+			return n, sec, DefaultPeers(), nil
 		}
 	}
 	fields := strings.Fields(norm)
@@ -337,7 +401,7 @@ func ParseInviteCode(raw string) (name, secret string, peers []string, err error
 		n := strings.TrimPrefix(strings.TrimPrefix(fields[0], "名称:"), "name:")
 		sec := strings.TrimPrefix(strings.TrimPrefix(fields[1], "密码:"), "secret:")
 		if n != "" && sec != "" && !strings.Contains(n, "://") {
-			return n, sec, []string{DefaultPeerNode}, nil
+			return n, sec, DefaultPeers(), nil
 		}
 	}
 	return "", "", nil, fmt.Errorf("无法识别该组网口令，请粘贴完整的 airpane-mesh://... 口令")
@@ -416,6 +480,31 @@ func ParsePeersOutput(raw []byte) (localIP string, peers []PeerStatus) {
 		})
 	}
 	return localIP, peers
+}
+
+// ParseConnectorsOutput parses `easytier-cli -o json connector` output and returns
+// (connected, total) counts according to EasyTier's ConnectorStatus proto (0 = CONNECTED).
+func ParseConnectorsOutput(raw []byte) (connected, total int) {
+	var items []struct {
+		Status any `json:"status"`
+	}
+	if json.Unmarshal(raw, &items) != nil {
+		return 0, 0
+	}
+	total = len(items)
+	for _, it := range items {
+		switch v := it.Status.(type) {
+		case float64:
+			if int(v) == 0 {
+				connected++
+			}
+		case string:
+			if strings.EqualFold(strings.TrimSpace(v), "connected") || strings.TrimSpace(v) == "0" {
+				connected++
+			}
+		}
+	}
+	return connected, total
 }
 
 // ParseNodeIPv4 extracts the local virtual IPv4 from `easytier-cli -o json node`.

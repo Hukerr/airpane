@@ -487,6 +487,7 @@
             <div id="meshErrWrap" class="hidden">
               <div class="mesh-err-row">
                 <div id="meshErrBox" class="mesh-err-text"></div>
+                <button id="btnMeshErrRefreshPeers" type="button" class="btn btn-secondary xs hidden">在线获取新节点</button>
                 <button id="btnMeshErrImport" type="button" class="btn btn-secondary xs hidden">导入本地 zip</button>
               </div>
               <pre id="meshLogBox" class="upd-notes mesh-log hidden"></pre>
@@ -625,14 +626,17 @@
                 </div>
                 <div class="form-row">
                   <label for="meshAdvPeers">牵线节点</label>
-                  <input id="meshAdvPeers" type="text" placeholder="tcp://public.easytier.top:11010" />
+                  <input id="meshAdvPeers" type="text" placeholder="多个节点用英文逗号分隔，留空使用内置默认节点" />
                 </div>
                 <div class="form-row">
                   <label for="meshAdvIPv4">虚拟 IP（可选）</label>
                   <input id="meshAdvIPv4" type="text" placeholder="留空自动分配（推荐）" />
                 </div>
                 <div class="mesh-adv-foot">
-                  <button id="btnMeshResetPeer" type="button" class="btn btn-secondary xs">恢复默认节点</button>
+                  <div class="set-ctrl">
+                    <button id="btnMeshResetPeer" type="button" class="btn btn-secondary xs">恢复默认节点</button>
+                    <button id="btnMeshFetchPeers" type="button" class="btn btn-secondary xs">在线获取新节点</button>
+                  </div>
                   <button id="btnMeshSaveAdv" type="button" class="btn btn-primary xs">保存并应用</button>
                 </div>
               </div>

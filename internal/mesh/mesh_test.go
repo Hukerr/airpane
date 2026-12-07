@@ -23,21 +23,34 @@ func TestInviteCodeRoundTripAndFriendlyPaste(t *testing.T) {
 		t.Fatalf("unexpected generated credentials: name=%q secret=%q", name, secret)
 	}
 
-	// Default peer omitted for compact invite link
+	// Default peer pool omitted for compact invite link
 	code := BuildInviteCode(Config{
 		NetworkName:   name,
 		NetworkSecret: secret,
-		Peers:         []string{DefaultPeerNode},
+		Peers:         DefaultPeers(),
 	})
-	if strings.Contains(code, "public.easytier.top") {
-		t.Fatalf("expected default peer omitted in compact invite code, got %q", code)
+	if strings.Contains(code, "&p=") {
+		t.Fatalf("expected default peers omitted in compact invite code, got %q", code)
 	}
 	gn, gs, gp, err := ParseInviteCode("这是我的口令：" + code + " 请复制到另一台电脑")
 	if err != nil {
 		t.Fatalf("ParseInviteCode failed: %v", err)
 	}
-	if gn != name || gs != secret || len(gp) != 1 || gp[0] != DefaultPeerNode {
+	if gn != name || gs != secret || !isDefaultPeerList(gp) {
 		t.Fatalf("roundtrip mismatch: name=%q secret=%q peers=%v", gn, gs, gp)
+	}
+
+	// Retired legacy public.easytier.top / .cn auto-migrates to active DefaultPeerNodes
+	migrated := NormalizeConfig(Config{
+		NetworkName:   name,
+		NetworkSecret: secret,
+		Peers:         []string{"tcp://public.easytier.top:11010", "udp://public.easytier.cn:11010"},
+	})
+	if !isDefaultPeerList(migrated.Peers) {
+		t.Fatalf("expected retired default peers migrated to active pool, got %v", migrated.Peers)
+	}
+	if _, _, legacyPeers, err := ParseInviteCode("airpane-mesh://v1?n=ap-old&s=sec123456&p=tcp%3A%2F%2Fpublic.easytier.top%3A11010"); err != nil || !isDefaultPeerList(legacyPeers) {
+		t.Fatalf("expected legacy invite peer auto-migrated, err=%v peers=%v", err, legacyPeers)
 	}
 
 	// Custom peer preserved & validated
@@ -68,12 +81,12 @@ func TestInviteCodeRoundTripAndFriendlyPaste(t *testing.T) {
 
 func TestCleanPeerListAndValidation(t *testing.T) {
 	peers := CleanPeerList([]string{
-		"public.easytier.top:11010, udp://peer2.test:11010",
+		"relay1.example.test:11010, udp://peer2.test:11010",
 		"http://evil.invalid:80",
 		"tcp://bad host with space:11010",
-		"tcp://public.easytier.top:11010", // duplicate
+		"tcp://relay1.example.test:11010", // duplicate
 	})
-	if len(peers) != 2 || peers[0] != "tcp://public.easytier.top:11010" || peers[1] != "udp://peer2.test:11010" {
+	if len(peers) != 2 || peers[0] != "tcp://relay1.example.test:11010" || peers[1] != "udp://peer2.test:11010" {
 		t.Fatalf("unexpected cleaned peers: %v", peers)
 	}
 
@@ -107,6 +120,22 @@ func TestParsePeersAndNodeOutput(t *testing.T) {
 
 	if got := ParseNodeIPv4([]byte(`{"ipv4_addr":"10.126.126.9/24","hostname":"CTRL-PC"}`)); got != "10.126.126.9" {
 		t.Fatalf("expected 10.126.126.9 from ipv4_addr, got %q", got)
+	}
+
+	up, total := ParseConnectorsOutput([]byte(`[
+		{"url":{"url":"tcp://a.test:11010"},"status":0},
+		{"url":{"url":"tcp://b.test:11010"},"status":1},
+		{"url":{"url":"tcp://c.test:11010"},"status":2},
+		{"url":{"url":"tcp://d.test:11010"},"status":"CONNECTED"}
+	]`))
+	if up != 2 || total != 4 {
+		t.Fatalf("expected 2/4 connected relays, got %d/%d", up, total)
+	}
+	if isSafePublicPeerURI("tcp://192.168.1.1:11010") || isSafePublicPeerURI("tcp://127.0.0.1:11010") || isSafePublicPeerURI("tcp://public.easytier.top:11010") || isSafePublicPeerURI("tcp://console.test:22020") {
+		t.Fatal("unsafe/retired/console peer URI should be rejected by isSafePublicPeerURI")
+	}
+	if !isSafePublicPeerURI("tcp://183.230.36.171:11010") || !isSafePublicPeerURI("tcp://et.sumnight.top:11010") {
+		t.Fatal("valid public peer URI should pass isSafePublicPeerURI")
 	}
 }
 
