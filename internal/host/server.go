@@ -24,7 +24,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pion/ice/v4"
-	"github.com/pion/webrtc/v4"
 
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
@@ -324,34 +323,30 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	s.mu.Unlock()
 
 	// Bind separate IPv4 (0.0.0.0:9479) and IPv6 ([::]:9479) wildcard sockets combined via
-	// MultiUDPMuxDefault so Pion ICE gathers BOTH IPv4 (LAN + Mesh VPN) and IPv6 candidates cleanly
-	// and automatically picks up NICs added after startup (e.g. turning on Tailscale later).
+	// dynamicDualStackUDPMux so IPv4 always routes strictly to the IPv4 socket, NICs added
+	// after startup (e.g. turning on built-in EasyTier / Tailscale later) are picked up
+	// immediately, and proxy TUN / VM adapters are excluded from ICE host candidates.
 	var udpConns []net.PacketConn
-	var udpMuxes []ice.UDPMux
-	if c4, err4 := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort}); err4 == nil {
+	c4, err4 := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort})
+	if err4 != nil {
+		appendHostLog(fmt.Sprintf("WebRTC UDPv4 mux port %d unavailable (%v); using ephemeral UDP", protocol.DefaultWebRTCUDPPort, err4))
+	} else {
 		udpConns = append(udpConns, c4)
-		udpMuxes = append(udpMuxes, webrtc.NewICEUDPMux(nil, c4))
-	} else {
-		appendHostLog(fmt.Sprintf("WebRTC UDPv4 mux port %d unavailable (%v)", protocol.DefaultWebRTCUDPPort, err4))
-	}
-	if c6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: protocol.DefaultWebRTCUDPPort}); err6 == nil {
-		udpConns = append(udpConns, c6)
-		udpMuxes = append(udpMuxes, webrtc.NewICEUDPMux(nil, c6))
-	}
-	if len(udpMuxes) > 0 {
-		var combined ice.UDPMux
-		if len(udpMuxes) == 1 {
-			combined = udpMuxes[0]
-		} else {
-			combined = ice.NewMultiUDPMuxDefault(udpMuxes...)
+		var c6 net.PacketConn
+		if conn6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: protocol.DefaultWebRTCUDPPort}); err6 == nil {
+			c6 = conn6
+			udpConns = append(udpConns, conn6)
 		}
-		s.mu.Lock()
-		s.udpMuxConns = udpConns
-		s.udpMux = combined
-		s.webrtcUDPPort = protocol.DefaultWebRTCUDPPort
-		s.mu.Unlock()
-	} else {
-		appendHostLog(fmt.Sprintf("WebRTC UDP mux port %d unavailable; using ephemeral UDP", protocol.DefaultWebRTCUDPPort))
+		combined := newDynamicDualStackUDPMux(c4, c6, func(iface string) bool {
+			return !discovery.IsVirtualAdapter(iface)
+		}, true)
+		if combined != nil {
+			s.mu.Lock()
+			s.udpMuxConns = udpConns
+			s.udpMux = combined
+			s.webrtcUDPPort = protocol.DefaultWebRTCUDPPort
+			s.mu.Unlock()
+		}
 	}
 
 	mux := http.NewServeMux()

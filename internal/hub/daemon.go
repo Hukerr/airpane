@@ -1527,6 +1527,20 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}
 		}
 
+		replaceOrAppendLive := func(pkt protocol.DiscoveryPacket) {
+			for i := range live {
+				cur := live[i]
+				sameMAC := pkt.MAC != "" && cur.MAC != "" && strings.EqualFold(pkt.MAC, cur.MAC)
+				sameHost := pkt.Hostname != "" && cur.Hostname != "" && strings.EqualFold(pkt.Hostname, cur.Hostname)
+				sameAddr := pkt.IP != "" && cur.IP != "" && strings.EqualFold(pkt.IP, cur.IP) && pkt.Port == cur.Port
+				if sameMAC || sameHost || sameAddr {
+					live[i] = pkt
+					return
+				}
+			}
+			live = append(live, pkt)
+		}
+
 		// Merge verified online Mesh peers (Tailscale / EasyTier):
 		// - If the same computer is ALREADY online on physical LAN, keep LAN as primary (and just record the Mesh endpoint!).
 		// - If the computer was NAT-isolated / unreachable on LAN, seamlessly promote the working Mesh route to ONLINE!
@@ -1554,7 +1568,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				matchedSavedIDs[sv.ID] = true
 				onlineSavedIDs[sv.ID] = true
 				probes[sv.ID] = vh.probe
-				live = append(live, h)
+				replaceOrAppendLive(h)
 				alias := sv.Alias
 				if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(sv.Addr)) {
 					alias = h.Hostname
@@ -1580,7 +1594,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if h.Hostname != "" && liveOnlineHostnames[strings.ToLower(h.Hostname)] {
 					continue
 				}
-				live = append(live, h)
+				replaceOrAppendLive(h)
 				id := normalizeDeviceID(SavedDevice{
 					MAC:      h.MAC,
 					Hostname: h.Hostname,

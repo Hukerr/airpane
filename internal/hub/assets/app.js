@@ -220,6 +220,18 @@ function rebuildMergedDevices(liveList) {
   }
 
   const usedLive = new Set();
+  const usedKeys = new Set();
+  const markDeviceKeys = (id, mac, hostname, addr, endpoints) => {
+    if (id) usedKeys.add(id.toLowerCase());
+    if (mac) usedKeys.add('mac:' + mac.toLowerCase());
+    if (hostname) usedKeys.add('host:' + hostname.toLowerCase());
+    if (addr) usedLive.add(normAddr(addr));
+    if (Array.isArray(endpoints)) {
+      for (const ep of endpoints) {
+        if (ep && ep.addr) usedLive.add(normAddr(ep.addr));
+      }
+    }
+  };
   const out = [];
 
   for (const s of app.savedDevices) {
@@ -235,9 +247,6 @@ function rebuildMergedDevices(liveList) {
         }
       }
     }
-    if (live) {
-      usedLive.add(normAddr(formatHostPort(live.ip, live.port)));
-    }
     const probe = app.probeCache.get(s.id);
     // Trust verified HTTP probe result whenever present so NAT-isolated / firewalled hosts never fake "online"
     const isOnline = probe ? !!probe.online : !!live;
@@ -248,18 +257,25 @@ function rebuildMergedDevices(liveList) {
     const eps = (probe && probe.info && Array.isArray(probe.info.endpoints) && probe.info.endpoints.length)
       ? probe.info.endpoints
       : (s.endpoints || []);
+    const mergedMAC = (live && live.mac) || s.mac || '';
+    const mergedHostname = (live && live.hostname) || (probe && probe.hostname) || s.hostname || '';
+    markDeviceKeys(s.id, mergedMAC, mergedHostname, s.addr, s.endpoints);
+    markDeviceKeys('', s.mac, s.hostname, resolvedAddr, eps);
+    if (live) {
+      markDeviceKeys('', live.mac, live.hostname, liveAddr, null);
+    }
     out.push({
       id: s.id,
       saved: true,
       online: isOnline,
       alias: s.alias || (live && live.hostname) || (probe && probe.hostname) || s.hostname || s.addr,
-      hostname: (live && live.hostname) || (probe && probe.hostname) || s.hostname || '',
+      hostname: mergedHostname,
       addr: resolvedAddr,
       endpoints: eps,
       networkKind: (probe && probe.network_kind) || (live && live.network_kind) || '',
       networkLabel: (probe && probe.network_label) || (live && live.network_label) || '',
       pin: s.pin || '',
-      mac: (live && live.mac) || s.mac || '',
+      mac: mergedMAC,
       favorite: !!s.favorite,
       gpu: (live && live.gpu) || s.gpu || '',
       backendLabel: (live && live.backend_label) || s.backend_label || '',
@@ -273,17 +289,27 @@ function rebuildMergedDevices(liveList) {
     const addr = formatHostPort(h.ip, h.port);
     const nAddr = normAddr(addr);
     if (!nAddr || usedLive.has(nAddr) || seenAddr.has(nAddr)) continue;
-    seenAddr.add(nAddr);
     const id = h.mac ? ('mac:' + h.mac.toLowerCase()) : (h.hostname ? ('host:' + h.hostname.toLowerCase()) : ('addr:' + nAddr));
+    if (
+      usedKeys.has(id.toLowerCase()) ||
+      (h.mac && usedKeys.has('mac:' + h.mac.toLowerCase())) ||
+      (h.hostname && usedKeys.has('host:' + h.hostname.toLowerCase()))
+    ) {
+      continue;
+    }
+    seenAddr.add(nAddr);
     const probe = app.probeCache.get(id);
+    const probeEps = (probe && probe.info && probe.info.endpoints) || [];
+    const resolvedAddr = (probe && probe.online && probe.active_addr) || addr;
+    markDeviceKeys(id, h.mac, h.hostname, resolvedAddr, probeEps);
     out.push({
       id,
       saved: false,
       online: probe ? !!probe.online : true,
       alias: h.hostname || addr,
       hostname: h.hostname || '',
-      addr: (probe && probe.online && probe.active_addr) || addr,
-      endpoints: (probe && probe.info && probe.info.endpoints) || [],
+      addr: resolvedAddr,
+      endpoints: probeEps,
       networkKind: (probe && probe.network_kind) || h.network_kind || '',
       networkLabel: (probe && probe.network_label) || h.network_label || '',
       pin: '',
