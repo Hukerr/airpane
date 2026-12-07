@@ -69,11 +69,16 @@ func TestUIPrefsAtomicRoundtripAndSanitize(t *testing.T) {
 		t.Fatalf("bool ptr roundtrip mismatch: %+v", got)
 	}
 
-	// Unknown theme/accent/profile get sanitized back to safe defaults; "remote" profile is preserved
-	rem := UIPrefs{Theme: "dark", Accent: "blue", DefaultProfile: "remote"}
+	// Unknown theme/accent/profile get sanitized back to safe defaults; "remote" profile & "bebop"/"oled" themes are preserved
+	rem := UIPrefs{Theme: "bebop", Accent: "blue", DefaultProfile: "remote"}
 	sanitizeUIPrefs(&rem)
-	if rem.DefaultProfile != "remote" {
-		t.Fatalf("expected remote profile to be preserved, got %+v", rem)
+	if rem.Theme != "bebop" || rem.DefaultProfile != "remote" {
+		t.Fatalf("expected bebop theme and remote profile to be preserved, got %+v", rem)
+	}
+	oled := UIPrefs{Theme: "oled", Accent: "blue", DefaultProfile: "office"}
+	sanitizeUIPrefs(&oled)
+	if oled.Theme != "oled" {
+		t.Fatalf("expected oled theme to be preserved, got %+v", oled)
 	}
 
 	bad := UIPrefs{Theme: "neon", Accent: "javascript:alert(1)", DefaultProfile: "ultra"}

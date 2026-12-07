@@ -42,7 +42,7 @@ function saveUIPrefs() {
   try {
     if (window.clientSaveUIPrefs) {
       window.clientSaveUIPrefs(JSON.stringify({
-        theme: uiPrefs.theme === 'light' ? 'light' : 'dark',
+        theme: ['dark', 'light', 'oled', 'bebop'].includes(uiPrefs.theme) ? uiPrefs.theme : 'dark',
         accent: uiPrefs.accent || 'blue',
         hud_auto_hide: uiPrefs.hudMode !== 'top-pin',
         show_stats: !!state.showStats,
@@ -2413,8 +2413,7 @@ async function init() {
     const boot = await window.clientGetBootstrap();
     if (boot && boot.prefs) {
       const p = boot.prefs;
-      if (p.theme === 'light') uiPrefs.theme = 'light';
-      else if (p.theme === 'dark' && uiPrefs.theme !== 'oled') uiPrefs.theme = 'dark';
+      if (['dark', 'light', 'oled', 'bebop'].includes(p.theme)) uiPrefs.theme = p.theme;
       if (p.accent) uiPrefs.accent = p.accent;
       if (typeof p.hud_auto_hide === 'boolean') {
         if (!p.hud_auto_hide) uiPrefs.hudMode = 'top-pin';

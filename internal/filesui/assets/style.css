@@ -41,6 +41,36 @@ html[data-theme="oled"] {
   --panel: #0D0D10;
 }
 
+/* Cowboy Bebop · 1998 35mm Cel Palette */
+html[data-theme="bebop"],
+html[data-theme="bebop"][data-accent] {
+  --accent: #C24332;
+  --accent-hover: #CF4F3D;
+  --accent-soft: rgba(216, 163, 68, 0.15);
+  --green: #5DB498;
+  --green-soft: rgba(93, 180, 152, 0.14);
+  --red: #E06353;
+  --bg: #1F242D;
+  --panel: #262C37;
+  --surface: rgba(236, 228, 211, 0.055);
+  --surface-hover: rgba(236, 228, 211, 0.095);
+  --border: rgba(236, 228, 211, 0.09);
+  --border-subtle: rgba(236, 228, 211, 0.065);
+  --specular: inset 0 1px 0 rgba(250, 243, 228, 0.055);
+  --shadow-pane: 0 10px 26px -14px rgba(8, 10, 15, 0.55);
+  --text: #ECE4D3;
+  --text-2: rgba(236, 228, 211, 0.68);
+  --text-3: rgba(236, 228, 211, 0.44);
+  --row-sel: rgba(216, 163, 68, 0.16);
+}
+html[data-theme="bebop"] .side-tag.local,
+html[data-theme="bebop"] .place-tab.active {
+  color: #D8A344;
+}
+html[data-theme="bebop"] .f-icon.dir {
+  color: #D8A344;
+}
+
 html[data-accent="purple"] { --accent: #BF5AF2; --accent-hover: #CF7CF7; --accent-soft: rgba(191, 90, 242, 0.16); }
 html[data-accent="pink"]   { --accent: #FF375F; --accent-hover: #FF5B7B; --accent-soft: rgba(255, 55, 95, 0.16); }
 html[data-accent="orange"] { --accent: #FF9F0A; --accent-hover: #FFB340; --accent-soft: rgba(255, 159, 10, 0.16); }

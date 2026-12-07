@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <img alt="Status" src="https://img.shields.io/badge/status-v0.5.1--beta-0A84FF?style=flat-square" />
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.5.2--beta-0A84FF?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" />
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26%20(Pure%20Go%20%2F%20CGO__ENABLED%3D0)-00ADD8?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" />
 </p>
 
-> **开发状态说明（v0.5.1-beta）**：AirPane 已演进为 **单一融合应用 `AirPane.exe`**，支持 **同局域网超低延迟直连** 及 **一键免注册跨网/异地组网**（内置按需下载的开源 [EasyTier](https://github.com/EasyTier/EasyTier) 独立引擎，同时兼容外部 Tailscale / ZeroTier / WireGuard 与公网 IPv6 双栈），集设备工作台、24/7 轻量化被控常驻、被控端硬件级免采集隐私屏、多屏直达与双栏全速文件传输于一体。
+> **开发状态说明（v0.5.2-beta）**：AirPane 已演进为 **单一融合应用 `AirPane.exe`**，支持 **同局域网超低延迟直连** 及 **一键免注册跨网/异地组网**（内置按需下载的开源 [EasyTier](https://github.com/EasyTier/EasyTier) 独立引擎，同时兼容外部 Tailscale / ZeroTier / WireGuard 与公网 IPv6 双栈），集设备工作台、24/7 轻量化被控常驻、被控端硬件级免采集隐私屏、多屏直达与双栏全速文件传输于一体。
 
 ---
 
@@ -39,7 +39,7 @@
 6. **超低延迟端到端串流架构**
    - **全显卡真实硬件自检 + 物理限幅**：启动并发实测 `NVIDIA NVENC → Intel QuickSync → AMD AMF → MediaFoundation → libx264`，按屏幕物理刷新率与编码器能力动态限幅，杜绝超限灰屏。
    - 音视频独立 `MediaStream` 解耦 + WebRTC `playout-delay (0,0)` + `DPB = 1` 零重排 + 默认 **0ms 本地硬件光标与指针形态同步**。
-   - 支持 **观看模式**（只看不控防误触，灵动岛随时切换操控）、**自由拖拽透明自定义性能悬浮窗**、3 套主题与 5 套苹果强调色。
+   - 支持 **观看模式**（只看不控防误触，灵动岛随时切换操控）、**自由拖拽透明自定义性能悬浮窗**、4 套主题（深色 / 浅色 / 纯黑 / 星际牛仔）与 5 套强调色。
 
 ---
 

@@ -12,7 +12,7 @@ import (
 // in %APPDATA%\AirPane\ui_prefs.json so preferences persist across restarts even though each
 // ephemeral WebView2 window serves from a random localhost port (127.0.0.1:0).
 type UIPrefs struct {
-	Theme          string `json:"theme"`                     // "dark" | "light"
+	Theme          string `json:"theme"`                     // "dark" | "light" | "oled" | "bebop"
 	Accent         string `json:"accent"`                    // "blue" | "indigo" | "purple" | "teal" | "green" | "orange" | "pink"
 	DefaultProfile string `json:"default_profile"`           // "office" | "game"
 	HudAutoHide    *bool  `json:"hud_auto_hide,omitempty"`
@@ -39,7 +39,9 @@ func defaultUIPrefs() UIPrefs {
 }
 
 func sanitizeUIPrefs(p *UIPrefs) {
-	if p.Theme != "light" {
+	switch p.Theme {
+	case "dark", "light", "oled", "bebop":
+	default:
 		p.Theme = "dark"
 	}
 	switch p.Accent {

@@ -108,6 +108,12 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 	_ = w.Bind("hubCopyText", func(s string) {
 		_ = winapi.WriteClipboardText(s)
 	})
+	_ = w.Bind("hubReadClipboard", func() string {
+		if s, ok := winapi.ReadClipboardText(); ok {
+			return s
+		}
+		return ""
+	})
 	_ = w.Bind("hubCloseToTray", func() {
 		w.Terminate()
 	})

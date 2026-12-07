@@ -157,7 +157,7 @@ func buildNATIsolatedHint(hostname, reportedIP, gatewayIP string, port int) stri
 		hostLabel = repAddr
 	}
 	return fmt.Sprintf(
-		"已收到 %s（%s）的信号，但中间隔着副路由器（%s），像一扇单向门拦住了连接。解决办法（3 选 1）：① 点「开启跨网组网」，两台电脑填同一口令自动打通（免费免注册，外地也能连）；② 让两台电脑连同一个 Wi-Fi；③ 把副路由器改成「有线中继」模式。",
+		"已找到 %s（%s），但中间隔着副路由器（%s）无法直连。点「去跨网组网」用口令即可打通；也可改连同一 Wi-Fi 或将副路由设为「有线中继」。",
 		hostLabel, repAddr, gatewayIP,
 	)
 }

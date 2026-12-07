@@ -106,7 +106,9 @@ function applyThemeFromPrefs(prefs) {
 
 function toggleTheme() {
   const cur = document.documentElement.dataset.theme || 'dark';
-  const next = cur === 'light' ? 'dark' : 'light';
+  const order = ['dark', 'light', 'bebop'];
+  const idx = order.indexOf(cur);
+  const next = order[(idx + 1) % order.length];
   document.documentElement.dataset.theme = next;
   if (window.filesSetDarkChrome) window.filesSetDarkChrome(next !== 'light');
   if (window.filesSaveUIPrefs) window.filesSaveUIPrefs(JSON.stringify({ theme: next }));

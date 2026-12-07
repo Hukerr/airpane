@@ -342,7 +342,7 @@ func TestVerifyDiscoveredHostNATIsolationAndFallback(t *testing.T) {
 	if res.ErrorCode != "nat_isolated" || res.ReportedIP != "127.0.0.2" || res.NATGatewayIP != "127.0.0.1" {
 		t.Fatalf("expected nat_isolated probe metadata, got %+v", res)
 	}
-	if !strings.Contains(res.ErrorHint, "副路由器") || !strings.Contains(res.ErrorHint, "开启跨网组网") || !strings.Contains(res.ErrorHint, "127.0.0.2") || !strings.Contains(res.ErrorHint, "127.0.0.1") {
+	if !strings.Contains(res.ErrorHint, "副路由器") || !strings.Contains(res.ErrorHint, "跨网组网") || !strings.Contains(res.ErrorHint, "127.0.0.2") || !strings.Contains(res.ErrorHint, "127.0.0.1") {
 		t.Fatalf("expected actionable NAT hint with both IPs, got %q", res.ErrorHint)
 	}
 	if resolved.IP != "127.0.0.2" {

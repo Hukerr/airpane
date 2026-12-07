@@ -6,7 +6,7 @@ const app = {
   view: 'device', // 'device' | 'quick' | 'thispc' | 'mesh' | 'settings'
   hostSnap: null,
   meshState: null,
-  meshRevealCode: false,
+  meshRevealCode: true,
   meshBusy: false,
   meshPollTimer: null,
   meshPrevRunning: false,
@@ -183,13 +183,15 @@ function savePrefs(patch) {
 }
 
 function applyTheme(theme, persist = true) {
-  document.documentElement.dataset.theme = theme;
-  if (window.hubSetDarkChrome) window.hubSetDarkChrome(theme !== 'light');
-  document.querySelectorAll('#themeSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.theme === theme));
-  const isLight = theme === 'light';
-  $('btnThemeDark')?.classList.toggle('active', !isLight);
-  $('btnThemeLight')?.classList.toggle('active', isLight);
-  if (persist) savePrefs({ theme });
+  const valid = ['dark', 'light', 'oled', 'bebop'].includes(theme) ? theme : 'dark';
+  document.documentElement.dataset.theme = valid;
+  if (window.hubSetDarkChrome) window.hubSetDarkChrome(valid !== 'light');
+  document.querySelectorAll('#themeSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.theme === valid));
+  $('btnThemeDark')?.classList.toggle('active', valid === 'dark' || valid === 'oled');
+  $('btnThemeLight')?.classList.toggle('active', valid === 'light');
+  $('btnThemeBebop')?.classList.toggle('active', valid === 'bebop');
+  $('accentBebopNote')?.classList.toggle('hidden', valid !== 'bebop');
+  if (persist) savePrefs({ theme: valid });
 }
 
 function applyAccent(accent, persist = true) {
@@ -338,6 +340,7 @@ function getDeviceState(dev) {
 
 function closeMoreMenu() {
   $('devMoreMenu')?.classList.add('hidden');
+  $('meshMoreMenu')?.classList.add('hidden');
 }
 
 function switchView(v) {
@@ -525,9 +528,9 @@ function renderDeviceStage() {
     btnDisconnect.classList.add('hidden');
     $('heroCtaLabel').textContent = '重新检测';
     $('heroSubHint').textContent = isNAT
-      ? '两台电脑连的不是同一个路由器，点下方「开启跨网组网」即可免费一键打通'
+      ? '两台电脑不在同一个路由器，点下方「去跨网组网」即可免费打通'
       : (isPolicyBlocked
-        ? '被控端关闭了公网直连，点下方「开启跨网组网」或改用局域网连接'
+        ? '被控端关闭了公网直连，点下方「去跨网组网」或改用局域网连接'
         : '已找到这台电脑，请在被控端「本机被控」点「一键配置防火墙」后重试');
   } else if (!isOnline) {
     img.classList.add('hidden');
@@ -571,14 +574,14 @@ function renderDeviceStage() {
   if (showDiag) {
     if ($('inlineDiagTitle')) {
       $('inlineDiagTitle').textContent = isNAT
-        ? '两台电脑连的不是同一个路由器'
+        ? '两台电脑不在同一个路由器'
         : (isPolicyBlocked ? '对方关闭了公网直连' : (isFirewall ? '连接被对方防火墙拦住了' : '无法连接目标设备'));
     }
     $('inlineDiagText').textContent = probe.error_hint;
     const showMeshBtn = isNAT || isPolicyBlocked || probe.error_code === 'timeout' || probe.error_code === 'unreachable';
     if ($('btnDiagMesh')) {
       $('btnDiagMesh').classList.toggle('hidden', !showMeshBtn);
-      $('btnDiagMesh').textContent = (app.meshState && app.meshState.running) ? '查看跨网组网' : '开启跨网组网';
+      $('btnDiagMesh').textContent = (app.meshState && app.meshState.running) ? '查看跨网组网' : '去跨网组网';
     }
   }
 
@@ -1098,21 +1101,16 @@ function renderHostViews() {
       if (remoteEps.length === 0) {
         remoteBox.innerHTML = `<div class="set-row">
           <div class="set-info">
-            <div class="set-title">异地 / 跨网直连地址</div>
-            <div class="set-desc">尚未开启跨网组网（也兼容外部 Tailscale / ZeroTier 或公网 IPv6）</div>
+            <div class="set-title">跨网连接</div>
+            <div class="set-desc">不同路由器或外地连接，可在「跨网组网」一键生成口令互通</div>
           </div>
           <div class="set-ctrl">
-            <button id="btnTpOpenMesh" class="btn btn-primary xs">开启跨网组网</button>
-            <button id="btnTpRedetectNet" class="btn btn-secondary xs">重新检测</button>
+            <button id="btnTpOpenMesh" class="btn btn-primary xs">去跨网组网</button>
           </div>
         </div>`;
         $('btnTpOpenMesh')?.addEventListener('click', () => {
           switchView('mesh');
           refreshMeshStatus(true);
-        });
-        $('btnTpRedetectNet')?.addEventListener('click', async () => {
-          await refreshState(true);
-          showToast('已重新扫描本机虚拟组网与 IPv6 地址');
         });
       } else {
         remoteBox.innerHTML = remoteEps.map((ep, idx) => {
@@ -1237,7 +1235,7 @@ function updateMeshState(st) {
   renderMeshSidebarBadge();
   if (app.view === 'mesh') renderMeshView();
   if (app.view === 'device' && $('btnDiagMesh') && !$('inlineDiagBar').classList.contains('hidden')) {
-    $('btnDiagMesh').textContent = st.running ? '查看跨网组网' : '开启跨网组网';
+    $('btnDiagMesh').textContent = st.running ? '查看跨网组网' : '去跨网组网';
   }
 
   // Keep fast polling while downloading / verifying / extracting / starting
@@ -1291,7 +1289,7 @@ function renderMeshView() {
   const isStarting = st.stage === 'starting';
   const busy = activeDl || isStarting || app.meshBusy;
 
-  // Header status pill
+  // Header status pill + stop button
   const pill = $('meshStatusPill');
   const pillTxt = $('meshStatusPillText');
   if (pill && pillTxt) {
@@ -1300,70 +1298,26 @@ function renderMeshView() {
       if (peers.length > 0) {
         pillTxt.textContent = st.direct_count > 0 ? `已连通 · 直连 (${peers.length}台)` : `已连通 · 中转 (${peers.length}台)`;
       } else {
-        pillTxt.textContent = st.virtual_ip ? '已开启 · 等待加入' : '协商地址中';
+        pillTxt.textContent = st.virtual_ip ? '已开启 · 等待加入' : '分配地址中';
       }
     } else if (activeDl || isStarting) {
       pill.className = 'status-pill controlling';
-      pillTxt.textContent = activeDl ? '下载组件中' : '启动中';
+      pillTxt.textContent = activeDl ? '下载中' : '启动中';
     } else if (st.stage === 'needs_auth' || st.stage === 'error') {
       pill.className = 'status-pill warn';
-      pillTxt.textContent = st.stage === 'needs_auth' ? '等待授权' : '异常';
+      pillTxt.textContent = st.stage === 'needs_auth' ? '等待授权' : '启动失败';
     } else {
       pill.className = 'status-pill offline';
       pillTxt.textContent = '未开启';
     }
   }
-
-  // Proxy TUN hint banner
-  const proxyBanner = $('meshProxyBanner');
-  if (proxyBanner) {
-    proxyBanner.classList.toggle('hidden', !st.proxy_tun_detected);
-    if (st.proxy_tun_detected && $('meshProxyName')) {
-      $('meshProxyName').textContent = st.proxy_tun_name || 'TUN';
-    }
-  }
-
-  // Main control row
-  const titleEl = $('meshMainTitle');
-  const descEl = $('meshMainDesc');
-  if (st.running) {
-    titleEl.textContent = peers.length > 0
-      ? `跨网组网已连通（${peers.length} 台其他电脑在线）`
-      : '跨网组网已开启';
-    descEl.textContent = peers.length > 0
-      ? '对方电脑会自动出现在左侧「我的设备」中，若未出现可点右侧「扫描设备」。'
-      : '复制下方「组网口令」，在另一台电脑的 AirPane 点「粘贴口令加入」即可自动连上。';
-  } else if (activeDl) {
-    titleEl.textContent = '正在准备 EasyTier 组件...';
-    descEl.textContent = st.message || '从 EasyTier 官方 GitHub 下载并校验 SHA-256，只需下载一次。';
-  } else if (isStarting) {
-    titleEl.textContent = '正在启动跨网组网...';
-    descEl.textContent = st.message || '如果弹出了 Windows 管理员授权窗口，请点「是」。';
-  } else if (st.stage === 'needs_auth') {
-    titleEl.textContent = '等待管理员授权启动';
-    descEl.textContent = st.message || '点右侧「一键开启组网」并在系统弹窗点「是」即可启动虚拟网卡。';
-  } else if (st.installed) {
-    titleEl.textContent = '跨网组网已就绪（未开启）';
-    descEl.textContent = '组件已安装在本机，点「一键开启组网」或「粘贴口令加入」即可立即连接。';
-  } else {
-    titleEl.textContent = '未开启跨网组网';
-    descEl.textContent = '首次开启会自动从 EasyTier 官方下载组件（约 31 MB），并弹一次 Windows 管理员权限确认用来创建虚拟网卡。';
-  }
-
-  $('btnMeshStart').classList.toggle('hidden', !!st.running);
-  $('btnMeshStart').textContent = st.stage === 'needs_auth' ? '授权并启动' : (st.installed ? '一键开启组网' : '一键下载并开启');
-  $('btnMeshStart').disabled = busy;
-
-  $('btnMeshJoin').disabled = busy;
-  $('btnMeshJoin').textContent = st.running ? '切换口令' : '粘贴口令加入';
-
-  $('btnMeshRescan').classList.toggle('hidden', !st.running);
   $('btnMeshStop').classList.toggle('hidden', !st.running);
   $('btnMeshStop').disabled = busy;
 
-  // Progress / error / log panel
+  // Contextual Progress / Error Banner (hidden in normal calm states)
   const progArea = $('meshProgArea');
   const progWrap = $('meshProgWrap');
+  const errWrap = $('meshErrWrap');
   const errBox = $('meshErrBox');
   const logBox = $('meshLogBox');
   const showProg = activeDl || isStarting;
@@ -1376,63 +1330,79 @@ function renderMeshView() {
     $('meshProgSpeed').textContent = isStarting ? '启动中' : `${st.percent || 0}%${sp}`;
     $('btnMeshCancelDl').classList.toggle('hidden', !activeDl);
   }
-  errBox.classList.toggle('hidden', !showErr);
+  errWrap.classList.toggle('hidden', !showErr);
   if (showErr) {
     errBox.textContent = `${st.message || '操作失败'}${st.error ? '：' + st.error : ''}`;
+    $('btnMeshErrImport').classList.toggle('hidden', !!st.installed);
+    const showLog = !!st.last_log;
+    logBox.classList.toggle('hidden', !showLog);
+    if (showLog) logBox.textContent = st.last_log;
   }
-  const showLog = showErr && !!st.last_log;
-  logBox.classList.toggle('hidden', !showLog);
-  if (showLog) logBox.textContent = st.last_log;
   progArea.classList.toggle('hidden', !showProg && !showErr);
 
-  // Local virtual IP row
-  const vipRow = $('meshVipRow');
-  vipRow.classList.toggle('hidden', !st.running);
-  if (st.running) {
+  // Switch cleanly between State A (2 side-by-side cards) and State B (Focused active card)
+  $('meshSetupView').classList.toggle('hidden', !!st.running);
+  $('meshActiveView').classList.toggle('hidden', !st.running);
+
+  if (!st.running) {
+    $('btnMeshStart').textContent = st.stage === 'needs_auth'
+      ? '授权并开启'
+      : (st.installed ? '开启并生成口令' : '下载并开启');
+    $('btnMeshStart').disabled = busy;
+    $('btnMeshSetupJoin').disabled = busy;
+    $('btnMeshSetupPaste').disabled = busy;
+    $('meshSetupJoinInput').disabled = busy;
+    const foot = $('meshStartFoot');
+    if (foot) {
+      if (st.stage === 'needs_auth') {
+        foot.textContent = '组件已就绪，点击上方按钮并在系统弹窗点「是」即可连回';
+      } else if (st.installed) {
+        foot.textContent = `组件已就绪（${st.version || 'EasyTier'}），点开启时会弹一次权限确认`;
+      } else {
+        foot.innerHTML = '首次自动下载约 31 MB 并确认一次权限 · <button id="btnMeshQuickImport" type="button" class="link-btn">导入本地 zip</button>';
+        $('btnMeshQuickImport')?.addEventListener('click', handleMeshImportZip);
+      }
+    }
+  } else {
     const port = (app.hostSnap && app.hostSnap.port) || 9477;
-    $('meshVipVal').textContent = st.virtual_ip ? `${st.virtual_ip}:${port}` : '正在分配虚拟 IP...';
-    $('btnMeshCopyVip').disabled = !st.virtual_ip;
-    $('btnMeshCopyVipPin').disabled = !st.virtual_ip;
-  }
+    $('meshVipVal').textContent = st.virtual_ip ? `${st.virtual_ip}:${port}` : '分配中...';
+    $('btnMeshCopyVip').classList.toggle('hidden', !st.virtual_ip);
 
-  // Invite code row
-  const codeRow = $('meshCodeRow');
-  const hasCode = !!st.invite_code;
-  codeRow.classList.toggle('hidden', !hasCode);
-  if (hasCode) {
-    $('meshInviteVal').textContent = maskInviteCode(st.invite_code);
-    $('meshInviteVal').title = app.meshRevealCode ? st.invite_code : '点击右侧「复制口令」或「显示」查看完整口令';
-    $('btnMeshToggleCode').textContent = app.meshRevealCode ? '隐藏' : '显示';
-  }
+    const codeInp = $('meshInviteVal');
+    const displayCode = maskInviteCode(st.invite_code || '');
+    if (codeInp && codeInp.value !== displayCode) {
+      codeInp.value = displayCode;
+    }
+    if ($('menuMeshToggleCode')) {
+      $('menuMeshToggleCode').textContent = app.meshRevealCode ? '隐藏完整口令' : '显示完整口令';
+    }
+    $('btnMeshActiveJoin').disabled = busy;
+    $('btnMeshActivePaste').disabled = busy;
+    $('meshActiveJoinInput').disabled = busy;
 
-  // Online mesh peers list
-  const peerSec = $('meshPeersSection');
-  peerSec.classList.toggle('hidden', !st.running);
-  if (st.running) {
+    // Connected peers list
     $('meshPeersCount').textContent = String(peers.length);
     const list = $('meshPeersList');
     if (peers.length === 0) {
-      list.innerHTML = `<div class="mesh-peer-empty">本机已接入跨网隧道。在另一台电脑打开 AirPane，进入「跨网组网 → 粘贴口令加入」，约 5~15 秒后对方就会自动出现在这里。</div>`;
+      list.innerHTML = `<div class="mesh-peer-empty">等待另一台电脑加入… 对方粘贴上方口令并点「加入」后，约 5~15 秒会自动出现在这里和左侧「我的设备」中。</div>`;
     } else {
-      const hostPort = 9477;
       list.innerHTML = peers.map((p) => {
         const bCls = p.direct ? 'enc' : 'pub';
         const lat = p.latency_ms ? ` · ${p.latency_ms} ms` : '';
-        const proto = p.tunnel_proto ? ` · ${p.tunnel_proto.toUpperCase()}` : '';
         return `<div class="set-row">
           <div class="set-info">
             <div class="set-title">${escHtml(p.hostname || p.ipv4)}<span class="net-badge ${bCls}">${escHtml(p.mode_label || (p.direct ? '点对点直连' : '公益节点中转'))}</span></div>
-            <div class="set-desc mono">${escHtml(p.ipv4)}:${hostPort}${escHtml(lat)}${escHtml(proto)}</div>
+            <div class="set-desc mono">${escHtml(p.ipv4)}:9477${escHtml(lat)}</div>
           </div>
           <div class="set-ctrl">
-            <button class="btn btn-primary xs" data-mesh-connect="${escHtml(p.ipv4)}">去连接 →</button>
+            <button class="btn btn-primary xs" data-mesh-connect="${escHtml(p.ipv4)}">连接桌面 →</button>
           </div>
         </div>`;
       }).join('');
       list.querySelectorAll('[data-mesh-connect]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const targetIP = btn.dataset.meshConnect;
-          showToast('正在扫描并定位该设备...');
+          showToast('正在定位该设备...');
           await runDiscover();
           const hit = app.mergedDevices.find((d) =>
             normAddr(d.addr).startsWith(targetIP + ':') ||
@@ -1444,38 +1414,42 @@ function renderMeshView() {
           } else {
             $('qcAddr').value = `${targetIP}:9477`;
             $('qcPin').value = '';
-            setQcStatus('', '已填入该电脑的跨网地址，请输入对方 PIN 码后连接（若连不上请确认对方 AirPane 已打开且防火墙已放行）');
+            setQcStatus('', '已填入对方跨网地址，请输入 PIN 码后连接');
             switchView('quick');
             setTimeout(() => $('qcPin').focus(), 40);
           }
         });
       });
     }
+
+    // Only surface proxy TUN tip when running & waiting for peers (never clutters setup screen!)
+    const showProxyTip = !!st.proxy_tun_detected && peers.length === 0;
+    $('meshProxyTip').classList.toggle('hidden', !showProxyTip);
+    if (showProxyTip) $('meshProxyName').textContent = st.proxy_tun_name || 'TUN';
   }
 
-  // Auto-start & elevated task hint
+  // Calm bottom auto-start row (only reveal elevated-task nudge when auto_start is ON and not yet elevated!)
   $('swMeshAutoStart').checked = !!cfg.auto_start;
   const elevOn = !!st.elevated_task;
-  $('meshElevBadge').classList.toggle('hidden', !elevOn);
-  if (elevOn) $('meshElevBadge').className = 'net-badge enc';
-  $('btnMeshEnableElev').classList.toggle('hidden', elevOn);
-  $('meshElevDesc').textContent = elevOn
-    ? '已开启高权限常驻守护：下次开机时 AirPane 会静默自动连回跨网组网，无需再点权限弹窗。'
-    : '创建虚拟网卡需要管理员权限，启用「高权限开机常驻守护」后每次开机自动静默连回。';
+  $('meshAutoStartDesc').textContent = cfg.auto_start
+    ? (elevOn ? '已配好高权限守护，重启电脑会静默自动连回（免弹窗）' : '重启后自动连回当前组网口令')
+    : '重启电脑后自动使用当前口令重新连接';
+  $('meshElevRow').classList.toggle('hidden', !cfg.auto_start || elevOn);
 
-  // Component management row
-  if (st.installed) {
-    $('meshCompTitle').textContent = `EasyTier 组件 · 已安装 ${st.version || ''}`.trim();
-    $('meshCompDesc').textContent = `已存放在 ${st.install_dir}，以独立进程运行，不修改 AirPane 本体`;
-    $('btnMeshDlUpdate').textContent = '更新组件';
-  } else {
-    $('meshCompTitle').textContent = 'EasyTier 组件 · 尚未下载';
-    $('meshCompDesc').textContent = '按需从官方 GitHub 下载（约 31 MB，带 SHA-256 校验）；下载慢也可导入本地官方 zip 包';
-    $('btnMeshDlUpdate').textContent = '下载组件';
-  }
+  // Collapsed component & advanced settings
+  $('meshCompSummary').textContent = st.installed
+    ? `EasyTier ${st.version || '已安装'}`
+    : 'EasyTier · 尚未下载';
+  $('meshCompTitle').textContent = st.installed
+    ? `EasyTier 核心组件（${st.version || '已安装'}）`
+    : 'EasyTier 核心组件（尚未下载）';
+  $('meshCompDesc').textContent = st.installed
+    ? '已就绪，作为独立后台进程运行'
+    : '约 31 MB，下载慢可手动导入官方 zip';
+  $('btnMeshDlUpdate').textContent = st.installed ? '更新' : '下载';
   $('btnMeshDlUpdate').disabled = busy;
   $('btnMeshImportZip').disabled = busy;
-  $('btnMeshOpenDir').classList.toggle('hidden', !st.installed);
+  $('meshOpenDirWrap').classList.toggle('hidden', !st.installed);
   $('btnMeshUninstall').classList.toggle('hidden', !st.installed);
   $('btnMeshUninstall').disabled = busy;
 
@@ -1561,25 +1535,56 @@ async function handleMeshStop() {
   }
 }
 
-function openMeshJoinModal() {
-  $('meshJoinInput').value = '';
-  $('meshJoinErr').classList.add('hidden');
-  $('meshJoinModal').classList.remove('hidden');
-  setTimeout(() => $('meshJoinInput').focus(), 40);
+async function readSystemClipboardText() {
+  if (window.hubReadClipboard) {
+    try {
+      const s = await window.hubReadClipboard();
+      if (typeof s === 'string') return s.trim();
+    } catch (_) {}
+  }
+  if (navigator.clipboard && navigator.clipboard.readText) {
+    try {
+      return (await navigator.clipboard.readText()).trim();
+    } catch (_) {}
+  }
+  return '';
 }
 
-async function confirmMeshJoin() {
-  const raw = $('meshJoinInput').value.trim();
-  const errEl = $('meshJoinErr');
-  errEl.classList.add('hidden');
-  if (!raw) {
-    errEl.textContent = '请先粘贴另一台电脑的组网口令';
-    errEl.classList.remove('hidden');
+async function pasteIntoMeshInput(inputId, errId) {
+  const txt = await readSystemClipboardText();
+  if (!txt) {
+    showToast('剪贴板为空，请先在另一台电脑点「复制口令」');
+    $(inputId)?.focus();
     return;
   }
-  const btn = $('btnMeshJoinConfirm');
-  btn.disabled = true;
-  btn.textContent = '处理中...';
+  const inp = $(inputId);
+  if (inp) {
+    inp.value = txt;
+    inp.focus();
+  }
+  $(errId)?.classList.add('hidden');
+  showToast('已粘贴，点击「加入」即可连接');
+}
+
+async function submitMeshJoin(inputId, errId, btnId) {
+  if (app.meshBusy) return;
+  const inp = $(inputId);
+  const errEl = $(errId);
+  const btn = $(btnId);
+  const raw = (inp && inp.value || '').trim();
+  errEl?.classList.add('hidden');
+  if (!raw) {
+    if (errEl) {
+      errEl.textContent = '请先粘贴另一台电脑的组网口令';
+      errEl.classList.remove('hidden');
+    }
+    inp?.focus();
+    return;
+  }
+  app.meshBusy = true;
+  const origLabel = btn ? btn.textContent : '';
+  if (btn) btn.textContent = '加入中...';
+  renderMeshView();
   try {
     const st = app.meshState;
     if (st && st.installed && !st.elevated_daemon) {
@@ -1588,21 +1593,24 @@ async function confirmMeshJoin() {
     const res = await apiPost('/api/hub/mesh/join', { invite_code: raw, auto_start: true });
     if (res.status) updateMeshState(res.status);
     if (!res.ok) {
-      errEl.textContent = res.error || '加入失败，请核对口令';
-      errEl.classList.remove('hidden');
+      if (errEl) {
+        errEl.textContent = res.error || '口令格式不对，请重新复制完整口令';
+        errEl.classList.remove('hidden');
+      }
       return;
     }
-    $('meshJoinModal').classList.add('hidden');
+    if (inp) inp.value = '';
     if (res.downloading) {
       showToast('口令已保存，正在下载 EasyTier 组件并自动加入...');
       beginMeshStatusPoll();
     } else {
-      showToast('已加入跨网组网，正在自动发现对方电脑...');
+      showToast('已加入组网，正在自动发现对方电脑...');
       setTimeout(() => { refreshState(true); runDiscover(); }, 1500);
     }
   } finally {
-    btn.disabled = false;
-    btn.textContent = '确认并加入';
+    app.meshBusy = false;
+    if (btn && origLabel) btn.textContent = origLabel;
+    renderMeshView();
   }
 }
 
@@ -1836,6 +1844,7 @@ function bindEvents() {
 
   $('btnThemeDark')?.addEventListener('click', () => applyTheme('dark'));
   $('btnThemeLight')?.addEventListener('click', () => applyTheme('light'));
+  $('btnThemeBebop')?.addEventListener('click', () => applyTheme('bebop'));
   $('btnSetHideTray').addEventListener('click', () => window.hubCloseToTray && window.hubCloseToTray());
 
   // Overflow menu
@@ -2007,7 +2016,29 @@ function bindEvents() {
   // Built-in EasyTier Mesh VPN Controls
   $('btnMeshStart')?.addEventListener('click', handleMeshStart);
   $('btnMeshStop')?.addEventListener('click', handleMeshStop);
-  $('btnMeshJoin')?.addEventListener('click', openMeshJoinModal);
+  $('btnMeshQuickImport')?.addEventListener('click', handleMeshImportZip);
+  $('btnMeshErrImport')?.addEventListener('click', handleMeshImportZip);
+
+  $('btnMeshSetupPaste')?.addEventListener('click', () => pasteIntoMeshInput('meshSetupJoinInput', 'meshSetupJoinErr'));
+  $('btnMeshSetupJoin')?.addEventListener('click', () => submitMeshJoin('meshSetupJoinInput', 'meshSetupJoinErr', 'btnMeshSetupJoin'));
+  $('meshSetupJoinInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitMeshJoin('meshSetupJoinInput', 'meshSetupJoinErr', 'btnMeshSetupJoin');
+  });
+
+  $('btnMeshActivePaste')?.addEventListener('click', () => pasteIntoMeshInput('meshActiveJoinInput', 'meshActiveJoinErr'));
+  $('btnMeshActiveJoin')?.addEventListener('click', () => submitMeshJoin('meshActiveJoinInput', 'meshActiveJoinErr', 'btnMeshActiveJoin'));
+  $('meshActiveJoinInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitMeshJoin('meshActiveJoinInput', 'meshActiveJoinErr', 'btnMeshActiveJoin');
+  });
+
+  $('btnMeshMore')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('meshMoreMenu')?.classList.toggle('hidden');
+  });
+  $('meshInviteVal')?.addEventListener('click', (e) => {
+    if (app.meshRevealCode) e.target.select();
+  });
+
   $('btnMeshRescan')?.addEventListener('click', async () => {
     showToast('正在刷新组网节点与设备列表...');
     await refreshMeshStatus(true);
@@ -2024,32 +2055,32 @@ function bindEvents() {
     window.hubCopyText && window.hubCopyText(`${st.virtual_ip}:${port}`);
     showToast('已复制本机跨网虚拟地址');
   });
-  $('btnMeshCopyVipPin')?.addEventListener('click', () => {
+  $('menuMeshCopyVipPin')?.addEventListener('click', () => {
     const st = app.meshState;
     if (!st || !st.virtual_ip) return;
     const port = (app.hostSnap && app.hostSnap.port) || 9477;
     const pin = (app.hostSnap && app.hostSnap.pin) || '';
     window.hubCopyText && window.hubCopyText(`${st.virtual_ip}:${port}  PIN:${pin}`);
-    showToast('已复制跨网地址与 PIN 码');
+    showToast('已复制虚拟地址与 PIN 码');
   });
   $('btnMeshCopyCode')?.addEventListener('click', () => {
     const st = app.meshState;
     if (!st || !st.invite_code) return;
     window.hubCopyText && window.hubCopyText(st.invite_code);
-    showToast('已复制组网口令，去另一台电脑粘贴加入即可');
+    showToast('已复制组网口令，发给另一台电脑粘贴加入即可');
   });
-  $('btnMeshToggleCode')?.addEventListener('click', () => {
+  $('menuMeshToggleCode')?.addEventListener('click', () => {
     app.meshRevealCode = !app.meshRevealCode;
     renderMeshView();
   });
-  $('btnMeshRotateCode')?.addEventListener('click', async () => {
+  $('menuMeshRotateCode')?.addEventListener('click', async () => {
     if (app.meshBusy) return;
     app.meshBusy = true;
     renderMeshView();
     try {
       const res = await apiPost('/api/hub/mesh/rotate', {});
       if (res.status) updateMeshState(res.status);
-      showToast(res.ok ? '已生成新的组网口令（另一台电脑需重新粘贴新口令）' : ('更换失败：' + (res.error || '')));
+      showToast(res.ok ? '已生成新口令（另一台电脑需重新粘贴新口令）' : ('更换失败：' + (res.error || '')));
     } finally {
       app.meshBusy = false;
       renderMeshView();
@@ -2104,7 +2135,7 @@ function bindEvents() {
   });
   $('btnMeshResetPeer')?.addEventListener('click', () => {
     $('meshAdvPeers').value = 'tcp://public.easytier.top:11010';
-    showToast('已填入官方免费公益节点，点「保存并应用」生效');
+    showToast('已填入默认公益节点，点「保存并应用」生效');
   });
   $('btnMeshSaveAdv')?.addEventListener('click', async () => {
     const name = $('meshAdvName').value.trim();
@@ -2124,12 +2155,6 @@ function bindEvents() {
       updateMeshState(res.status);
     }
     showToast(res.ok ? '高级参数已保存并应用' : ('保存失败：' + (res.error || '')));
-  });
-  $('btnMeshJoinCancel')?.addEventListener('click', () => $('meshJoinModal').classList.add('hidden'));
-  $('btnMeshJoinConfirm')?.addEventListener('click', confirmMeshJoin);
-  $('meshJoinInput')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') confirmMeshJoin();
-    if (e.key === 'Escape') $('meshJoinModal').classList.add('hidden');
   });
 
   // Settings
