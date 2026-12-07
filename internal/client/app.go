@@ -35,11 +35,17 @@ var clientAssets embed.FS
 // Run starts the native Windows AirPane client with slimmed WebView2 flags, low-level hotkey hook,
 // native borderless fullscreen, bidirectional text+image clipboard sync, and multi-window spawning.
 func Run(opts LaunchOptions) error {
-	// Trim unused Edge background features and bypass Windows system proxy for direct LAN WebRTC/HTTP
+	// Trim unused Edge background features, bypass Windows system proxy, expose real LAN ICE candidates
+	// (so double-NAT hosts can UDP-punch directly without mDNS lookup failure), and promote <video> to
+	// Windows DirectComposition hardware overlays to save a full compositor frame (~8-16ms).
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
 		"--no-proxy-server --disable-extensions --disable-background-networking --disable-component-update --disable-sync "+
-			"--disable-features=Translate,OptimizationHints,MediaRouter "+
+			"--disable-features=Translate,OptimizationHints,MediaRouter,WebRtcHideLocalIpsWithMdns "+
+			"--enable-hardware-overlays=single-fullscreen,single-on-top,underlay "+
 			"--autoplay-policy=no-user-gesture-required --enable-gpu-rasterization --enable-zero-copy")
+
+	releaseHiResTimer := winapi.AcquireHighResTimer()
+	defer releaseHiResTimer()
 
 	cfgStore := LoadConfigStore()
 
@@ -141,6 +147,9 @@ func Run(opts LaunchOptions) error {
 	_, _, minW, minH, _, _ := winapi.ComputeWindowBounds(hwnd, int(winW), int(winH), 720, 480, 0, 0)
 	w.SetSize(minW, minH, webview2.HintMin)
 	fsCtrl := &winapi.FullscreenController{}
+	winapi.EnableFramelessChrome(hwnd, fsCtrl, func(maximized bool) {
+		safeEval(fmt.Sprintf("window.__onWindowState && window.__onWindowState(%t,%t)", maximized, fsCtrl.IsFullscreen()))
+	})
 	clipSync := winapi.NewClipboardSync()
 
 	var connMu sync.RWMutex
@@ -215,9 +224,12 @@ func Run(opts LaunchOptions) error {
 
 	_ = w.Bind("clientGetBootstrap", func() map[string]any {
 		return map[string]any{
-			"config":  cfgStore.Get(),
-			"options": opts,
-			"prefs":   protocol.LoadUIPrefs(),
+			"version":   protocol.Version,
+			"config":    cfgStore.Get(),
+			"options":   opts,
+			"prefs":     protocol.LoadUIPrefs(),
+			"maximized": winapi.IsWindowMaximized(hwnd),
+			"fullscreen": fsCtrl.IsFullscreen(),
 		}
 	})
 	_ = w.Bind("clientSaveUIPrefs", func(patchJSON string) map[string]any {
@@ -293,7 +305,35 @@ func Run(opts LaunchOptions) error {
 	_ = w.Bind("clientToggleFullscreen", func() bool {
 		// go-webview2 invokes Bind callbacks synchronously on the Win32 UI thread;
 		// calling Toggle directly avoids a UI-thread Dispatch deadlock!
-		return fsCtrl.Toggle(hwnd)
+		isFS := fsCtrl.Toggle(hwnd)
+		safeEval(fmt.Sprintf("window.__onWindowState && window.__onWindowState(%t,%t)", winapi.IsWindowMaximized(hwnd), isFS))
+		return isFS
+	})
+	_ = w.Bind("clientWindowMinimize", func() {
+		winapi.MinimizeWindow(hwnd)
+	})
+	_ = w.Bind("clientWindowToggleMaximize", func() bool {
+		if fsCtrl.IsFullscreen() {
+			isFS := fsCtrl.Toggle(hwnd)
+			isMax := winapi.IsWindowMaximized(hwnd)
+			safeEval(fmt.Sprintf("window.__onWindowState && window.__onWindowState(%t,%t)", isMax, isFS))
+			return isMax
+		}
+		isMax := winapi.ToggleMaximizeWindow(hwnd)
+		safeEval(fmt.Sprintf("window.__onWindowState && window.__onWindowState(%t,%t)", isMax, false))
+		return isMax
+	})
+	_ = w.Bind("clientWindowDrag", func() {
+		if fsCtrl.IsFullscreen() {
+			return
+		}
+		winapi.StartWindowDrag(hwnd)
+	})
+	_ = w.Bind("clientWindowResize", func(edge string) {
+		if fsCtrl.IsFullscreen() {
+			return
+		}
+		winapi.StartWindowResize(hwnd, edge)
 	})
 	_ = w.Bind("clientSetTitle", func(t string) {
 		w.SetTitle(t)

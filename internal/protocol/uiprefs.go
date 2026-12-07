@@ -17,6 +17,7 @@ type UIPrefs struct {
 	DefaultProfile string `json:"default_profile"`           // "office" | "game"
 	HudAutoHide    *bool  `json:"hud_auto_hide,omitempty"`
 	ShowStats      *bool  `json:"show_stats,omitempty"`
+	StatsStyle     string `json:"stats_style,omitempty"` // "minimal" | "pill" | "card"
 	HardwareCursor *bool  `json:"hardware_cursor,omitempty"`
 }
 
@@ -51,6 +52,11 @@ func sanitizeUIPrefs(p *UIPrefs) {
 	}
 	if p.DefaultProfile != "game" && p.DefaultProfile != "remote" {
 		p.DefaultProfile = "office"
+	}
+	switch p.StatsStyle {
+	case "", "minimal", "pill", "card":
+	default:
+		p.StatsStyle = "minimal"
 	}
 }
 
@@ -93,6 +99,9 @@ func PatchUIPrefs(patch map[string]any) (UIPrefs, error) {
 	if v, ok := patch["show_stats"].(bool); ok {
 		b := v
 		p.ShowStats = &b
+	}
+	if v, ok := patch["stats_style"].(string); ok {
+		p.StatsStyle = strings.TrimSpace(v)
 	}
 	if v, ok := patch["hardware_cursor"].(bool); ok {
 		b := v

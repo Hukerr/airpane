@@ -482,3 +482,55 @@ func TestIntelQSVAndHardwareLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestZeroCopyCandidatesQSVAndNVENCScale(t *testing.T) {
+	qsvCaps := Capabilities{
+		HasDDAGrab: true,
+		HasVPPQSV:  true,
+		HasQSV:     true,
+		HasQSVHEVC: true,
+		HasHEVC:    true,
+	}
+	intelDisp := protocol.DisplayInfo{
+		ID: 1, Width: 2560, Height: 1440, RefreshRate: 60, Primary: true,
+		AdapterIdx: 0, OutputIdx: 0, AdapterName: "Intel(R) UHD Graphics 730",
+	}
+	pipe := NewVideoPipeline(intelDisp, protocol.StreamConfig{
+		DisplayID: 1, FPS: 60, BitrateKbps: 16000, MaxHeight: 1080, Codec: "h265", Profile: "remote",
+	}, nil, nil)
+	cands := pipe.buildCandidates(qsvCaps, 50000)
+	if len(cands) < 2 {
+		t.Fatalf("expected zero-copy + hwdownload fallback candidates for QSV, got %d", len(cands))
+	}
+	cmd0 := strings.Join(cands[0].args, " ")
+	cmd1 := strings.Join(cands[1].args, " ")
+	if !strings.Contains(cmd0, "vpp_qsv=w=1920:h=1080:format=nv12:out_color_matrix=bt709:async_depth=1") || !strings.Contains(cmd0, "-mbbrc 0 -extbrc 0") {
+		t.Fatalf("unexpected QSV zero-copy candidate 0: %s", cmd0)
+	}
+	if !strings.Contains(cmd1, "hwdownload,format=bgra") {
+		t.Fatalf("expected CPU hwdownload fallback right behind QSV zero-copy: %s", cmd1)
+	}
+
+	nvCaps := Capabilities{
+		HasDDAGrab:    true,
+		HasScaleD3D11: true,
+		HasNVENC:      true,
+		HasNVENCHEVC:  true,
+		HasHEVC:       true,
+	}
+	nvDisp := protocol.DisplayInfo{
+		ID: 1, Width: 3840, Height: 2160, RefreshRate: 60, Primary: true,
+		AdapterIdx: 0, OutputIdx: 0, AdapterName: "NVIDIA GeForce RTX 5060",
+	}
+	nvPipe := NewVideoPipeline(nvDisp, protocol.StreamConfig{
+		DisplayID: 1, FPS: 60, BitrateKbps: 25000, MaxHeight: 1080, Codec: "h265", Profile: "game",
+	}, nil, nil)
+	nvCands := nvPipe.buildCandidates(nvCaps, 50000)
+	if len(nvCands) < 2 {
+		t.Fatalf("expected scale_d3d11 zero-copy + fallback candidates for NVENC, got %d", len(nvCands))
+	}
+	nvCmd0 := strings.Join(nvCands[0].args, " ")
+	if !strings.Contains(nvCmd0, "scale_d3d11=width=1920:height=1080:format=nv12") || !strings.Contains(nvCmd0, "-spatial-aq 0") {
+		t.Fatalf("unexpected NVENC scaled zero-copy game candidate 0: %s", nvCmd0)
+	}
+}

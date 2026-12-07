@@ -141,7 +141,7 @@ func runWASAPILoopback(ctx context.Context, onFormat func(sampleRate, channels i
 	// - While real audio plays, NEVER inject false silence ticks on phase slips (zero crackles/drift!).
 	// - Only after >= 35ms without any WASAPI packet (genuine silence), emit exact wall-clock paced silence.
 	const (
-		pollMs           = 5
+		pollMs           = 3
 		silenceThreshold = 35 * time.Millisecond
 	)
 	minSilenceFrames := max(sampleRate/100, 1) // 10ms chunk

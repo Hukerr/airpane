@@ -141,7 +141,7 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 	}
 
 	seen := make(map[string]bool)
-	var v4Main, v6Main, v4Loop, v6Loop []net.Addr
+	var v4Phys, v6Phys, v4Overlay, v6Overlay, v4Loop, v6Loop []net.Addr
 
 	for _, ifc := range ifaces {
 		if ifc.Flags&net.FlagUp == 0 {
@@ -175,7 +175,12 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 					continue
 				}
 				seen[key] = true
-				v4Main = append(v4Main, &net.UDPAddr{IP: cloneIP(ip4), Port: m.port4})
+				ua := &net.UDPAddr{IP: cloneIP(ip4), Port: m.port4}
+				if isOverlayTunnelIP(ip4) {
+					v4Overlay = append(v4Overlay, ua)
+				} else {
+					v4Phys = append(v4Phys, ua)
+				}
 				continue
 			}
 
@@ -202,13 +207,22 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 				continue
 			}
 			seen[key] = true
-			v6Main = append(v6Main, &net.UDPAddr{IP: cloneIP(ip6), Port: m.port6})
+			ua := &net.UDPAddr{IP: cloneIP(ip6), Port: m.port6}
+			if isOverlayTunnelIP(ip6) {
+				v6Overlay = append(v6Overlay, ua)
+			} else {
+				v6Phys = append(v6Phys, ua)
+			}
 		}
 	}
 
-	out := make([]net.Addr, 0, len(v4Main)+len(v6Main)+len(v4Loop)+len(v6Loop))
-	out = append(out, v4Main...)
-	out = append(out, v6Main...)
+	// Emit physical LAN / global IPv6 candidates BEFORE overlay mesh tunnel IPs so ICE checks
+	// direct raw-UDP paths first while keeping mesh tunnels ready as seamless fallback.
+	out := make([]net.Addr, 0, len(v4Phys)+len(v6Phys)+len(v4Overlay)+len(v6Overlay)+len(v4Loop)+len(v6Loop))
+	out = append(out, v4Phys...)
+	out = append(out, v6Phys...)
+	out = append(out, v4Overlay...)
+	out = append(out, v6Overlay...)
 	out = append(out, v4Loop...)
 	out = append(out, v6Loop...)
 	if len(out) == 0 {

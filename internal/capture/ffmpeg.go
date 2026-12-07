@@ -16,7 +16,10 @@ import (
 	"airpane/internal/winapi"
 )
 
-const createNoWindow = 0x08000000
+const (
+	createNoWindow           = 0x08000000
+	aboveNormalPriorityClass = 0x00008000
+)
 
 var (
 	jobOnce   sync.Once
@@ -41,8 +44,10 @@ func AssignChildProcess(cmd *exec.Cmd) {
 // Unlike grepping `ffmpeg -encoders` (which falsely reports NVENC on Intel-only PCs!), every
 // hardware encoder flag here is verified by an actual 1-frame dummy hardware encode probe!
 type Capabilities struct {
-	FFmpegPath string
-	HasDDAGrab bool
+	FFmpegPath    string
+	HasDDAGrab    bool
+	HasVPPQSV     bool
+	HasScaleD3D11 bool
 
 	HasNVENC     bool
 	HasNVENCHEVC bool
@@ -238,6 +243,8 @@ func ReprobeCapabilities() Capabilities {
 	}
 	if out, err := runBoundedOutput(p, 5*time.Second, "-hide_banner", "-filters"); err == nil {
 		c.HasDDAGrab = strings.Contains(out, "ddagrab")
+		c.HasVPPQSV = strings.Contains(out, "vpp_qsv")
+		c.HasScaleD3D11 = strings.Contains(out, "scale_d3d11")
 	}
 
 	// Enumerate ALL DXGI adapters (including Optimus discrete GPUs with no attached monitor!)

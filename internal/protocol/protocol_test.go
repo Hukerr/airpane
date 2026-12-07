@@ -56,13 +56,14 @@ func TestUIPrefsAtomicRoundtripAndSanitize(t *testing.T) {
 		DefaultProfile: "game",
 		HudAutoHide:    &bFalse,
 		ShowStats:      &bTrue,
+		StatsStyle:     "pill",
 		HardwareCursor: &bTrue,
 	}
 	if err := writeUIPrefsAtomic(path, in); err != nil {
 		t.Fatalf("writeUIPrefsAtomic failed: %v", err)
 	}
 	got := loadUIPrefsLocked(path)
-	if got.Theme != "light" || got.Accent != "purple" || got.DefaultProfile != "game" {
+	if got.Theme != "light" || got.Accent != "purple" || got.DefaultProfile != "game" || got.StatsStyle != "pill" {
 		t.Fatalf("roundtrip mismatch: %+v", got)
 	}
 	if got.HudAutoHide == nil || *got.HudAutoHide != false || got.ShowStats == nil || *got.ShowStats != true {
@@ -81,9 +82,9 @@ func TestUIPrefsAtomicRoundtripAndSanitize(t *testing.T) {
 		t.Fatalf("expected oled theme to be preserved, got %+v", oled)
 	}
 
-	bad := UIPrefs{Theme: "neon", Accent: "javascript:alert(1)", DefaultProfile: "ultra"}
+	bad := UIPrefs{Theme: "neon", Accent: "javascript:alert(1)", DefaultProfile: "ultra", StatsStyle: "giant"}
 	sanitizeUIPrefs(&bad)
-	if bad.Theme != "dark" || bad.Accent != "blue" || bad.DefaultProfile != "office" {
+	if bad.Theme != "dark" || bad.Accent != "blue" || bad.DefaultProfile != "office" || bad.StatsStyle != "minimal" {
 		t.Fatalf("sanitizeUIPrefs failed: %+v", bad)
 	}
 }

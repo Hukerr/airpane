@@ -5,41 +5,68 @@ package winapi
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 var (
-	modDwmapi               = windows.NewLazySystemDLL("dwmapi.dll")
-	procDwmSetWindowAttr    = modDwmapi.NewProc("DwmSetWindowAttribute")
-	procSendMessageW        = modUser32.NewProc("SendMessageW")
-	procGetForegroundWindow = modUser32.NewProc("GetForegroundWindow")
-	procGetAncestor         = modUser32.NewProc("GetAncestor")
-	procGetWindowLongPtrW   = modUser32.NewProc("GetWindowLongPtrW")
-	procSetWindowLongPtrW   = modUser32.NewProc("SetWindowLongPtrW")
-	procGetWindowPlacement  = modUser32.NewProc("GetWindowPlacement")
-	procSetWindowPlacement  = modUser32.NewProc("SetWindowPlacement")
-	procMonitorFromWindow   = modUser32.NewProc("MonitorFromWindow")
-	procSetWindowPos        = modUser32.NewProc("SetWindowPos")
-	procGetDpiForWindow     = modUser32.NewProc("GetDpiForWindow")
+	modDwmapi                      = windows.NewLazySystemDLL("dwmapi.dll")
+	procDwmSetWindowAttr           = modDwmapi.NewProc("DwmSetWindowAttribute")
+	procDwmExtendFrameIntoClient   = modDwmapi.NewProc("DwmExtendFrameIntoClientArea")
+	procSendMessageW               = modUser32.NewProc("SendMessageW")
+	procGetForegroundWindow        = modUser32.NewProc("GetForegroundWindow")
+	procGetAncestor                = modUser32.NewProc("GetAncestor")
+	procGetWindowLongPtrW          = modUser32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrW          = modUser32.NewProc("SetWindowLongPtrW")
+	procGetWindowPlacement         = modUser32.NewProc("GetWindowPlacement")
+	procSetWindowPlacement         = modUser32.NewProc("SetWindowPlacement")
+	procMonitorFromWindow          = modUser32.NewProc("MonitorFromWindow")
+	procSetWindowPos               = modUser32.NewProc("SetWindowPos")
+	procGetDpiForWindow            = modUser32.NewProc("GetDpiForWindow")
+	procIsZoomed                   = modUser32.NewProc("IsZoomed")
+	procReleaseCapture             = modUser32.NewProc("ReleaseCapture")
+	procGetSystemMetricsForDpi     = modUser32.NewProc("GetSystemMetricsForDpi")
 )
 
 const (
-	gaRoot                    = 2
-	gwlStyle                  = ^uintptr(15) // -16
-	wsOverlappedWindow        = 0x00CF0000
-	wsMaximizeBox             = 0x00010000
-	wsMaximize                = 0x01000000
-	monitorDefaultToNear      = 2
-	swpNoZOrder               = 0x0004
-	swpNoOwnerZOrder          = 0x0200
-	swpFrameChanged           = 0x0020
-	hwndTop                   = 0
-	wmSetIcon                 = 0x0080
-	iconSmall                 = 0
-	iconBig                   = 1
-	dwmwaUseImmersiveDarkMode = 20
+	gaRoot                      = 2
+	gwlStyle                    = ^uintptr(15) // -16
+	wsOverlappedWindow          = 0x00CF0000
+	wsMaximizeBox               = 0x00010000
+	wsMaximize                  = 0x01000000
+	monitorDefaultToNear        = 2
+	swpNoZOrder                 = 0x0004
+	swpNoOwnerZOrder            = 0x0200
+	swpFrameChanged             = 0x0020
+	hwndTop                     = 0
+	wmSize                      = 0x0005
+	wmSetIcon                   = 0x0080
+	wmNcDestroy                 = 0x0082
+	wmNcCalcSize                = 0x0083
+	wmNcLButtonDown             = 0x00A1
+	iconSmall                   = 0
+	iconBig                     = 1
+	dwmwaUseImmersiveDarkMode   = 20
+	dwmwaWindowCornerPreference = 33
+	dwmwcpDoNotRound            = 1
+	dwmwcpRound                 = 2
+	htCaption                   = 2
+	htLeft                      = 10
+	htRight                     = 11
+	htTop                       = 12
+	htTopLeft                   = 13
+	htTopRight                  = 14
+	htBottom                    = 15
+	htBottomLeft                = 16
+	htBottomRight               = 17
+	swMaximize                  = 3
+	swMinimize                  = 6
+	sizeMinimized               = 1
+	smCyFrame                   = 33
+	smCxPaddedBorder            = 92
+	vkLButton                   = 0x01
 )
 
 type point struct {
@@ -82,9 +109,18 @@ func IsWindowForeground(targetHWND uintptr) bool {
 // FullscreenController toggles borderless true fullscreen on a Win32 HWND.
 type FullscreenController struct {
 	mu           sync.Mutex
-	isFullscreen bool
+	isFullscreen atomic.Bool
 	savedStyle   uintptr
 	savedPlace   windowPlacement
+}
+
+// IsFullscreen reports whether the managed window is currently in borderless fullscreen.
+// It is lock-free so synchronous Win32 callbacks (WM_NCCALCSIZE / WM_SIZE) during Toggle never deadlock.
+func (f *FullscreenController) IsFullscreen() bool {
+	if f == nil {
+		return false
+	}
+	return f.isFullscreen.Load()
 }
 
 func (f *FullscreenController) Toggle(hwnd uintptr) bool {
@@ -93,7 +129,7 @@ func (f *FullscreenController) Toggle(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
 	}
-	if !f.isFullscreen {
+	if !f.isFullscreen.Load() {
 		style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
 		f.savedStyle = style
 		f.savedPlace.Length = uint32(unsafe.Sizeof(f.savedPlace))
@@ -103,6 +139,8 @@ func (f *FullscreenController) Toggle(hwnd uintptr) bool {
 		var mi monitorInfo
 		mi.CbSize = uint32(unsafe.Sizeof(mi))
 		if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+			f.isFullscreen.Store(true)
+			setWindowCornerPref(hwnd, dwmwcpDoNotRound)
 			procSetWindowLongPtrW.Call(hwnd, gwlStyle, style & ^uintptr(wsOverlappedWindow|wsMaximize))
 			procSetWindowPos.Call(
 				hwnd,
@@ -113,15 +151,15 @@ func (f *FullscreenController) Toggle(hwnd uintptr) bool {
 				uintptr(mi.RcMonitor.Bottom-mi.RcMonitor.Top),
 				swpNoOwnerZOrder|swpFrameChanged,
 			)
-			f.isFullscreen = true
 		}
 	} else {
+		f.isFullscreen.Store(false)
+		setWindowCornerPref(hwnd, dwmwcpRound)
 		procSetWindowLongPtrW.Call(hwnd, gwlStyle, f.savedStyle)
 		procSetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&f.savedPlace)))
-		procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, 0x0001|0x0002|0x0004|swpNoOwnerZOrder|swpFrameChanged)
-		f.isFullscreen = false
+		procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoZOrder|swpNoOwnerZOrder|swpFrameChanged)
 	}
-	return f.isFullscreen
+	return f.isFullscreen.Load()
 }
 
 var (
@@ -351,4 +389,225 @@ func SetWindowMaximizable(hwnd uintptr, allow bool) {
 	procSetWindowLongPtrW.Call(hwnd, gwlStyle, style)
 	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0,
 		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
+}
+
+type dwmMargins struct {
+	Left, Right, Top, Bottom int32
+}
+
+type ncCalcSizeParams struct {
+	Rgrc  [3]rect
+	Lppos uintptr
+}
+
+type framelessState struct {
+	origProc  uintptr
+	fsCtrl    *FullscreenController
+	lastMax   bool
+	onMaxDiff func(maximized bool)
+}
+
+var (
+	framelessMu     sync.RWMutex
+	framelessMap    = map[uintptr]*framelessState{}
+	framelessCBOnce sync.Once
+	framelessCB     uintptr
+)
+
+func setWindowCornerPref(hwnd uintptr, pref int32) {
+	if hwnd == 0 || procDwmSetWindowAttr.Find() != nil {
+		return
+	}
+	procDwmSetWindowAttr.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&pref)), unsafe.Sizeof(pref))
+}
+
+func getResizeFrameY(hwnd uintptr) int32 {
+	dpi := GetWindowDPI(hwnd)
+	if procGetSystemMetricsForDpi.Find() == nil {
+		cy, _, _ := procGetSystemMetricsForDpi.Call(smCyFrame, uintptr(dpi))
+		pad, _, _ := procGetSystemMetricsForDpi.Call(smCxPaddedBorder, uintptr(dpi))
+		if total := int32(cy + pad); total > 0 {
+			return total
+		}
+	}
+	cy, _, _ := procGetSystemMetrics.Call(smCyFrame)
+	pad, _, _ := procGetSystemMetrics.Call(smCxPaddedBorder)
+	return int32(cy + pad)
+}
+
+func computeFramelessTop(origTop int32, maximized bool, frameY int32) int32 {
+	if maximized {
+		return origTop + frameY
+	}
+	return origTop
+}
+
+func packScreenPointLParam(x, y int32) uintptr {
+	return uintptr(uint16(int16(x))) | (uintptr(uint16(int16(y))) << 16)
+}
+
+func resizeHitTestFromEdge(edge string) uintptr {
+	switch edge {
+	case "top":
+		return htTop
+	case "top-left":
+		return htTopLeft
+	case "top-right":
+		return htTopRight
+	case "left":
+		return htLeft
+	case "right":
+		return htRight
+	case "bottom":
+		return htBottom
+	case "bottom-left":
+		return htBottomLeft
+	case "bottom-right":
+		return htBottomRight
+	default:
+		return 0
+	}
+}
+
+func framelessWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	framelessMu.RLock()
+	st := framelessMap[hwnd]
+	framelessMu.RUnlock()
+	if st == nil || st.origProc == 0 {
+		return 0
+	}
+
+	switch msg {
+	case wmNcCalcSize:
+		if wParam != 0 && lParam != 0 {
+			if st.fsCtrl != nil && st.fsCtrl.IsFullscreen() {
+				return 0
+			}
+			params := (*ncCalcSizeParams)(unsafe.Pointer(lParam))
+			origTop := params.Rgrc[0].Top
+			// Let default handling keep native invisible left/right/bottom DWM resize borders.
+			procCallWindowProcW.Call(st.origProc, hwnd, msg, wParam, lParam)
+			zoomed := IsWindowMaximized(hwnd)
+			params.Rgrc[0].Top = computeFramelessTop(origTop, zoomed, getResizeFrameY(hwnd))
+			return 0
+		}
+	case wmSize:
+		ret, _, _ := procCallWindowProcW.Call(st.origProc, hwnd, msg, wParam, lParam)
+		if wParam != sizeMinimized && st.onMaxDiff != nil {
+			zoomed := IsWindowMaximized(hwnd)
+			if zoomed != st.lastMax {
+				st.lastMax = zoomed
+				st.onMaxDiff(zoomed)
+			}
+		}
+		return ret
+	case wmNcDestroy:
+		orig := st.origProc
+		procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, orig)
+		framelessMu.Lock()
+		delete(framelessMap, hwnd)
+		framelessMu.Unlock()
+		ret, _, _ := procCallWindowProcW.Call(orig, hwnd, msg, wParam, lParam)
+		return ret
+	}
+
+	ret, _, _ := procCallWindowProcW.Call(st.origProc, hwnd, msg, wParam, lParam)
+	return ret
+}
+
+// EnableFramelessChrome removes the native titlebar caption while keeping WS_OVERLAPPEDWINDOW
+// so Windows 10/11 rounded corners, drop shadow, Aero Snap, and left/right/bottom resize grips remain intact.
+func EnableFramelessChrome(hwnd uintptr, fsCtrl *FullscreenController, onMaximizeChange func(maximized bool)) {
+	if hwnd == 0 {
+		return
+	}
+	framelessCBOnce.Do(func() {
+		framelessCB = windows.NewCallback(framelessWndProc)
+	})
+	framelessMu.Lock()
+	if _, exists := framelessMap[hwnd]; exists {
+		framelessMu.Unlock()
+		return
+	}
+	st := &framelessState{
+		fsCtrl:    fsCtrl,
+		lastMax:   IsWindowMaximized(hwnd),
+		onMaxDiff: onMaximizeChange,
+	}
+	framelessMap[hwnd] = st
+	orig, _, _ := procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, framelessCB)
+	st.origProc = orig
+	framelessMu.Unlock()
+
+	if procDwmExtendFrameIntoClient.Find() == nil {
+		m := dwmMargins{Top: 1}
+		procDwmExtendFrameIntoClient.Call(hwnd, uintptr(unsafe.Pointer(&m)))
+	}
+	setWindowCornerPref(hwnd, dwmwcpRound)
+	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0,
+		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
+}
+
+// IsWindowMaximized reports whether hwnd is currently maximized (zoomed).
+func IsWindowMaximized(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsZoomed.Call(hwnd)
+	return r != 0
+}
+
+// MinimizeWindow minimizes hwnd to the taskbar.
+func MinimizeWindow(hwnd uintptr) {
+	if hwnd != 0 {
+		procShowWindow.Call(hwnd, swMinimize)
+	}
+}
+
+// ToggleMaximizeWindow switches hwnd between maximized and restored states, returning the new maximized state.
+func ToggleMaximizeWindow(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if IsWindowMaximized(hwnd) {
+		procShowWindow.Call(hwnd, swRestore)
+		return false
+	}
+	procShowWindow.Call(hwnd, swMaximize)
+	return true
+}
+
+func isLeftMouseButtonDown() bool {
+	if procGetAsyncKeyState.Find() != nil {
+		return true
+	}
+	state, _, _ := procGetAsyncKeyState.Call(vkLButton)
+	return (state & 0x8000) != 0
+}
+
+// StartWindowDrag hands off an active left-button press on a custom titlebar to Win32 native dragging
+// (supporting Windows Aero Snap and tear-off from maximized state) via PostMessage to avoid COM re-entrancy.
+func StartWindowDrag(hwnd uintptr) {
+	if hwnd == 0 || !isLeftMouseButtonDown() {
+		return
+	}
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	procReleaseCapture.Call()
+	procPostMessageW.Call(hwnd, wmNcLButtonDown, htCaption, packScreenPointLParam(pt.X, pt.Y))
+}
+
+// StartWindowResize starts native Win32 border resizing for the named edge ("top", "top-left", "top-right", etc.).
+func StartWindowResize(hwnd uintptr, edge string) {
+	if hwnd == 0 || IsWindowMaximized(hwnd) || !isLeftMouseButtonDown() {
+		return
+	}
+	ht := resizeHitTestFromEdge(edge)
+	if ht == 0 {
+		return
+	}
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	procReleaseCapture.Call()
+	procPostMessageW.Call(hwnd, wmNcLButtonDown, ht, packScreenPointLParam(pt.X, pt.Y))
 }

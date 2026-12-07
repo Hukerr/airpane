@@ -331,9 +331,14 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	if err4 != nil {
 		appendHostLog(fmt.Sprintf("WebRTC UDPv4 mux port %d unavailable (%v); using ephemeral UDP", protocol.DefaultWebRTCUDPPort, err4))
 	} else {
+		// Raise socket buffers above Windows' 64 KB default so IDR keyframe bursts never drop in kernel!
+		_ = c4.SetReadBuffer(4 * 1024 * 1024)
+		_ = c4.SetWriteBuffer(2 * 1024 * 1024)
 		udpConns = append(udpConns, c4)
 		var c6 net.PacketConn
 		if conn6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: protocol.DefaultWebRTCUDPPort}); err6 == nil {
+			_ = conn6.SetReadBuffer(4 * 1024 * 1024)
+			_ = conn6.SetWriteBuffer(2 * 1024 * 1024)
 			c6 = conn6
 			udpConns = append(udpConns, conn6)
 		}

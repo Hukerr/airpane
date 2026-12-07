@@ -171,8 +171,9 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 		"-ac", "2",
 		"-c:a", "libopus",
 		"-application", "lowdelay",
-		"-frame_duration", "20",
+		"-frame_duration", "10",
 		"-b:a", "128k",
+		"-max_delay", "0",
 		"-flush_packets", "1",
 		"-payload_type", "111",
 		"-f", "rtp",
@@ -180,7 +181,7 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 	}
 
 	cmd := exec.CommandContext(runCtx, ffmpegPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow | aboveNormalPriorityClass}
 	cmd.Stdin = pr
 	if err := cmd.Start(); err != nil {
 		runCancel()
@@ -212,6 +213,7 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 	}()
 
 	buf := make([]byte, 2048)
+	cbs := make([]func(*rtp.Packet), 0, 2)
 	for {
 		n, err := udpConn.Read(buf)
 		if err != nil {
@@ -228,15 +230,20 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 			b.mu.Unlock()
 			continue
 		}
-		cbs := make([]func(*rtp.Packet), 0, len(b.subs))
+		cbs = cbs[:0]
 		for _, cb := range b.subs {
 			cbs = append(cbs, cb)
 		}
 		b.mu.Unlock()
 
-		for _, cb := range cbs {
-			pCopy := pkt.Clone()
-			cb(pCopy)
+		// Single subscriber consumes & normalizes pkt synchronously via WriteRTP before next Read.
+		if len(cbs) == 1 {
+			cbs[0](&pkt)
+		} else {
+			for _, cb := range cbs {
+				cbsCopy := pkt.Clone()
+				cb(cbsCopy)
+			}
 		}
 	}
 

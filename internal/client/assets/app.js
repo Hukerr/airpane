@@ -1,18 +1,19 @@
-// AirPane Client · Apple Glass UI + Effortless Dynamic Island HUD + Draggable Customizable Stats + Ultra-Low-Latency WebRTC
+// AirPane Client · Unified Frameless Tab Bar + Control Center + Corner Stats Overlay + Ultra-Low-Latency WebRTC
 
-const UI_PREFS_KEY = 'airpane_ui_prefs_v1';
+const UI_PREFS_KEY = 'airpane_ui_prefs_v2';
+const LEGACY_UI_PREFS_KEY = 'airpane_ui_prefs_v1';
 
 const DEFAULT_UI_PREFS = {
-  theme: 'dark',          // "dark" | "light" | "oled"
-  accent: 'blue',         // "blue" | "green" | "purple" | "orange" | "pink"
-  hudMode: 'top-auto',    // "top-auto" | "top-pin" | "bottom-auto"
-  hudOpacity: 82,         // 40..98
-  statsStyle: 'card',     // "card" | "pill"
-  statsOpacity: 78,       // 0..100 (0 = pure transparent text only!)
-  statsBlur: true,
+  theme: 'dark',          // "dark" | "light" | "oled" | "bebop"
+  accent: 'blue',         // "blue" | "indigo" | "purple" | "teal" | "green" | "orange" | "pink"
+  hudMode: 'top-auto',    // "top-auto" | "top-pin" (fullscreen titlebar behavior)
+  statsStyle: 'minimal',  // "minimal" | "pill" | "card"
+  statsOpacity: 56,       // 0..100 (0 = pure transparent text only!)
+  statsBlur: false,
   statsSize: 'md',        // "sm" | "md" | "lg"
   statsClickThrough: false,
-  statsPos: { x: 16, y: 58 },
+  statsAnchor: 'br',      // "tl" | "tr" | "bl" | "br" | "custom"
+  statsPos: { x: 14, y: 14 },
   statsMetrics: {
     enc: true, res: true, fps: true, mbps: true,
     rtt: true, jb: true, dec: true, loss: true, mem: true,
@@ -22,14 +23,31 @@ const DEFAULT_UI_PREFS = {
 function loadUIPrefs() {
   try {
     const raw = localStorage.getItem(UI_PREFS_KEY);
-    if (!raw) return structuredClone(DEFAULT_UI_PREFS);
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_UI_PREFS,
-      ...parsed,
-      statsPos: { ...DEFAULT_UI_PREFS.statsPos, ...(parsed.statsPos || {}) },
-      statsMetrics: { ...DEFAULT_UI_PREFS.statsMetrics, ...(parsed.statsMetrics || {}) },
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const style = ['minimal', 'pill', 'card'].includes(parsed.statsStyle) ? parsed.statsStyle : DEFAULT_UI_PREFS.statsStyle;
+      const anchor = ['tl', 'tr', 'bl', 'br', 'custom'].includes(parsed.statsAnchor) ? parsed.statsAnchor : DEFAULT_UI_PREFS.statsAnchor;
+      return {
+        ...DEFAULT_UI_PREFS,
+        ...parsed,
+        statsStyle: style,
+        statsAnchor: anchor,
+        hudMode: parsed.hudMode === 'top-pin' ? 'top-pin' : 'top-auto',
+        statsPos: { ...DEFAULT_UI_PREFS.statsPos, ...(parsed.statsPos || {}) },
+        statsMetrics: { ...DEFAULT_UI_PREFS.statsMetrics, ...(parsed.statsMetrics || {}) },
+      };
+    }
+    // Migrate theme/accent cleanly from v1 while adopting the new bottom-right minimal overlay default.
+    const oldRaw = localStorage.getItem(LEGACY_UI_PREFS_KEY);
+    if (oldRaw) {
+      const old = JSON.parse(oldRaw);
+      const base = structuredClone(DEFAULT_UI_PREFS);
+      if (['dark', 'light', 'oled', 'bebop'].includes(old.theme)) base.theme = old.theme;
+      if (old.accent) base.accent = old.accent;
+      if (old.hudMode === 'top-pin') base.hudMode = 'top-pin';
+      return base;
+    }
+    return structuredClone(DEFAULT_UI_PREFS);
   } catch (_) {
     return structuredClone(DEFAULT_UI_PREFS);
   }
@@ -46,6 +64,7 @@ function saveUIPrefs() {
         accent: uiPrefs.accent || 'blue',
         hud_auto_hide: uiPrefs.hudMode !== 'top-pin',
         show_stats: !!state.showStats,
+        stats_style: ['minimal', 'pill', 'card'].includes(uiPrefs.statsStyle) ? uiPrefs.statsStyle : 'minimal',
         hardware_cursor: !!state.hardwareCursor,
       }));
     }
@@ -83,8 +102,14 @@ const state = {
   remoteCursorCSS: 'default',
   showStats: false,
   gameMode: false,
+  isMaximized: false,
+  isFullscreen: false,
   hudPinned: false,
   hudHideTimer: null,
+  connectedAt: 0,
+  lastFps: 0,
+  lastMbps: 0,
+  lastLossPct: 0,
   videoPaused: false,
   pauseTimer: null,
   manualDisconnect: false,
@@ -97,8 +122,20 @@ const state = {
   pc: null,
   fastDC: null,
   ctrlDC: null,
+  videoReceiver: null,
+  audioReceiver: null,
+  curVideoJbMs: -1,
+  curAudioJbMs: -1,
   rttMs: 0,
+  iceRttMs: -1,
+  baselineRttMs: 0,
+  lastJitterMs: 0,
+  fastPingSupported: false,
+  missedFastPings: 0,
   inflightPingAt: 0,
+  activeRouteLabel: '',
+  activeRouteDetail: '',
+  activeRouteBypassed: false,
   hostMemMB: 0,
   encoderText: '--',
   pingTimer: null,
@@ -112,7 +149,14 @@ const state = {
   prevJBDelay: 0,
   prevJBEmitted: 0,
   abrHighStreak: 0,
+  abrMildStreak: 0,
+  abrCleanStreak: 0,
   abrCooldownUntil: 0,
+  abrActive: false,
+  abrCeilingKbps: 0,
+  abrLastStepUpAt: 0,
+  userTargetBitrateKbps: 25000,
+  userTargetProfile: 'office',
   curDir: '',
   parentDir: '',
   lastMoveSent: 0,
@@ -126,6 +170,7 @@ const state = {
   pressedButtons: new Set(),
 };
 
+const SVG_MONITOR = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="13" rx="2.2"/><path d="M8.5 20h7M12 17v3"/></svg>`;
 const SVG_POPOUT = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>`;
 const SVG_FOLDER = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
 const SVG_FILE = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
@@ -167,6 +212,63 @@ const CODE_TO_VK = {
 
 const binMouseBuf = new ArrayBuffer(5);
 const binMouseView = new DataView(binMouseBuf);
+const binPingBuf = new ArrayBuffer(9);
+const binPingView = new DataView(binPingBuf);
+
+const REMOTE_STUN_SERVERS = [
+  'stun:stun.douyucdn.cn:18000',
+  'stun:stun.hitv.com:3478',
+  'stun:stun.miwifi.com:3478',
+];
+
+function isOverlayTunnelIPJS(raw) {
+  const ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return false;
+  if (ip.startsWith('fd7a:115c:a1e0:')) return true;
+  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]);
+  if (a === 10 && b === 126 && c === 126) return true;
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+function isPrivateLANIPJS(raw) {
+  const ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip || isOverlayTunnelIPJS(ip)) return false;
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  if (ip.includes(':')) return /^(fe80:|fc|fd)/i.test(ip);
+  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const a = Number(m[1]), b = Number(m[2]);
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+}
+
+// Lower RFC 8445 ICE host priority for overlay mesh TUN IPs (type_pref=50, ~840M) below
+// physical host (126), prflx (110), and srflx (100) so direct raw-UDP LAN/STUN hole-punching
+// wins media nomination automatically while keeping the mesh tunnel as instant fallback.
+function deprioritizeOverlayCandidatesSDP(sdp) {
+  if (!sdp || !sdp.includes('a=candidate:')) return sdp;
+  const sep = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(sep);
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln.startsWith('a=candidate:')) continue;
+    const fields = ln.trim().split(/\s+/);
+    if (fields.length < 8 || fields[6] !== 'typ' || fields[7] !== 'host') continue;
+    if (fields[2].toLowerCase() !== 'udp') continue;
+    if (!isOverlayTunnelIPJS(fields[4])) continue;
+    const prio = Number(fields[3]);
+    if (!Number.isFinite(prio) || prio <= 0) continue;
+    const typePref = (prio >>> 24) & 0xFF;
+    if (typePref <= 50) continue;
+    const newPrio = ((50 << 24) | (prio & 0x00FFFFFF)) >>> 0;
+    fields[3] = String(newPrio);
+    lines[i] = fields.join(' ');
+    changed = true;
+  }
+  return changed ? lines.join(sep) : sdp;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -234,7 +336,7 @@ function classifyRemoteAddrJS(raw) {
   const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (m) {
     const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]);
-    if (a === 10 && b === 126 && c === 126) return { remote: true, label: 'EasyTier' };
+    if (a === 10 && b === 126 && c === 126) return { remote: true, label: '跨网直连' };
     if (a === 100 && b >= 64 && b <= 127) return { remote: true, label: '虚拟组网' };
     if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) {
       return { remote: false, label: '局域网' };
@@ -249,30 +351,123 @@ function hostBaseURL() {
   return 'http://' + normalizeHostAddrJS(state.hostAddr);
 }
 
-/* ================= Apple UI Preferences & Customization Engine ================= */
+/* ================= UI Preferences, Frameless Chrome & Stats Overlay ================= */
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+  const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const s = String(totalSec % 60).padStart(2, '0');
+  return `${h}:${m}:${s}`;
+}
+
+function formatResShort(w, h) {
+  if (!w || !h) return '--';
+  if (w === 3840 && h === 2160) return '4K';
+  if (w === 2560 && h === 1440) return '1440P';
+  if (w === 1920 && h === 1080) return '1080P';
+  if (w === 1280 && h === 720) return '720P';
+  return `${w}×${h}`;
+}
+
+function updateSignalIndicator(connected = false) {
+  const sig = $('tbSignal');
+  const dot = $('fsHandleDot');
+  let level = 'idle';
+  let dotColor = 'var(--muted)';
+  if (connected) {
+    const rtt = state.rttMs || 0;
+    const loss = state.lastLossPct || 0;
+    if (rtt <= 35 && loss < 2) { level = '4'; dotColor = 'var(--green)'; }
+    else if (rtt <= 80 && loss < 5) { level = '3'; dotColor = 'var(--green)'; }
+    else if (rtt <= 160 && loss < 10) { level = '2'; dotColor = 'var(--orange)'; }
+    else { level = '1'; dotColor = 'var(--red)'; }
+  }
+  if (sig) sig.dataset.level = level;
+  if (dot) dot.style.background = dotColor;
+}
+
+function updateTitlebarSessionState(inStage) {
+  $('tbSessionLeft')?.classList.toggle('hidden', !inStage);
+  $('tbSessionRight')?.classList.toggle('hidden', !inStage);
+  const devEl = $('tbDeviceName');
+  if (devEl) {
+    if (inStage) {
+      const name = state.hostAlias || state.hostAddr || '已连接';
+      devEl.textContent = name;
+      devEl.title = state.hostAlias && state.hostAddr ? `${state.hostAlias} (${state.hostAddr})` : name;
+    } else {
+      devEl.textContent = 'AirPane';
+      devEl.title = 'AirPane 控制端';
+    }
+  }
+  updateModeBadge();
+}
+
+function updateModeBadge() {
+  const badge = $('tbModeBadge');
+  if (!badge) return;
+  const inStage = !$('stageView')?.classList.contains('hidden');
+  if (!inStage) {
+    badge.classList.add('hidden');
+    return;
+  }
+  const tags = [];
+  if (state.viewOnly) tags.push('观看');
+  if (state.privacyScreen) tags.push('隐私');
+  if (tags.length) {
+    badge.textContent = tags.join(' · ');
+    badge.classList.toggle('warn', state.privacyScreen && !state.viewOnly);
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+}
+
+function applyWindowState(maximized, fullscreen) {
+  state.isMaximized = !!maximized;
+  state.isFullscreen = !!fullscreen;
+  const root = document.documentElement;
+  root.classList.toggle('is-maximized', state.isMaximized);
+  root.classList.toggle('is-fullscreen', state.isFullscreen);
+  if (!state.isFullscreen) {
+    root.classList.remove('fs-bar-open');
+    clearTimeout(state.hudHideTimer);
+  }
+  const showRestore = state.isMaximized || state.isFullscreen;
+  $('iconWinMax')?.classList.toggle('hidden', showRestore);
+  $('iconWinRestore')?.classList.toggle('hidden', !showRestore);
+  const btnMax = $('btnWinMax');
+  if (btnMax) {
+    const tip = state.isFullscreen ? '退出全屏 (F11)' : (state.isMaximized ? '向下还原' : '最大化');
+    btnMax.title = tip;
+    btnMax.setAttribute('aria-label', tip);
+  }
+  $('btnFullscreen')?.classList.toggle('active', state.isFullscreen);
+  if ($('fullscreenText')) $('fullscreenText').textContent = state.isFullscreen ? '退出全屏' : '全屏';
+  if (state.showStats && uiPrefs.statsAnchor === 'custom') {
+    requestAnimationFrame(() => positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false));
+  }
+}
+
+window.__onWindowState = (maximized, fullscreen) => {
+  applyWindowState(maximized, fullscreen);
+};
+
 function applyUIPrefs() {
   const root = document.documentElement;
   root.dataset.theme = uiPrefs.theme || 'dark';
   root.dataset.accent = uiPrefs.accent || 'blue';
-  root.style.setProperty('--hud-alpha', (Math.max(40, Math.min(98, uiPrefs.hudOpacity)) / 100).toFixed(2));
   root.style.setProperty('--stats-alpha', (Math.max(0, Math.min(100, uiPrefs.statsOpacity)) / 100).toFixed(2));
-  root.style.setProperty('--stats-blur', uiPrefs.statsBlur ? '22px' : '0px');
+  root.style.setProperty('--stats-blur', uiPrefs.statsBlur ? '16px' : '0px');
 
-  // HUD dock position & pin state
-  const zone = $('hudZone');
-  if (zone) {
-    const isBottom = uiPrefs.hudMode === 'bottom-auto';
-    state.hudPinned = uiPrefs.hudMode === 'top-pin';
-    zone.classList.toggle('dock-top', !isBottom);
-    zone.classList.toggle('dock-bottom', isBottom);
-    zone.classList.toggle('pinned', state.hudPinned);
-    $('btnPinHud')?.classList.toggle('active', state.hudPinned);
-  }
+  // Fullscreen titlebar auto-hide / pin preference
+  state.hudPinned = uiPrefs.hudMode === 'top-pin';
+  root.classList.toggle('fs-bar-pinned', state.hudPinned);
 
   // Stats overlay visual style, opacity, blur, size, click-through, metrics & position
   const ov = $('statsOverlay');
   if (ov) {
-    ov.dataset.style = uiPrefs.statsStyle || 'card';
+    ov.dataset.style = uiPrefs.statsStyle || 'minimal';
     ov.dataset.size = uiPrefs.statsSize || 'md';
     ov.classList.toggle('no-blur', !uiPrefs.statsBlur || uiPrefs.statsOpacity === 0);
     ov.classList.toggle('pure-transparent', uiPrefs.statsOpacity === 0);
@@ -281,28 +476,52 @@ function applyUIPrefs() {
     Object.entries(uiPrefs.statsMetrics || {}).forEach(([k, on]) => {
       const row = ov.querySelector(`.stats-row[data-metric="${k}"]`);
       if (row) row.classList.toggle('hidden', !on);
+      const line = ov.querySelector(`.stm-line[data-metric="${k}"]`);
+      if (line) {
+        const showInMin = k !== 'enc' && k !== 'mem';
+        line.classList.toggle('hidden', !showInMin || !on);
+      }
     });
-    positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
+    applyStatsAnchorPosition();
   }
 
   if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
-function positionStatsOverlay(x, y, persist = false) {
+function applyStatsAnchorPosition() {
   const ov = $('statsOverlay');
   if (!ov) return;
+  const pad = 14;
+  const anchor = uiPrefs.statsAnchor || 'br';
+  if (anchor === 'custom') {
+    positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
+    return;
+  }
+  ov.style.left = (anchor === 'tl' || anchor === 'bl') ? `${pad}px` : 'auto';
+  ov.style.right = (anchor === 'tr' || anchor === 'br') ? `${pad}px` : 'auto';
+  ov.style.top = (anchor === 'tl' || anchor === 'tr') ? `${pad}px` : 'auto';
+  ov.style.bottom = (anchor === 'bl' || anchor === 'br') ? `${pad}px` : 'auto';
+}
+
+function positionStatsOverlay(x, y, persist = false) {
+  const ov = $('statsOverlay');
+  const stage = $('stageView');
+  if (!ov) return;
   const pad = 8;
-  const w = ov.offsetWidth || 240;
-  const h = ov.offsetHeight || 160;
-  const maxX = Math.max(pad, window.innerWidth - w - pad);
-  const maxY = Math.max(pad, window.innerHeight - h - pad);
+  const stageW = (stage && stage.clientWidth) || window.innerWidth;
+  const stageH = (stage && stage.clientHeight) || Math.max(200, window.innerHeight - 36);
+  const w = ov.offsetWidth || 132;
+  const h = ov.offsetHeight || 130;
+  const maxX = Math.max(pad, stageW - w - pad);
+  const maxY = Math.max(pad, stageH - h - pad);
   const cx = Math.max(pad, Math.min(maxX, Math.round(x)));
   const cy = Math.max(pad, Math.min(maxY, Math.round(y)));
   ov.style.left = `${cx}px`;
   ov.style.top = `${cy}px`;
   ov.style.right = 'auto';
   ov.style.bottom = 'auto';
+  uiPrefs.statsAnchor = 'custom';
   uiPrefs.statsPos = { x: cx, y: cy };
   if (persist) saveUIPrefs();
 }
@@ -310,22 +529,15 @@ function positionStatsOverlay(x, y, persist = false) {
 function snapStatsCorner(corner) {
   const ov = $('statsOverlay');
   if (!ov) return;
-  const wasHidden = ov.classList.contains('hidden');
-  if (wasHidden) {
+  if (ov.classList.contains('hidden')) {
     state.showStats = true;
     ov.classList.remove('hidden');
     $('btnStats')?.classList.add('active');
+    $('tbStatusBtn')?.classList.add('stats-on');
   }
-  const pad = 14;
-  const topSafe = 58;
-  const w = ov.offsetWidth || 240;
-  const h = ov.offsetHeight || 160;
-  let x = pad, y = topSafe;
-  if (corner === 'tr') { x = window.innerWidth - w - pad; y = topSafe; }
-  else if (corner === 'bl') { x = pad; y = window.innerHeight - h - pad; }
-  else if (corner === 'br') { x = window.innerWidth - w - pad; y = window.innerHeight - h - pad; }
-  positionStatsOverlay(x, y, true);
-  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
+  uiPrefs.statsAnchor = ['tl', 'tr', 'bl', 'br'].includes(corner) ? corner : 'br';
+  applyStatsAnchorPosition();
+  saveUIPrefs();
   syncCustomizationControls();
 }
 
@@ -340,14 +552,13 @@ function syncCustomizationControls() {
   setSeg('segHudMode', uiPrefs.hudMode);
   setSeg('segTheme', uiPrefs.theme);
   setSeg('segProfile', state.profile);
+  setSeg('ccProfileSeg', state.profile);
 
   if ($('chkShowStats')) $('chkShowStats').checked = state.showStats;
   if ($('rngStatsOpacity')) $('rngStatsOpacity').value = String(uiPrefs.statsOpacity);
   if ($('lblStatsOpacity')) $('lblStatsOpacity').textContent = uiPrefs.statsOpacity === 0 ? '全透明' : `${uiPrefs.statsOpacity}%`;
   if ($('chkStatsBlur')) $('chkStatsBlur').checked = !!uiPrefs.statsBlur;
   if ($('chkStatsClickThrough')) $('chkStatsClickThrough').checked = !!uiPrefs.statsClickThrough;
-  if ($('rngHudOpacity')) $('rngHudOpacity').value = String(uiPrefs.hudOpacity);
-  if ($('lblHudOpacity')) $('lblHudOpacity').textContent = `${uiPrefs.hudOpacity}%`;
 
   document.querySelectorAll('#accentDots .accent-dot').forEach(d => {
     d.classList.toggle('active', d.dataset.accent === uiPrefs.accent);
@@ -359,6 +570,7 @@ function syncCustomizationControls() {
 
 function initDraggableStatsWidget() {
   const ov = $('statsOverlay');
+  const stage = $('stageView');
   if (!ov) return;
   let dragging = false;
   let startX = 0, startY = 0, origX = 0, origY = 0;
@@ -368,10 +580,11 @@ function initDraggableStatsWidget() {
     if (e.target.closest('button')) return;
     dragging = true;
     const rect = ov.getBoundingClientRect();
+    const sRect = stage ? stage.getBoundingClientRect() : { left: 0, top: 0 };
     startX = e.clientX;
     startY = e.clientY;
-    origX = rect.left;
-    origY = rect.top;
+    origX = rect.left - sRect.left;
+    origY = rect.top - sRect.top;
     ov.setPointerCapture(e.pointerId);
     e.preventDefault();
     e.stopPropagation();
@@ -393,52 +606,130 @@ function initDraggableStatsWidget() {
   ov.addEventListener('pointercancel', endDrag);
 
   window.addEventListener('resize', () => {
-    if (!ov.classList.contains('hidden')) {
+    if (!ov.classList.contains('hidden') && uiPrefs.statsAnchor === 'custom') {
       positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
     }
   });
 }
 
-/* ================= Effortless Dynamic Island HUD Reveal & Grace Delay ================= */
+/* ================= Unified Title Bar Drag, Resize & Fullscreen Auto-Hide ================= */
 function hasOpenOverlay() {
-  return !($('settingsModal').classList.contains('hidden') &&
+  return !($('controlCenter').classList.contains('hidden') &&
+    $('settingsModal').classList.contains('hidden') &&
     $('fileDrawer').classList.contains('hidden') &&
-    $('comboModal').classList.contains('hidden') &&
     $('minimapModal').classList.contains('hidden'));
 }
 
 function openHud() {
+  if (!state.isFullscreen) return;
   clearTimeout(state.hudHideTimer);
-  $('hudZone')?.classList.add('expanded');
+  document.documentElement.classList.add('fs-bar-open');
 }
 
-function scheduleCloseHud(delayMs = 650) {
+function scheduleCloseHud(delayMs = 520) {
   clearTimeout(state.hudHideTimer);
-  if (state.hudPinned || hasOpenOverlay()) return;
+  if (!state.isFullscreen || state.hudPinned || hasOpenOverlay()) return;
   state.hudHideTimer = setTimeout(() => {
-    if (!state.hudPinned && !hasOpenOverlay()) {
-      $('hudZone')?.classList.remove('expanded');
+    if (state.isFullscreen && !state.hudPinned && !hasOpenOverlay()) {
+      document.documentElement.classList.remove('fs-bar-open');
     }
   }, delayMs);
 }
 
-function bindDynamicIslandHud() {
-  const hotspot = $('hudHotspot');
-  const handle = $('hudHandle');
-  const bar = $('hudBar');
+function bindUnifiedTitlebar() {
+  const bar = $('titleBar');
+  const hotspot = $('fsHotspot');
+  const handle = $('fsHandle');
 
+  // Native Win32 drag & instant double-click maximize/restore on blank titlebar surfaces
+  bar?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, input, select, .mon-tab, .tb-status, .rz')) return;
+    if (e.detail >= 2) {
+      e.preventDefault();
+      if (window.clientWindowToggleMaximize) window.clientWindowToggleMaximize();
+      return;
+    }
+    if (window.clientWindowDrag && !state.isFullscreen) {
+      e.preventDefault();
+      window.clientWindowDrag();
+    }
+  });
+
+  // Top-edge invisible resize grips (left/right/bottom handled natively by Windows DWM)
+  document.querySelectorAll('#winResizeTop [data-resize]').forEach(el => {
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || state.isMaximized || state.isFullscreen) return;
+      e.preventDefault();
+      if (window.clientWindowResize) window.clientWindowResize(el.dataset.resize);
+    });
+  });
+
+  $('btnWinMin')?.addEventListener('click', () => {
+    if (window.clientWindowMinimize) window.clientWindowMinimize();
+  });
+  $('btnWinMax')?.addEventListener('click', () => {
+    if (window.clientWindowToggleMaximize) window.clientWindowToggleMaximize();
+  });
+  $('btnWinClose')?.addEventListener('click', () => {
+    disconnect(false);
+    if (window.clientCloseWindow) window.clientCloseWindow();
+    else window.close();
+  });
+
+  // Fullscreen auto-hide hover triggers
   [hotspot, handle, bar].forEach(el => {
     if (!el) return;
     el.addEventListener('mouseenter', openHud);
-    el.addEventListener('mouseleave', () => scheduleCloseHud(650));
+    el.addEventListener('mouseleave', () => scheduleCloseHud(520));
   });
   handle?.addEventListener('click', (e) => {
     e.stopPropagation();
-    const zone = $('hudZone');
-    if (zone.classList.contains('expanded')) {
-      zone.classList.remove('expanded');
-    } else {
+    openHud();
+  });
+
+  // Status chip in titlebar toggles the bottom-right performance monitor
+  $('tbStatusBtn')?.addEventListener('click', () => {
+    toggleStatsOverlay();
+  });
+
+  // "+" button beside monitor tabs opens Multi-Monitor topology / popout sheet
+  $('btnAddScreen')?.addEventListener('click', () => {
+    const open = $('minimapModal').classList.contains('hidden');
+    closePopovers();
+    if (open) {
+      $('minimapModal').classList.remove('hidden');
+      renderMinimap();
       openHud();
+    }
+  });
+
+  // Control Center toggle button
+  $('btnControlCenter')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const cc = $('controlCenter');
+    const willOpen = cc.classList.contains('hidden');
+    closePopovers();
+    if (willOpen) {
+      syncStreamSelects();
+      updateStatsHUD();
+      cc.classList.remove('hidden');
+      $('btnControlCenter')?.classList.add('active');
+      $('btnControlCenter')?.setAttribute('aria-expanded', 'true');
+      openHud();
+    }
+  });
+
+  // Dismiss Control Center when clicking elsewhere in chrome (titlebar blank area, etc.)
+  document.addEventListener('mousedown', (e) => {
+    const cc = $('controlCenter');
+    if (cc && !cc.classList.contains('hidden')) {
+      if (!e.target.closest('#controlCenter, #btnControlCenter')) {
+        cc.classList.add('hidden');
+        $('btnControlCenter')?.classList.remove('active');
+        $('btnControlCenter')?.setAttribute('aria-expanded', 'false');
+        scheduleCloseHud(480);
+      }
     }
   });
 }
@@ -468,7 +759,8 @@ function sendBinaryMouseRel(dx, dy) {
 
 function queueAbsoluteMouse(nx, ny) {
   const now = performance.now();
-  if (now - state.lastMoveSent >= 2) {
+  const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
+  if (now - state.lastMoveSent >= 2 && (!dc || dc.bufferedAmount < 4096)) {
     state.lastMoveSent = now;
     state.pendingAbs = null;
     sendBinaryMouseAbs(nx, ny);
@@ -477,7 +769,7 @@ function queueAbsoluteMouse(nx, ny) {
   state.pendingAbs = { x: nx, y: ny };
   if (state.absFlushScheduled) return;
   state.absFlushScheduled = true;
-  requestAnimationFrame(() => {
+  setTimeout(() => {
     state.absFlushScheduled = false;
     if (state.pendingAbs) {
       const p = state.pendingAbs;
@@ -485,7 +777,7 @@ function queueAbsoluteMouse(nx, ny) {
       state.lastMoveSent = performance.now();
       sendBinaryMouseAbs(p.x, p.y);
     }
-  });
+  }, 2);
 }
 
 function queueRelativeMouse(dx, dy) {
@@ -569,16 +861,32 @@ function applyViewportStyle() {
 }
 
 function updateProfileBtn() {
-  const btn = $('btnProfileToggle');
-  const lbl = $('profileToggleText');
-  const isGame = state.profile === 'game';
-  const isRemote = state.profile === 'remote';
-  if (lbl) lbl.textContent = isGame ? '游戏极速' : (isRemote ? '跨网省流' : '办公省电');
-  btn.classList.toggle('active', !isGame);
-  btn.classList.toggle('game-on', isGame);
-  $('selProfile').value = state.profile;
-  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
+  if ($('selProfile')) $('selProfile').value = state.profile;
+  if ($('ccStreamHint')) {
+    const brTxt = state.bitrateKbps >= 1000 ? `${Math.round(state.bitrateKbps / 1000)}M` : `${state.bitrateKbps}K`;
+    $('ccStreamHint').textContent = `${state.fps} FPS · ${brTxt}`;
+  }
   syncCustomizationControls();
+}
+
+function applyProfileQuick(nextProfile) {
+  if (!['office', 'remote', 'game'].includes(nextProfile)) return;
+  state.profile = nextProfile;
+  const patch = { t: 'set_stream', pr: state.profile };
+  if (state.profile === 'remote' && state.bitrateKbps > 12000) {
+    state.bitrateKbps = 8000;
+    patch.br = 8000;
+  } else if (state.profile === 'office' && state.bitrateKbps < 16000 && !classifyRemoteAddrJS(state.hostAddr).remote) {
+    state.bitrateKbps = 25000;
+    patch.br = 25000;
+  }
+  setUserStreamTarget(state.profile, state.bitrateKbps);
+  resetAbrCooldown(15000);
+  updateProfileBtn();
+  syncStreamSelects();
+  updateDynamicJitterBuffer(state.lastJitterMs || 0, state.lastLossPct || 0, state.rttMs || 0, true);
+  sendCtrl(patch);
+  persistClientConfig();
 }
 
 function h264ProfileRank(fmtp) {
@@ -814,6 +1122,7 @@ async function connect(isReconnect = false) {
     if (state.fromHub) {
       $('connectView').classList.add('hidden');
       $('stageView').classList.remove('hidden');
+      updateTitlebarSessionState(true);
       showConnOverlay('error', '地址格式无效', msg);
     } else {
       errBox.textContent = msg;
@@ -826,6 +1135,9 @@ async function connect(isReconnect = false) {
   if (state.fromHub && !isReconnect) {
     $('connectView').classList.add('hidden');
     $('stageView').classList.remove('hidden');
+    updateTitlebarSessionState(true);
+    renderMonitorBar();
+    updateSignalIndicator(false);
     showConnOverlay('connecting', `正在连接 ${targetLabel}`, `正在与 ${state.hostAddr} 握手协商...`);
   }
 
@@ -838,8 +1150,25 @@ async function connect(isReconnect = false) {
       state.pc = null;
     }
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const connRoute = classifyRemoteAddrJS(state.hostAddr);
+    const isRemoteLink = state.profile === 'remote' || connRoute.remote;
+    const rtcCfg = connRoute.remote
+      ? { iceServers: [{ urls: REMOTE_STUN_SERVERS }] }
+      : { iceServers: [] };
+    const pc = new RTCPeerConnection(rtcCfg);
     state.pc = pc;
+    state.videoReceiver = null;
+    state.audioReceiver = null;
+    state.curVideoJbMs = -1;
+    state.curAudioJbMs = -1;
+    state.fastPingSupported = false;
+    state.missedFastPings = 0;
+    state.iceRttMs = -1;
+    state.baselineRttMs = 0;
+    state.lastJitterMs = 0;
+    state.activeRouteLabel = '';
+    state.activeRouteDetail = '';
+    state.activeRouteBypassed = false;
 
     const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
     configureVideoCodecPreference(videoTransceiver);
@@ -851,12 +1180,47 @@ async function connect(isReconnect = false) {
     state.fastDC = fastDC;
     state.ctrlDC = ctrlDC;
 
+    const sendFastPingNow = () => {
+      if (state.fastDC && state.fastDC.readyState === 'open') {
+        try {
+          binPingView.setUint8(0, 0x03);
+          binPingView.setFloat64(1, performance.now(), false);
+          state.fastDC.send(binPingBuf);
+          return true;
+        } catch (_) {}
+      }
+      return false;
+    };
+    fastDC.onopen = () => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      sendFastPingNow();
+    };
+    fastDC.onmessage = (ev) => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength !== 9) return;
+      const view = new DataView(ev.data);
+      if (view.getUint8(0) !== 0x03) return;
+      const sentTs = view.getFloat64(1, false);
+      const rtt = Math.max(0, Math.round(performance.now() - sentTs));
+      if (rtt > 60000) return;
+      state.fastPingSupported = true;
+      state.missedFastPings = 0;
+      state.rttMs = rtt;
+      state.inflightPingAt = 0;
+      if ($('tbRtt')) $('tbRtt').textContent = `${state.rttMs} ms`;
+      if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+      updateSignalIndicator(pc.connectionState === 'connected');
+    };
+
     ctrlDC.onopen = () => {
       if (myGen !== state.connGen || pc !== state.pc) return;
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
       state.reconnectAttempt = 0;
       state.hasConnectedOnce = true;
+      if (!state.connectedAt) state.connectedAt = Date.now();
+      updateSignalIndicator(true);
+      updateStatsHUD();
       $('reconnectBanner').classList.add('hidden');
       if (state.wantPrivacyOnConnect && !state.viewOnly) {
         state.wantPrivacyOnConnect = false;
@@ -868,14 +1232,24 @@ async function connect(isReconnect = false) {
       }, 650);
       clearInterval(state.pingTimer);
       state.inflightPingAt = 0;
+      let pingTick = 0;
       const sendPing = () => {
         if (document.hidden) return;
-        const now = Date.now();
-        if (!state.inflightPingAt) state.inflightPingAt = now;
-        sendCtrl({ t: 'ping', ts: now });
+        pingTick++;
+        const nowWall = Date.now();
+        if (state.inflightPingAt && state.fastPingSupported) {
+          state.missedFastPings++;
+        }
+        if (!state.inflightPingAt) state.inflightPingAt = nowWall;
+        // Prefer 9-byte unordered binary ping on fastDC (immune to SCTP head-of-line blocking).
+        sendFastPingNow();
+        // Keep JSON control ping as fallback for older hosts or if >=3 consecutive fastDC pings drop.
+        if ((!state.fastPingSupported && (pingTick === 1 || pingTick % 2 === 0)) || state.missedFastPings >= 3) {
+          sendCtrl({ t: 'ping', ts: nowWall });
+        }
       };
       sendPing();
-      state.pingTimer = setInterval(sendPing, 2000);
+      state.pingTimer = setInterval(sendPing, 1000);
     };
     ctrlDC.onmessage = (ev) => {
       if (myGen !== state.connGen || pc !== state.pc) return;
@@ -889,6 +1263,8 @@ async function connect(isReconnect = false) {
     const audioEl = $('remoteAudio');
     videoEl.srcObject = videoStream;
     videoEl.muted = true;
+    videoEl.disablePictureInPicture = true;
+    if ('disableRemotePlayback' in videoEl) videoEl.disableRemotePlayback = true;
     videoEl.onresize = () => {
       if (myGen !== state.connGen) return;
       if (videoEl.videoWidth > 0) hideConnOverlay();
@@ -900,29 +1276,23 @@ async function connect(isReconnect = false) {
     audioEl.srcObject = audioStream;
     audioEl.muted = state.muted;
 
-    const connRoute = classifyRemoteAddrJS(state.hostAddr);
-    const isRemoteLink = state.profile === 'remote' || connRoute.remote;
-
     pc.ontrack = (ev) => {
       if (myGen !== state.connGen || pc !== state.pc) return;
       if (ev.track.kind === 'video') {
         videoStream.addTrack(ev.track);
         if (ev.receiver) {
-          try {
-            // Keep 0ms zero-buffer on LAN and Game mode; add a light 30ms anti-jitter cushion on remote office/省流 links.
-            const useRemoteBuffer = isRemoteLink && state.profile !== 'game';
-            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = useRemoteBuffer ? 0.03 : 0;
-            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = useRemoteBuffer ? 30 : 0;
-          } catch (_) {}
+          state.videoReceiver = ev.receiver;
+          // Start low (0ms LAN/Game, 10ms remote) and adapt live every second from real jitter/loss!
+          const initVideoMs = (isRemoteLink && state.profile !== 'game') ? 10 : 0;
+          applyReceiverJitterTarget(ev.receiver, initVideoMs, 'video');
         }
         videoEl.play().catch(() => {});
       } else if (ev.track.kind === 'audio') {
         audioStream.addTrack(ev.track);
         if (ev.receiver) {
-          try {
-            if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = isRemoteLink ? 0.04 : 0.01;
-            if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = isRemoteLink ? 40 : 10;
-          } catch (_) {}
+          state.audioReceiver = ev.receiver;
+          const initAudioMs = isRemoteLink ? 16 : 8;
+          applyReceiverJitterTarget(ev.receiver, initAudioMs, 'audio');
         }
         audioEl.play().catch(() => {});
       }
@@ -971,9 +1341,10 @@ async function connect(isReconnect = false) {
     await pc.setLocalDescription(offer);
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
+    const gatherCapMs = connRoute.remote ? 650 : 400;
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
-      const timer = setTimeout(resolve, 1100);
+      const timer = setTimeout(resolve, gatherCapMs);
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === 'complete') {
           clearTimeout(timer);
@@ -983,6 +1354,7 @@ async function connect(isReconnect = false) {
     });
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
+    const offerSDPOut = deprioritizeOverlayCandidatesSDP(pc.localDescription.sdp);
     const sigAbort = new AbortController();
     state.sigAbort = sigAbort;
     const sigTimeout = setTimeout(() => sigAbort.abort(), isRemoteLink ? 16000 : 12000);
@@ -996,7 +1368,7 @@ async function connect(isReconnect = false) {
           'X-AirPane-PIN': state.pin,
         },
         body: JSON.stringify({
-          sdp: pc.localDescription.sdp,
+          sdp: offerSDPOut,
           type: pc.localDescription.type,
           config: {
             display_id: state.displayId,
@@ -1029,7 +1401,7 @@ async function connect(isReconnect = false) {
 
     const ans = await resp.json();
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
-    await pc.setRemoteDescription({ type: ans.type, sdp: ans.sdp });
+    await pc.setRemoteDescription({ type: ans.type, sdp: deprioritizeOverlayCandidatesSDP(ans.sdp) });
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
     if (state.pinEditedInOverlay) {
@@ -1061,11 +1433,15 @@ async function connect(isReconnect = false) {
       if (ans.active.profile) state.profile = ans.active.profile;
       if (ans.active.host_mem_mb) state.hostMemMB = ans.active.host_mem_mb;
     }
+    if (!isReconnect) {
+      setUserStreamTarget(state.profile, state.bitrateKbps);
+    }
 
     if (window.clientSetActiveHost) window.clientSetActiveHost(hostBaseURL(), state.pin);
 
     $('connectView').classList.add('hidden');
     $('stageView').classList.remove('hidden');
+    updateTitlebarSessionState(true);
     if (pc.connectionState !== 'connected') {
       if (!isReconnect) {
         showConnOverlay('connecting', `正在建立直连通道`, `信令握手成功，正在打通 ${targetLabel} 音视频直连...`);
@@ -1100,12 +1476,6 @@ async function connect(isReconnect = false) {
     applyUIPrefs();
     updateStatsHUD();
 
-    // Briefly reveal the control bar on connect so user immediately sees controls, then gracefully retract
-    if (!state.hudPinned) {
-      openHud();
-      scheduleCloseHud(2000);
-    }
-
     if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
     if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     updateWindowTitle();
@@ -1121,6 +1491,8 @@ async function connect(isReconnect = false) {
     if (state.fromHub || isReconnect || (e && e.needPin && !$('stageView').classList.contains('hidden'))) {
       $('connectView').classList.add('hidden');
       $('stageView').classList.remove('hidden');
+      updateTitlebarSessionState(true);
+      renderMonitorBar();
       showConnOverlay('error', info.title, info.desc, { needPin: !!info.needPin });
     } else {
       errBox.textContent = `${info.title}：${info.desc}`;
@@ -1167,8 +1539,33 @@ function disconnect(showLauncher = true) {
   clearInterval(state.statsTimer);
   state.inflightPingAt = 0;
   state.abrHighStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrCleanStreak = 0;
   state.abrCooldownUntil = 0;
+  state.abrActive = false;
+  state.abrCeilingKbps = 0;
+  state.abrLastStepUpAt = 0;
+  state.videoReceiver = null;
+  state.audioReceiver = null;
+  state.curVideoJbMs = -1;
+  state.curAudioJbMs = -1;
+  state.fastPingSupported = false;
+  state.missedFastPings = 0;
+  state.iceRttMs = -1;
+  state.baselineRttMs = 0;
+  state.lastJitterMs = 0;
+  state.activeRouteLabel = '';
+  state.activeRouteDetail = '';
+  state.activeRouteBypassed = false;
+  state.connectedAt = 0;
+  state.lastFps = 0;
+  state.lastMbps = 0;
+  state.lastLossPct = 0;
   state.videoPaused = false;
+  updateSignalIndicator(false);
+  if ($('tbDuration')) $('tbDuration').textContent = '00:00:00';
+  if ($('tbRtt')) $('tbRtt').textContent = '-- ms';
+  if ($('stmDur')) $('stmDur').textContent = '00:00:00';
   state.pressedButtons.clear();
   setGameMode(false);
   closeQuickText();
@@ -1188,6 +1585,7 @@ function disconnect(showLauncher = true) {
   if (showLauncher) {
     $('stageView').classList.add('hidden');
     $('connectView').classList.remove('hidden');
+    updateTitlebarSessionState(false);
     if (window.clientSetTitle) window.clientSetTitle('AirPane 控制端 · 超低延迟远程桌面');
   }
 }
@@ -1205,7 +1603,10 @@ document.addEventListener('visibilitychange', () => {
     }, 1200);
   } else {
     state.inflightPingAt = 0;
+    state.missedFastPings = 0;
     state.abrHighStreak = 0;
+    state.abrMildStreak = 0;
+    state.abrCleanStreak = 0;
     state.abrCooldownUntil = Date.now() + 8000;
     if (state.videoPaused) {
       state.videoPaused = false;
@@ -1214,43 +1615,181 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-/* ================= Telemetry Loop & Congestion Guard ================= */
-const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 25000, 40000];
+/* ================= Dynamic Jitter Buffer, Active Route & Bidirectional ABR ================= */
+const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 25000, 40000, 60000];
 
-function computeAutoBitrateStep(profile, curBrKbps, cleanMbps, effectiveRttMs, deltaLossRate) {
+function setUserStreamTarget(profile, bitrateKbps) {
+  state.userTargetProfile = profile || state.profile;
+  state.userTargetBitrateKbps = bitrateKbps || state.bitrateKbps;
+  state.abrActive = false;
+  state.abrCeilingKbps = 0;
+  state.abrLastStepUpAt = 0;
+  state.abrCleanStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrHighStreak = 0;
+}
+
+function applyReceiverJitterTarget(receiver, targetMs, kind) {
+  if (!receiver) return;
+  const clamped = Math.max(0, Math.min(80, Math.round(targetMs)));
+  if (kind === 'video' && state.curVideoJbMs === clamped) return;
+  if (kind === 'audio' && state.curAudioJbMs === clamped) return;
+  try {
+    if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = clamped;
+    if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = clamped / 1000;
+    if (kind === 'video') state.curVideoJbMs = clamped;
+    else state.curAudioJbMs = clamped;
+  } catch (_) {}
+}
+
+function computeDynamicJitterTargets(profile, isDirectPhysical, jitterMs, lossPct, rttMs) {
+  if (profile === 'game') {
+    return { videoMs: 0, audioMs: lossPct >= 2 ? 14 : 8 };
+  }
+  if (isDirectPhysical && lossPct < 0.5 && jitterMs < 4) {
+    return { videoMs: 0, audioMs: 10 };
+  }
+  if (lossPct < 0.5 && jitterMs < 5 && rttMs > 0 && rttMs < 30) {
+    return { videoMs: 4, audioMs: 14 };
+  }
+  const rawVideo = Math.round(jitterMs * 2.1 + lossPct * 4.5);
+  const videoMs = Math.max(isDirectPhysical ? 0 : 6, Math.min(45, rawVideo));
+  const audioMs = Math.max(10, Math.min(60, videoMs + 10));
+  return { videoMs, audioMs };
+}
+
+function updateDynamicJitterBuffer(jitterMs, lossPct, rttMs, immediate = false) {
+  const connRoute = classifyRemoteAddrJS(state.hostAddr);
+  const isDirectPhysical = !connRoute.remote || state.activeRouteBypassed;
+  const desired = computeDynamicJitterTargets(state.profile, isDirectPhysical, jitterMs, lossPct, rttMs);
+
+  let nextV = desired.videoMs;
+  if (!immediate && state.curVideoJbMs >= 0 && desired.videoMs < state.curVideoJbMs) {
+    // Fast attack on jitter spike, gentle step-down (-3 ms/s) when link cleans up.
+    nextV = Math.max(desired.videoMs, state.curVideoJbMs - 3);
+  }
+  let nextA = desired.audioMs;
+  if (!immediate && state.curAudioJbMs >= 0 && desired.audioMs < state.curAudioJbMs) {
+    nextA = Math.max(desired.audioMs, state.curAudioJbMs - 4);
+  }
+  applyReceiverJitterTarget(state.videoReceiver, nextV, 'video');
+  applyReceiverJitterTarget(state.audioReceiver, nextA, 'audio');
+}
+
+function inspectSelectedCandidatePair(stats) {
+  let selectedPairId = '';
+  let selectedPair = null;
+  const locals = new Map();
+  const remotes = new Map();
+  stats.forEach(rep => {
+    if (rep.type === 'transport' && rep.selectedCandidatePairId) {
+      selectedPairId = rep.selectedCandidatePairId;
+    } else if (rep.type === 'local-candidate') {
+      locals.set(rep.id, rep);
+    } else if (rep.type === 'remote-candidate') {
+      remotes.set(rep.id, rep);
+    }
+  });
+  if (selectedPairId && stats.get) {
+    selectedPair = stats.get(selectedPairId) || null;
+  }
+  if (!selectedPair) {
+    stats.forEach(rep => {
+      if (rep.type === 'candidate-pair' && (rep.selected || (rep.nominated && rep.state === 'succeeded'))) {
+        selectedPair = rep;
+      }
+    });
+  }
+  if (!selectedPair) return;
+
+  if (typeof selectedPair.currentRoundTripTime === 'number' && selectedPair.currentRoundTripTime >= 0) {
+    state.iceRttMs = Math.round(selectedPair.currentRoundTripTime * 1000);
+    if (!state.fastPingSupported && state.rttMs === 0) {
+      state.rttMs = state.iceRttMs;
+    }
+  }
+  const lc = locals.get(selectedPair.localCandidateId);
+  const rc = remotes.get(selectedPair.remoteCandidateId);
+  if (!rc) return;
+  const rip = rc.address || rc.ip || '';
+  const lip = (lc && (lc.address || lc.ip)) || '';
+  const rtype = rc.candidateType || '';
+  const proto = (rc.protocol || 'udp').toUpperCase();
+  const sigRoute = classifyRemoteAddrJS(state.hostAddr);
+
+  if (isOverlayTunnelIPJS(rip)) {
+    state.activeRouteBypassed = false;
+    state.activeRouteLabel = `${proto} 跨网隧道`;
+  } else if (isPrivateLANIPJS(rip)) {
+    state.activeRouteBypassed = sigRoute.remote;
+    state.activeRouteLabel = sigRoute.remote ? `${proto} 局域网直连` : `${proto} 局域网`;
+  } else if (rip) {
+    state.activeRouteBypassed = sigRoute.remote;
+    state.activeRouteLabel = rip.includes(':') ? `${proto} IPv6 直连` : `${proto} 跨网直连`;
+  }
+  if (lip && rip) {
+    const portSuffix = rc.port ? `:${rc.port}` : '';
+    const tag = state.activeRouteBypassed ? '（已绕过隧道直连）' : '';
+    state.activeRouteDetail = `${proto} ${lip} → ${rip}${portSuffix} [${rtype || 'host'}]${tag}`;
+  }
+}
+
+function stepDownOneRung(curBrKbps) {
+  const lower = ABR_LADDER_KBPS.filter(v => v < curBrKbps).pop();
+  return lower || null;
+}
+
+function stepUpOneRung(curBrKbps, capKbps) {
+  const higher = ABR_LADDER_KBPS.find(v => v > curBrKbps && v <= capKbps);
+  if (higher) return higher;
+  if (curBrKbps < capKbps) return capKbps;
+  return null;
+}
+
+function computeAutoBitrateStep(profile, curBrKbps, cleanMbps, effectiveRttMs, deltaLossRate, baselineRttMs = 0) {
   const isGame = profile === 'game';
   const targetMbps = curBrKbps / 1000;
-  let congested = false;
-  if (isGame) {
-    congested =
-      (effectiveRttMs >= 280 && cleanMbps > 0.2 && cleanMbps < targetMbps * 0.85) ||
-      effectiveRttMs >= 800 ||
-      (deltaLossRate >= 0.12 && cleanMbps > 1.0);
-  } else {
-    congested = cleanMbps >= 2.0 && (effectiveRttMs >= 350 || deltaLossRate >= 0.12);
-  }
-  if (!congested) return null;
+  const rttDelta = baselineRttMs > 0 ? Math.max(0, effectiveRttMs - baselineRttMs) : effectiveRttMs;
 
-  if (isGame && (curBrKbps <= 3000 || (curBrKbps <= 4000 && effectiveRttMs >= 800))) {
-    return { profile: 'remote', bitrateKbps: Math.min(curBrKbps, 4000) };
+  const severe = isGame
+    ? ((effectiveRttMs >= 260 && cleanMbps > 0.2 && cleanMbps < targetMbps * 0.85) ||
+        effectiveRttMs >= 600 ||
+        (deltaLossRate >= 0.12 && cleanMbps > 1.0))
+    : (cleanMbps >= 1.8 && (effectiveRttMs >= 320 || deltaLossRate >= 0.12)) || effectiveRttMs >= 700;
+
+  if (severe) {
+    if (isGame && (curBrKbps <= 3000 || (curBrKbps <= 4000 && effectiveRttMs >= 600))) {
+      return { severity: 'severe', profile: 'remote', bitrateKbps: Math.min(curBrKbps, 4000) };
+    }
+    const desired = cleanMbps > 0.5
+      ? Math.min(curBrKbps * 0.58, cleanMbps * 1000 * 0.72)
+      : curBrKbps * 0.5;
+    let nextBr = ABR_LADDER_KBPS[0];
+    for (const step of ABR_LADDER_KBPS) {
+      if (step <= desired && step < curBrKbps) nextBr = step;
+    }
+    if (nextBr >= curBrKbps) {
+      const lower = stepDownOneRung(curBrKbps);
+      if (!lower) return null;
+      nextBr = lower;
+    }
+    return { severity: 'severe', profile: null, bitrateKbps: nextBr };
   }
-  const desired = cleanMbps > 0.5
-    ? Math.min(curBrKbps * 0.6, cleanMbps * 1000 * 0.72)
-    : curBrKbps * 0.5;
-  let nextBr = ABR_LADDER_KBPS[0];
-  for (const step of ABR_LADDER_KBPS) {
-    if (step <= desired && step < curBrKbps) nextBr = step;
-  }
-  if (nextBr >= curBrKbps) {
-    const lower = ABR_LADDER_KBPS.filter(v => v < curBrKbps).pop();
+
+  // Proactive mild congestion guard: step down 1 rung when real queueing delay or sustained loss appears.
+  const mild = cleanMbps >= 2.0 && (rttDelta >= 85 || deltaLossRate >= 0.045);
+  if (mild) {
+    const lower = stepDownOneRung(curBrKbps);
     if (!lower) return null;
-    nextBr = lower;
+    return { severity: 'mild', profile: null, bitrateKbps: lower };
   }
-  return { profile: null, bitrateKbps: nextBr };
+  return null;
 }
 
 function resetAbrCooldown(ms = 15000) {
   state.abrHighStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrCleanStreak = 0;
   state.abrCooldownUntil = Date.now() + ms;
 }
 
@@ -1265,12 +1804,15 @@ function startTelemetryLoop() {
   state.prevJBDelay = 0;
   state.prevJBEmitted = 0;
   state.abrHighStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrCleanStreak = 0;
   state.abrCooldownUntil = Date.now() + 5000;
 
   state.statsTimer = setInterval(async () => {
     if (!state.pc || document.hidden) return;
     try {
       const stats = await state.pc.getStats();
+      inspectSelectedCandidatePair(stats);
       stats.forEach(rep => {
         if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
           const now = rep.timestamp || performance.now();
@@ -1282,9 +1824,11 @@ function startTelemetryLoop() {
           const pktsRecv = rep.packetsReceived || 0;
           const pktsLost = rep.packetsLost || 0;
           let deltaLossRate = 0;
+          let displayLossPct = 0;
           if (state.prevStatsTs > 0) {
             const dRecv = Math.max(0, pktsRecv - state.prevPktsRecv);
             const dLost = Math.max(0, pktsLost - state.prevPktsLost);
+            if (dRecv + dLost > 0) displayLossPct = (dLost / (dRecv + dLost)) * 100;
             if (dRecv + dLost >= 40) deltaLossRate = dLost / (dRecv + dLost);
           }
           let decMs = 0;
@@ -1307,11 +1851,36 @@ function startTelemetryLoop() {
           const v = $('remoteVideo');
           const res = v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '--';
           const fps = rep.framesPerSecond ? Math.round(rep.framesPerSecond) : 0;
-          const jitterMs = rep.jitter ? (rep.jitter * 1000).toFixed(1) : '0.0';
+          const jitterNum = rep.jitter ? rep.jitter * 1000 : 0;
+          const jitterMs = jitterNum.toFixed(1);
           const lost = pktsLost;
           const cleanMbps = Math.max(0, mbps);
           const inflightAge = state.inflightPingAt ? Math.max(0, Date.now() - state.inflightPingAt) : 0;
-          const effectiveRttMs = Math.max(state.rttMs, inflightAge);
+          // On unreliable unordered fastDC, a single dropped probe under 2-3% loss is NOT a 1000ms stall;
+          // only escalate via inflightAge once >=2 consecutive probes miss (or on reliable ctrlDC).
+          const stalledAge = (!state.fastPingSupported || state.missedFastPings >= 2) ? inflightAge : 0;
+          const effectiveRttMs = Math.max(state.rttMs, stalledAge);
+
+          // Maintain rolling clean baseline RTT so cross-province fiber links are never misclassified as congested.
+          if (state.rttMs > 0 && displayLossPct < 1.0) {
+            if (!state.baselineRttMs || state.rttMs < state.baselineRttMs) {
+              state.baselineRttMs = state.rttMs;
+            } else if (cleanMbps < (state.bitrateKbps / 1000) * 0.65) {
+              state.baselineRttMs = state.baselineRttMs * 0.96 + state.rttMs * 0.04;
+            }
+          }
+
+          state.lastFps = fps;
+          state.lastMbps = cleanMbps;
+          state.lastLossPct = displayLossPct;
+          state.lastJitterMs = jitterNum;
+
+          // Dynamically tune WebRTC video/audio jitter buffer from live link health & route bypass status!
+          updateDynamicJitterBuffer(jitterNum, displayLossPct, state.rttMs, false);
+
+          const durTxt = state.connectedAt ? formatDuration(Date.now() - state.connectedAt) : '00:00:00';
+          const rt = classifyRemoteAddrJS(state.hostAddr);
+          const routeTxt = state.activeRouteLabel || `UDP ${rt.label}`;
 
           $('stEnc').textContent = state.encoderText;
           $('stRes').textContent = res;
@@ -1323,42 +1892,104 @@ function startTelemetryLoop() {
           $('stLoss').textContent = `${jitterMs}ms / ${lost}`;
           $('stHostMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(1)} MB` : '--';
 
+          // Minimal corner monospace overlay (UU-style)
+          if ($('stmDur')) $('stmDur').textContent = durTxt;
+          if ($('stmRoute')) $('stmRoute').textContent = routeTxt;
+          if ($('stmFps')) $('stmFps').textContent = `${fps} fps`;
+          if ($('stmMbps')) $('stmMbps').textContent = `${cleanMbps.toFixed(1)} Mbps`;
+          if ($('stmRtt')) $('stmRtt').textContent = `${state.rttMs} ms`;
+          if ($('stmJb')) $('stmJb').textContent = `${jbMs.toFixed(1)} ms 缓冲`;
+          if ($('stmDec')) $('stmDec').textContent = `${decMs.toFixed(1)} ms 解码`;
+          if ($('stmLoss')) $('stmLoss').textContent = `${displayLossPct.toFixed(1)}% 丢包`;
+          if ($('stmRes')) $('stmRes').textContent = formatResShort(v.videoWidth, v.videoHeight);
+          if ($('stmEnc')) $('stmEnc').textContent = state.encoderText;
+          if ($('stmMem')) $('stmMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(0)} MB` : '--';
+
           // Compact Pill metrics
           $('stPillFps').textContent = `${fps} FPS`;
           $('stPillRtt').textContent = `${state.rttMs} ms`;
           $('stPillMbps').textContent = `${cleanMbps.toFixed(1)}M`;
           $('stPillJb').textContent = `缓冲 ${jbMs.toFixed(1)}ms`;
 
-          // Top bar & collapsed Dynamic Island handle
-          $('hudStats').textContent = `${fps}fps · ${cleanMbps.toFixed(1)}M · ${state.rttMs}ms`;
+          // Unified titlebar status & fullscreen collapsed pull pill
+          if ($('tbDuration')) $('tbDuration').textContent = durTxt;
+          if ($('tbRtt')) $('tbRtt').textContent = `${state.rttMs} ms`;
           if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+          updateSignalIndicator(state.pc && state.pc.connectionState === 'connected');
+          if (!$('controlCenter').classList.contains('hidden')) updateStatsHUD();
 
-          // Temporary session-only congestion protection so CBR/high-bitrate streams cannot build multi-second bufferbloat.
+          // Session-only bidirectional ABR with baseline RTT + anti-oscillation ceiling lock.
+          const nowMs = Date.now();
           if (
             !state.videoPaused &&
             state.pc && state.pc.connectionState === 'connected' &&
             state.ctrlDC && state.ctrlDC.readyState === 'open' &&
-            Date.now() >= state.abrCooldownUntil
+            nowMs >= state.abrCooldownUntil
           ) {
-            const action = computeAutoBitrateStep(state.profile, state.bitrateKbps, cleanMbps, effectiveRttMs, deltaLossRate);
+            const action = computeAutoBitrateStep(
+              state.profile, state.bitrateKbps, cleanMbps, effectiveRttMs, deltaLossRate, state.baselineRttMs
+            );
             if (action) {
-              state.abrHighStreak++;
-              if (state.abrHighStreak >= 3) {
-                resetAbrCooldown(15000);
+              state.abrCleanStreak = 0;
+              if (action.severity === 'severe') {
+                state.abrHighStreak++;
+                state.abrMildStreak = 0;
+              } else {
+                state.abrMildStreak++;
+                state.abrHighStreak = 0;
+              }
+              const hitSevere = action.severity === 'severe' && state.abrHighStreak >= 2;
+              const hitMild = action.severity === 'mild' && state.abrMildStreak >= 4;
+              if (hitSevere || hitMild) {
+                // If congestion recurred shortly after auto-recovery, lock ceiling to avoid FFmpeg restart flap.
+                if (state.abrLastStepUpAt && (nowMs - state.abrLastStepUpAt) <= 35000) {
+                  state.abrCeilingKbps = action.bitrateKbps;
+                }
+                state.abrActive = true;
+                resetAbrCooldown(hitSevere ? 16000 : 20000);
                 const patch = { t: 'set_stream', br: action.bitrateKbps };
                 state.bitrateKbps = action.bitrateKbps;
                 if (action.profile) {
                   state.profile = action.profile;
                   patch.pr = action.profile;
-                  updateProfileBtn();
-                  showToast(`当前链路拥堵（延迟 ${Math.round(effectiveRttMs)}ms），已临时切为「跨网省流」按需传输`);
+                  showToast(`链路拥堵（${Math.round(effectiveRttMs)}ms），已临时切为「跨网省流」`);
                 } else {
-                  showToast(`当前链路拥堵（延迟 ${Math.round(effectiveRttMs)}ms），已临时降至 ${(action.bitrateKbps / 1000).toFixed(0)} Mbps 保流畅`);
+                  showToast(`链路波动（${Math.round(effectiveRttMs)}ms），已临时降至 ${(action.bitrateKbps / 1000).toFixed(0)} Mbps`);
                 }
+                updateProfileBtn();
                 sendCtrl(patch);
               }
             } else {
               state.abrHighStreak = 0;
+              state.abrMildStreak = 0;
+              const rttDelta = state.baselineRttMs > 0 ? Math.max(0, effectiveRttMs - state.baselineRttMs) : 0;
+              const capKbps = state.abrCeilingKbps > 0
+                ? Math.min(state.userTargetBitrateKbps, state.abrCeilingKbps)
+                : state.userTargetBitrateKbps;
+              if (
+                state.abrActive &&
+                state.bitrateKbps < capKbps &&
+                rttDelta < 22 &&
+                deltaLossRate < 0.008 &&
+                jitterNum < 10
+              ) {
+                state.abrCleanStreak++;
+                if (state.abrCleanStreak >= 25) {
+                  const nextUp = stepUpOneRung(state.bitrateKbps, capKbps);
+                  if (nextUp && nextUp > state.bitrateKbps) {
+                    state.bitrateKbps = nextUp;
+                    state.abrLastStepUpAt = nowMs;
+                    if (nextUp >= state.userTargetBitrateKbps) {
+                      state.abrActive = false;
+                    }
+                    resetAbrCooldown(25000);
+                    updateProfileBtn();
+                    sendCtrl({ t: 'set_stream', br: nextUp });
+                  }
+                }
+              } else {
+                state.abrCleanStreak = 0;
+              }
             }
           }
         }
@@ -1374,8 +2005,11 @@ function handleHostControl(raw) {
   switch (msg.t) {
     case 'pong':
       state.rttMs = Math.max(0, Date.now() - msg.ts);
+      state.missedFastPings = 0;
       if (state.inflightPingAt && msg.ts >= state.inflightPingAt) state.inflightPingAt = 0;
+      if ($('tbRtt')) $('tbRtt').textContent = `${state.rttMs} ms`;
       if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+      updateSignalIndicator(state.pc && state.pc.connectionState === 'connected');
       break;
     case 'status':
       if (msg.displays && msg.displays.length) state.displays = msg.displays;
@@ -1429,7 +2063,7 @@ function handleHostControl(raw) {
 function updateHandleLabel() {
   if (!$('handleLabel')) return;
   const cur = getCurrentDisplay();
-  const base = cur ? `${cur.primary ? '主屏' : '屏幕'} ${Number(cur.id) || state.displayId}` : `屏 ${state.displayId}`;
+  const base = cur ? `显示器 ${Number(cur.id) || state.displayId}` : `显示器 ${state.displayId}`;
   $('handleLabel').textContent = state.viewOnly ? `观看 · ${base}` : base;
 }
 
@@ -1440,37 +2074,45 @@ function switchToDisplay(id) {
   sendCtrl({ t: 'switch_display', disp: id });
   renderMonitorBar();
   if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
+  if (!$('controlCenter').classList.contains('hidden')) syncStreamSelects();
   if (!$('minimapModal').classList.contains('hidden')) renderMinimap();
-  showToast(`已切换到屏幕 #${id}`);
+  showToast(`已切换到显示器 ${id}`);
   updateWindowTitle();
 }
 
 function renderMonitorBar() {
   const bar = $('monitorBar');
-  bar.innerHTML = (state.displays || []).map(d => {
+  if (!bar) return;
+  const list = state.displays || [];
+  if (!list.length) {
+    bar.innerHTML = `
+      <button class="mon-tab active" role="tab" aria-selected="true" type="button">
+        <span class="mon-tab-ic">${SVG_MONITOR}</span>
+        <span class="mon-tab-text">显示器 ${Number(state.displayId) || 1}</span>
+      </button>`;
+    updateHandleLabel();
+    return;
+  }
+  const single = list.length === 1;
+  bar.innerHTML = list.map(d => {
     const id = Number(d.id) || 1;
+    const isAct = id === state.displayId;
+    const resShort = formatResShort(Number(d.width) || 0, Number(d.height) || 0);
+    const label = single && resShort !== '--'
+      ? `显示器 ${id} (${resShort})`
+      : `${d.primary ? '显示器' : '副屏'} ${id}`;
+    const tip = `${d.label || label}${d.adapter_name ? ' · ' + d.adapter_name : ''} (Ctrl+Alt+${id})`;
     return `
-    <div class="mon-chip ${id === state.displayId ? 'active' : ''}" title="${escHtml(d.label)} · ${escHtml(d.adapter_name || 'GPU')} (Ctrl+Alt+${id})">
-      <button class="mon-switch" data-id="${id}">${d.primary ? '主' : '屏'}${id}</button>
-      <button class="mon-pop" data-id="${id}" title="弹出独立窗口同时查看屏幕 #${id}">${SVG_POPOUT}</button>
-    </div>
-  `;
+      <button class="mon-tab ${isAct ? 'active' : ''}" role="tab" aria-selected="${isAct}" data-id="${id}" title="${escHtml(tip)}" type="button">
+        <span class="mon-tab-ic">${SVG_MONITOR}</span>
+        <span class="mon-tab-text">${escHtml(label)}</span>
+      </button>`;
   }).join('');
 
   updateHandleLabel();
 
-  bar.querySelectorAll('.mon-switch').forEach(btn => {
+  bar.querySelectorAll('.mon-tab[data-id]').forEach(btn => {
     btn.addEventListener('click', () => switchToDisplay(Number(btn.dataset.id)));
-  });
-  bar.querySelectorAll('.mon-pop').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const id = Number(btn.dataset.id);
-      if (window.clientOpenMonitorWindow) {
-        window.clientOpenMonitorWindow(state.hostAddr, state.pin, id);
-        showToast(`已弹出独立窗口查看屏幕 #${id}`);
-      }
-    });
   });
 }
 
@@ -1539,22 +2181,36 @@ function renderMinimap() {
 
 function updateStatsHUD() {
   const v = $('remoteVideo');
-  const res = v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '--';
-  $('hudStats').textContent = `延迟 ${state.rttMs}ms · ${res}`;
+  const res = formatResShort(v.videoWidth, v.videoHeight);
+  const rt = classifyRemoteAddrJS(state.hostAddr);
+  if ($('ccHostName')) $('ccHostName').textContent = state.hostAlias || state.hostAddr || '远程设备';
+  if ($('ccMeta')) {
+    const parts = [state.activeRouteLabel ? state.activeRouteLabel.replace(/^UDP\s+/, '') : rt.label];
+    if (res !== '--') parts.push(res);
+    if (state.lastFps > 0) parts.push(`${state.lastFps} fps`);
+    if (state.rttMs > 0 || state.connectedAt) parts.push(`${state.rttMs} ms`);
+    $('ccMeta').textContent = parts.join(' · ');
+  }
+  if ($('stmRoute')) $('stmRoute').textContent = state.activeRouteLabel || `UDP ${rt.label}`;
+  if ($('stmRes') && v.videoWidth) $('stmRes').textContent = res;
 }
 
 function updateAudioBtn() {
   const btn = $('btnAudio');
-  btn.classList.toggle('active', !state.muted);
+  if (btn) {
+    btn.classList.toggle('muted-off', state.muted);
+    btn.title = state.muted ? '已静音（点击开启被控端声音）' : '声音开启（点击静音）';
+  }
   $('iconAudioOn')?.classList.toggle('hidden', state.muted);
   $('iconAudioOff')?.classList.toggle('hidden', !state.muted);
   if ($('chkStageAudio')) $('chkStageAudio').checked = !state.muted;
+  if ($('chkCcAudio')) $('chkCcAudio').checked = !state.muted;
   $('remoteAudio').muted = state.muted;
 }
 
 function updateHotkeyBtn() {
-  $('btnHotkeyHook').classList.toggle('active', state.hookHotkeys);
   if ($('chkStageHookHotkeys')) $('chkStageHookHotkeys').checked = state.hookHotkeys;
+  if ($('chkCcHotkey')) $('chkCcHotkey').checked = state.hookHotkeys;
 }
 
 function updateWakeBtn() {
@@ -1570,12 +2226,13 @@ function updateWakeBtn() {
 function setStatsOverlayVisible(on, persist = true) {
   state.showStats = !!on;
   $('statsOverlay').classList.toggle('hidden', !state.showStats);
-  $('btnStats').classList.toggle('active', state.showStats);
+  $('btnStats')?.classList.toggle('active', state.showStats);
+  $('tbStatusBtn')?.classList.toggle('stats-on', state.showStats);
   if (state.showStats) {
-    positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
+    applyStatsAnchorPosition();
+    updateStatsHUD();
   }
   if (persist) saveUIPrefs();
-  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
   syncCustomizationControls();
 }
 
@@ -1665,7 +2322,10 @@ function syncStreamSelects() {
     const gpuLine = disp ? `${disp.adapter_name || '未知显卡'} · 坐标 (${disp.x}, ${disp.y})` : '--';
     const rt = classifyRemoteAddrJS(state.hostAddr);
     diagEl.textContent = [
-      `被控端地址：${state.hostAddr || '--'}（${rt.label}）`,
+      `被控端信令地址：${state.hostAddr || '--'}（${rt.label}）`,
+      `实际媒体通道：${state.activeRouteDetail || (state.activeRouteLabel || '协商中')}`,
+      `动态防抖目标：视频 ${state.curVideoJbMs >= 0 ? state.curVideoJbMs : '--'} ms · 音频 ${state.curAudioJbMs >= 0 ? state.curAudioJbMs : '--'} ms`,
+      `RTT 基准 / 探针：${state.baselineRttMs ? Math.round(state.baselineRttMs) + ' ms' : '--'} · ${state.fastPingSupported ? '无序 UDP 直测' : '控制通道'}${state.iceRttMs >= 0 ? `（ICE ${state.iceRttMs} ms）` : ''}`,
       `被控端硬件编码：${(caps && caps.backend_label) || '--'}（H.265 ${caps && caps.has_hevc ? '支持' : '不支持'}）`,
       `控制端浏览器 H.265 解码：${state.localHasH265 ? '支持' : '仅 H.264'}`,
       `当前激活屏幕：${disp ? disp.label : '--'}`,
@@ -1692,6 +2352,15 @@ function syncStreamSelects() {
   const bestFps = fpsList.filter(v => v <= clampedFps).pop() || 30;
   selFps.value = String(bestFps);
 
+  const ccFps = $('ccFps');
+  if (ccFps) {
+    ccFps.innerHTML = fpsList.map(v => {
+      const over = v > lim.maxFPS;
+      return `<option value="${v}" ${over ? 'disabled' : ''}>${v} FPS</option>`;
+    }).join('');
+    ccFps.value = String(bestFps);
+  }
+
   const selBr = $('selBitrate');
   const brOpts = [
     [2000, '2 Mbps（弱网保流畅）'],
@@ -1714,6 +2383,15 @@ function syncStreamSelects() {
   const bestBr = brOpts.map(x => x[0]).filter(v => v <= clampedBr).pop() || 2000;
   selBr.value = String(bestBr);
 
+  const ccBr = $('ccBitrate');
+  if (ccBr) {
+    ccBr.innerHTML = brOpts.map(([v]) => {
+      const over = v > lim.maxBR;
+      return `<option value="${v}" ${over ? 'disabled' : ''}>${Math.round(v / 1000)} Mbps</option>`;
+    }).join('');
+    ccBr.value = String(bestBr);
+  }
+
   $('selProfile').value = state.profile;
   $('selMaxHeight').value = String(state.maxHeight);
   $('selFitMode').value = state.fitMode;
@@ -1721,7 +2399,10 @@ function syncStreamSelects() {
   $('chkStageHardwareCursor').checked = state.hardwareCursor;
   $('chkStageHookHotkeys').checked = state.hookHotkeys;
   $('chkStageAudio').checked = !state.muted;
-  if (window.clientSetDarkChrome) window.clientSetDarkChrome((uiPrefs.theme || 'dark') !== 'light');
+  if ($('chkCcCursor')) $('chkCcCursor').checked = state.hardwareCursor;
+  if ($('chkCcHotkey')) $('chkCcHotkey').checked = state.hookHotkeys;
+  if ($('chkCcAudio')) $('chkCcAudio').checked = !state.muted;
+  if ($('ccStreamHint')) $('ccStreamHint').textContent = `${bestFps} FPS · ${Math.round(bestBr / 1000)}M`;
   syncCustomizationControls();
 }
 
@@ -1731,9 +2412,9 @@ function setGameMode(on) {
 
   const btn = $('btnGameMode');
   const pill = $('gamePill');
-  const hud = $('hudZone');
 
-  btn.classList.toggle('game-on', on);
+  document.documentElement.classList.toggle('is-gamemode', !!on);
+  btn?.classList.toggle('game-on', on);
   if (on) {
     closePopovers();
     closeQuickText();
@@ -1743,7 +2424,6 @@ function setGameMode(on) {
       updateProfileBtn();
       sendCtrl({ t: 'set_stream', pr: 'game' });
     }
-    hud.classList.add('hidden');
     pill.classList.remove('hidden', 'dim');
     clearTimeout(pill._t);
     pill._t = setTimeout(() => pill.classList.add('dim'), 2500);
@@ -1756,7 +2436,6 @@ function setGameMode(on) {
       try { v.requestPointerLock(); } catch (__) {}
     }
   } else {
-    hud.classList.remove('hidden');
     pill.classList.add('hidden');
     if (document.pointerLockElement) document.exitPointerLock();
     sendCtrl({ t: 'release_all_keys' });
@@ -1774,8 +2453,9 @@ function updateViewOnlyBtn() {
   const btn = $('btnViewOnly');
   const txt = $('viewOnlyText');
   if (btn) btn.classList.toggle('active', state.viewOnly);
-  if (txt) txt.textContent = state.viewOnly ? '仅观看' : '操控中';
+  if (txt) txt.textContent = state.viewOnly ? '观看中' : '仅观看';
   updateHandleLabel();
+  updateModeBadge();
 }
 
 function updatePrivacyBtn() {
@@ -1783,13 +2463,14 @@ function updatePrivacyBtn() {
   const txt = $('privacyText');
   if (btn) btn.classList.toggle('active', state.privacyScreen);
   if (txt) txt.textContent = state.privacyScreen ? '隐私中' : '隐私屏';
+  updateModeBadge();
 }
 
 async function toggleFullscreenUI() {
   if (!window.clientToggleFullscreen) return;
   try {
     const isFS = await window.clientToggleFullscreen();
-    $('btnFullscreen')?.classList.toggle('active', !!isFS);
+    applyWindowState(state.isMaximized, !!isFS);
   } catch (_) {}
 }
 
@@ -1845,6 +2526,12 @@ function bindStageInput() {
   });
 
   vp.addEventListener('mousedown', (e) => {
+    if (hasOpenOverlay()) {
+      e.preventDefault();
+      closePopovers();
+      vp.focus();
+      return;
+    }
     if (!state.pc || state.viewOnly) return;
     e.preventDefault();
     vp.focus();
@@ -1908,6 +2595,13 @@ function bindStageInput() {
     if (!state.pc) return;
     if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
 
+    if (e.code === 'Escape' && !state.gameMode && hasOpenOverlay()) {
+      e.preventDefault();
+      state.swallowEscUp = true;
+      closePopovers();
+      $('viewport')?.focus();
+      return;
+    }
     if (e.code === 'F11' && !state.gameMode) {
       e.preventDefault();
       toggleFullscreenUI();
@@ -1921,6 +2615,11 @@ function bindStageInput() {
   });
 
   window.addEventListener('keyup', (e) => {
+    if (e.code === 'Escape' && state.swallowEscUp) {
+      state.swallowEscUp = false;
+      e.preventDefault();
+      return;
+    }
     if (!state.pc || state.viewOnly) return;
     const inInput = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
     if (inInput && !MODIFIER_CODES.has(e.code)) return;
@@ -2048,11 +2747,13 @@ async function loadRemoteFiles(dir) {
 }
 
 function closePopovers() {
+  $('controlCenter')?.classList.add('hidden');
+  $('btnControlCenter')?.classList.remove('active');
+  $('btnControlCenter')?.setAttribute('aria-expanded', 'false');
   $('settingsModal').classList.add('hidden');
   $('fileDrawer').classList.add('hidden');
-  $('comboModal').classList.add('hidden');
   $('minimapModal').classList.add('hidden');
-  scheduleCloseHud(600);
+  scheduleCloseHud(480);
 }
 
 /* ================= Customization Control Bindings ================= */
@@ -2077,25 +2778,55 @@ function bindCustomizationUI() {
     });
   });
 
-  // Instant Control switches in Tab 2
-  $('chkStageHardwareCursor').addEventListener('change', (e) => {
-    state.hardwareCursor = e.target.checked;
+  // Instant Control switches in Tab 2 & Control Center
+  const applyHardwareCursor = (on, notify = false) => {
+    state.hardwareCursor = !!on;
+    if ($('chkStageHardwareCursor')) $('chkStageHardwareCursor').checked = state.hardwareCursor;
+    if ($('chkCcCursor')) $('chkCcCursor').checked = state.hardwareCursor;
     applyViewportStyle();
     sendCtrl({ t: 'set_stream', dm: !state.hardwareCursor });
     saveUIPrefs();
     persistClientConfig();
-    showToast(state.hardwareCursor ? '已开启本地零延迟光标' : '已切回视频内嵌远端光标');
-  });
-  $('chkStageHookHotkeys').addEventListener('change', (e) => {
-    state.hookHotkeys = e.target.checked;
+    if (notify) showToast(state.hardwareCursor ? '已开启本地零延迟光标' : '已切回视频内嵌远端光标');
+  };
+  const applyHotkeyHook = (on) => {
+    state.hookHotkeys = !!on;
     updateHotkeyBtn();
     if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     persistClientConfig();
-  });
-  $('chkStageAudio').addEventListener('change', (e) => {
-    state.muted = !e.target.checked;
+  };
+  const applyAudioEnabled = (on) => {
+    state.muted = !on;
     updateAudioBtn();
     sendCtrl({ t: 'set_stream', aud: !state.muted });
+  };
+
+  $('chkStageHardwareCursor').addEventListener('change', (e) => applyHardwareCursor(e.target.checked, true));
+  $('chkCcCursor')?.addEventListener('change', (e) => applyHardwareCursor(e.target.checked, false));
+  $('chkStageHookHotkeys').addEventListener('change', (e) => applyHotkeyHook(e.target.checked));
+  $('chkCcHotkey')?.addEventListener('change', (e) => applyHotkeyHook(e.target.checked));
+  $('chkStageAudio').addEventListener('change', (e) => applyAudioEnabled(e.target.checked));
+  $('chkCcAudio')?.addEventListener('change', (e) => applyAudioEnabled(e.target.checked));
+
+  // Control Center instant profile / fps / bitrate selectors
+  document.querySelectorAll('#ccProfileSeg button').forEach(btn => {
+    btn.addEventListener('click', () => applyProfileQuick(btn.dataset.val));
+  });
+  $('ccFps')?.addEventListener('change', () => {
+    state.fps = Number($('ccFps').value);
+    if ($('selFps')) $('selFps').value = String(state.fps);
+    updateProfileBtn();
+    sendCtrl({ t: 'set_stream', fps: state.fps });
+    persistClientConfig();
+  });
+  $('ccBitrate')?.addEventListener('change', () => {
+    state.bitrateKbps = Number($('ccBitrate').value);
+    if ($('selBitrate')) $('selBitrate').value = String(state.bitrateKbps);
+    setUserStreamTarget(state.profile, state.bitrateKbps);
+    resetAbrCooldown(20000);
+    updateProfileBtn();
+    sendCtrl({ t: 'set_stream', br: state.bitrateKbps });
+    persistClientConfig();
   });
 
   // Floating Stats Widget customization (Tab 3)
@@ -2142,10 +2873,12 @@ function bindCustomizationUI() {
     });
   });
 
-  // Stats overlay inline quick action buttons
+  // Stats overlay inline quick action buttons (cycle minimal -> pill -> card)
   $('btnStatsMode')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    uiPrefs.statsStyle = uiPrefs.statsStyle === 'card' ? 'pill' : 'card';
+    const order = ['minimal', 'pill', 'card'];
+    const idx = order.indexOf(uiPrefs.statsStyle);
+    uiPrefs.statsStyle = order[(idx + 1) % order.length];
     applyUIPrefs();
     saveUIPrefs();
   });
@@ -2162,18 +2895,13 @@ function bindCustomizationUI() {
     setStatsOverlayVisible(false);
   });
 
-  // HUD mode, opacity, global theme & accent color
+  // Fullscreen titlebar mode, global theme & accent color
   document.querySelectorAll('#segHudMode button').forEach(btn => {
     btn.addEventListener('click', () => {
-      uiPrefs.hudMode = btn.dataset.val;
+      uiPrefs.hudMode = btn.dataset.val === 'top-pin' ? 'top-pin' : 'top-auto';
       applyUIPrefs();
       saveUIPrefs();
     });
-  });
-  $('rngHudOpacity').addEventListener('input', (e) => {
-    uiPrefs.hudOpacity = Number(e.target.value);
-    applyUIPrefs();
-    saveUIPrefs();
   });
   document.querySelectorAll('#segTheme button').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -2219,7 +2947,7 @@ function persistClientConfig() {
 async function init() {
   applyUIPrefs();
   bindStageInput();
-  bindDynamicIslandHud();
+  bindUnifiedTitlebar();
   initDraggableStatsWidget();
   bindCustomizationUI();
   detectLocalBrowserDecoder();
@@ -2285,31 +3013,9 @@ async function init() {
       openHud();
     }
   });
-  $('btnProfileToggle').addEventListener('click', () => {
-    const order = ['office', 'remote', 'game'];
-    const nextIdx = (order.indexOf(state.profile) + 1) % order.length;
-    state.profile = order[nextIdx];
-    const patch = { t: 'set_stream', pr: state.profile };
-    if (state.profile === 'remote' && state.bitrateKbps > 12000) {
-      state.bitrateKbps = 8000;
-      patch.br = 8000;
-    } else if (state.profile === 'office' && state.bitrateKbps < 16000 && !classifyRemoteAddrJS(state.hostAddr).remote) {
-      state.bitrateKbps = 25000;
-      patch.br = 25000;
-    }
-    resetAbrCooldown(15000);
-    updateProfileBtn();
-    sendCtrl(patch);
-    const tips = {
-      office: '已切换：办公省电模式（静止零占用）',
-      remote: '已切换：跨网省流模式（低带宽防卡顿）',
-      game: '已切换：游戏极速模式（稳定高帧）',
-    };
-    showToast(tips[state.profile] || '已切换画面模式');
-  });
   $('btnGameMode').addEventListener('click', () => {
     if (state.viewOnly) {
-      showToast('当前为仅观看模式，请先切换为操控中');
+      showToast('当前为仅观看模式，请先关闭仅观看');
       return;
     }
     setGameMode(!state.gameMode);
@@ -2325,7 +3031,7 @@ async function init() {
     if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
     updateViewOnlyBtn();
     updateWindowTitle();
-    showToast(state.viewOnly ? '已切换：仅观看模式（防误触键鼠）' : '已切换：完全操控模式');
+    showToast(state.viewOnly ? '已开启仅观看模式（防误触键鼠）' : '已恢复完全操控');
   });
   $('btnPrivacyScreen').addEventListener('click', () => {
     if (state.viewOnly) {
@@ -2334,13 +3040,7 @@ async function init() {
     }
     const next = !state.privacyScreen;
     sendCtrl({ t: 'privacy_screen', priv: next });
-    showToast(next ? '正在开启被控端隐私屏（黑屏防窥）...' : '正在恢复被控端屏幕显示...');
-  });
-  $('btnHotkeyHook').addEventListener('click', () => {
-    state.hookHotkeys = !state.hookHotkeys;
-    updateHotkeyBtn();
-    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
-    showToast(state.hookHotkeys ? '已开启系统热键发往被控端' : '已关闭系统热键拦截');
+    showToast(next ? '正在开启被控端隐私屏...' : '正在恢复被控端屏幕显示...');
   });
   $('btnQuickText').addEventListener('click', () => {
     if ($('quickTextBar').classList.contains('hidden')) openQuickText();
@@ -2351,7 +3051,10 @@ async function init() {
     if (e.key === 'Enter') { e.preventDefault(); sendQuickText(); }
     if (e.key === 'Escape') { e.preventDefault(); closeQuickText(); }
   });
-  $('btnScreenshot').addEventListener('click', captureScreenshotToClipboard);
+  $('btnScreenshot').addEventListener('click', () => {
+    closePopovers();
+    captureScreenshotToClipboard();
+  });
   $('btnStats').addEventListener('click', toggleStatsOverlay);
   $('btnAudio').addEventListener('click', () => {
     state.muted = !state.muted;
@@ -2359,13 +3062,8 @@ async function init() {
     sendCtrl({ t: 'set_stream', aud: !state.muted });
   });
   $('btnFullscreen').addEventListener('click', () => {
+    closePopovers();
     toggleFullscreenUI();
-  });
-  $('btnPinHud').addEventListener('click', () => {
-    uiPrefs.hudMode = state.hudPinned ? 'top-auto' : 'top-pin';
-    applyUIPrefs();
-    saveUIPrefs();
-    showToast(state.hudPinned ? '已固定控制栏常驻显示' : '已恢复悬停自动收起');
   });
   $('btnCancelReconnect')?.addEventListener('click', () => {
     if (state.fromHub && window.clientCloseWindow) {
@@ -2407,18 +3105,6 @@ async function init() {
     disconnect(true);
   });
 
-  $('btnCombos').addEventListener('click', () => {
-    if (state.viewOnly) {
-      showToast('当前为仅观看模式，已禁止发送组合键');
-      return;
-    }
-    const open = $('comboModal').classList.contains('hidden');
-    closePopovers();
-    if (open) {
-      $('comboModal').classList.remove('hidden');
-      openHud();
-    }
-  });
   document.querySelectorAll('.combo-item').forEach(btn => {
     btn.addEventListener('click', () => {
       if (state.viewOnly) {
@@ -2449,8 +3135,10 @@ async function init() {
     state.fitMode = $('selFitMode').value;
     state.captureMode = $('selCaptureMode').value;
     applyViewportStyle();
+    setUserStreamTarget(state.profile, state.bitrateKbps);
     resetAbrCooldown(20000);
     updateProfileBtn();
+    updateDynamicJitterBuffer(state.lastJitterMs || 0, state.lastLossPct || 0, state.rttMs || 0, true);
     sendCtrl({
       t: 'set_stream',
       pr: state.profile,
@@ -2520,13 +3208,17 @@ async function init() {
 
   try {
     const boot = await window.clientGetBootstrap();
+    if (boot) {
+      if (boot.version && $('verPill')) $('verPill').textContent = `v${boot.version}`;
+      applyWindowState(!!boot.maximized, !!boot.fullscreen);
+    }
     if (boot && boot.prefs) {
       const p = boot.prefs;
       if (['dark', 'light', 'oled', 'bebop'].includes(p.theme)) uiPrefs.theme = p.theme;
       if (p.accent) uiPrefs.accent = p.accent;
+      if (['minimal', 'pill', 'card'].includes(p.stats_style)) uiPrefs.statsStyle = p.stats_style;
       if (typeof p.hud_auto_hide === 'boolean') {
-        if (!p.hud_auto_hide) uiPrefs.hudMode = 'top-pin';
-        else if (uiPrefs.hudMode === 'top-pin') uiPrefs.hudMode = 'top-auto';
+        uiPrefs.hudMode = p.hud_auto_hide ? 'top-auto' : 'top-pin';
       }
       if (typeof p.show_stats === 'boolean') {
         setStatsOverlayVisible(p.show_stats, false);

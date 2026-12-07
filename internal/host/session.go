@@ -27,9 +27,13 @@ import (
 const (
 	binOpMouseAbs = 0x01 // [0x01, ux_u16_be, uy_u16_be] -> 5 bytes
 	binOpMouseRel = 0x02 // [0x02, dx_i16_be, dy_i16_be] -> 5 bytes
+	binOpPing     = 0x03 // [0x03, ts_f64_be] -> 9 bytes unordered RTT probe (no SCTP HOL blocking)
 
 	playoutDelayExtURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 )
+
+// Static 3-byte RFC 5285 playout-delay payload (min=0ms, max=0ms) to avoid per-packet slice allocs.
+var zeroPlayoutDelayPayload = []byte{0x00, 0x00, 0x00}
 
 // rtpNormalizer guarantees strictly monotonic RTP SequenceNumbers and continuous
 // wall-clock-bridged Timestamps across FFmpeg restarts, monitor switches, profile toggles,
@@ -63,6 +67,14 @@ func (n *rtpNormalizer) ResetStream() {
 
 func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
 	p := in.Clone()
+	n.NormalizeInPlace(p)
+	return p
+}
+
+// NormalizeInPlace rewrites SequenceNumber and Timestamp directly on p with zero heap
+// allocations. Safe whenever the caller owns p exclusively and downstream WriteRTP consumes
+// p synchronously (verified for pion/webrtc TrackLocalStaticRTP + NACK ResponderInterceptor).
+func (n *rtpNormalizer) NormalizeInPlace(p *rtp.Packet) {
 	now := time.Now()
 
 	n.mu.Lock()
@@ -80,7 +92,7 @@ func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
 		n.srcBaseTS = p.Timestamp
 		n.prevSrcTS = p.Timestamp
 		p.SequenceNumber = n.outSeq
-		return p
+		return
 	}
 
 	minStep := max(n.clockRate/120, 1) // ~8.3ms minimum step between distinct streams/frames
@@ -104,7 +116,7 @@ func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
 		n.outSeq++
 		p.SequenceNumber = n.outSeq
 		p.Timestamp = n.curFrameOutTS
-		return p
+		return
 	}
 
 	if p.Timestamp == n.prevSrcTS {
@@ -113,7 +125,7 @@ func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
 		p.SequenceNumber = n.outSeq
 		p.Timestamp = n.curFrameOutTS
 		n.lastEmitAt = now
-		return p
+		return
 	}
 
 	// New frame from the same upstream FFmpeg process
@@ -133,7 +145,6 @@ func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
 	n.outSeq++
 	p.SequenceNumber = n.outSeq
 	p.Timestamp = outTS
-	return p
 }
 
 // NormalizeReplayFrame clones a complete cached keyframe (single frame's RTP packets)
@@ -193,7 +204,10 @@ type Session struct {
 	audioTrk           *webrtc.TrackLocalStaticRTP
 	videoNorm          *rtpNormalizer
 	audioNorm          *rtpNormalizer
+	videoPacer         *rtpBurstPacer
+	releaseHiResTimer  func()
 	playoutDelayExtID  uint8
+	playoutDelayExts   []rtp.Extension // pre-built immutable 1-element slice for 0-alloc RTP hot path
 	injector           *winapi.InputInjector
 
 	mu                 sync.Mutex
@@ -302,6 +316,10 @@ func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
 	se := webrtc.SettingEngine{}
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	se.SetSTUNGatherTimeout(450 * time.Millisecond)
+	se.SetHostAcceptanceMinWait(0)
+	se.SetSrflxAcceptanceMinWait(50 * time.Millisecond)
+	se.SetSRTPReplayProtectionWindow(2048)
 	if udpMux != nil {
 		se.SetICEUDPMux(udpMux)
 	}
@@ -429,7 +447,12 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		return nil, protocol.SignalOfferResponse{}, err
 	}
 
-	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	remoteSignal := isRemoteSignalAddr(remoteAddr)
+	rtcCfg := webrtc.Configuration{}
+	if remoteSignal {
+		rtcCfg.ICEServers = []webrtc.ICEServer{{URLs: defaultRemoteSTUNServers}}
+	}
+	pc, err := api.NewPeerConnection(rtcCfg)
 	if err != nil {
 		return nil, protocol.SignalOfferResponse{}, err
 	}
@@ -478,9 +501,11 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		pc:          pc,
 		videoTrk:    videoTrack,
 		audioTrk:    audioTrack,
-		videoNorm:   newRTPNormalizer(90000),
-		audioNorm:   newRTPNormalizer(48000),
-		injector:    winapi.NewInputInjector(),
+		videoNorm:         newRTPNormalizer(90000),
+		audioNorm:         newRTPNormalizer(48000),
+		videoPacer:        newRTPBurstPacer(cfg.BitrateKbps, cfg.FPS),
+		releaseHiResTimer: winapi.AcquireHighResTimer(),
+		injector:          winapi.NewInputInjector(),
 		ctx:         ctx,
 		cancel:      cancel,
 		cfg:         cfg,
@@ -514,7 +539,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		}
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			if !msg.IsString {
-				sess.handleBinaryInput(msg.Data)
+				sess.handleBinaryInput(dc, msg.Data)
 				return
 			}
 			sess.handleDataMessage(msg.Data)
@@ -546,7 +571,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  req.SDP,
+		SDP:  deprioritizeOverlayCandidatesSDP(req.SDP),
 	}
 	if err := pc.SetRemoteDescription(offer); err != nil {
 		sess.Close()
@@ -564,15 +589,23 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		sess.Close()
 		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("SetLocalDescription: %w", err)
 	}
+	gatherCap := 650 * time.Millisecond
+	if !remoteSignal {
+		gatherCap = 450 * time.Millisecond
+	}
 	select {
 	case <-gatherDone:
-	case <-time.After(1200 * time.Millisecond):
+	case <-time.After(gatherCap):
 	}
 
 	// Look up negotiated RTP header extension ID for playout-delay (min=0ms, max=0ms)
 	for _, ext := range videoSender.GetParameters().HeaderExtensions {
 		if ext.URI == playoutDelayExtURI && ext.ID > 0 && ext.ID <= 14 {
 			sess.playoutDelayExtID = uint8(ext.ID)
+			var tmpl rtp.Header
+			if tmpl.SetExtension(uint8(ext.ID), zeroPlayoutDelayPayload) == nil {
+				sess.playoutDelayExts = tmpl.Extensions
+			}
 			break
 		}
 	}
@@ -581,7 +614,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	localDesc := pc.LocalDescription()
 	resp := protocol.SignalOfferResponse{
 		SessionID: sess.ID,
-		SDP:       localDesc.SDP,
+		SDP:       deprioritizeOverlayCandidatesSDP(localDesc.SDP),
 		Type:      localDesc.Type.String(),
 		HostMAC:   mac,
 		Caps:      caps.ToProtocol(),
@@ -607,8 +640,14 @@ func (s *Session) writeVideoRTP(pkt *rtp.Packet) {
 			pkt.ExtensionProfile = 0xBEDE // RFC 5285 1-byte header extension
 		}
 		// 3 zero bytes = min_playout_delay=0ms, max_playout_delay=0ms -> Chromium 0ms interactive render!
-		_ = pkt.SetExtension(s.playoutDelayExtID, []byte{0x00, 0x00, 0x00})
+		// Fast path: FFmpeg raw RTP packets have no prior extensions -> reuse pre-built slice (0 allocs).
+		if len(pkt.Extensions) == 0 && len(s.playoutDelayExts) == 1 {
+			pkt.Extensions = s.playoutDelayExts
+		} else {
+			_ = pkt.SetExtension(s.playoutDelayExtID, zeroPlayoutDelayPayload)
+		}
 	}
+	s.videoPacer.Pace(pkt.Timestamp, len(pkt.Payload)+16)
 	_ = s.videoTrk.WriteRTP(pkt)
 }
 
@@ -718,6 +757,7 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 	s.initFrameDone = false
 	s.lastRestartAt = time.Now()
 	s.videoNorm.ResetStream()
+	s.videoPacer.Configure(cfg.BitrateKbps, cfg.FPS)
 
 	s.display = disp
 	// Preserve live cfg.Audio so set_stream audio toggles aren't overwritten by a stale snapshot
@@ -781,14 +821,14 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 		}
 		s.mu.Unlock()
 
-		norm := s.videoNorm.Normalize(pkt)
-		s.writeVideoRTP(norm)
+		s.videoNorm.NormalizeInPlace(pkt)
+		s.writeVideoRTP(pkt)
 
 		if scheduleStaticReplay {
 			// Safety net for static Office desktops (dup_frames=0): if the desktop doesn't change
-			// within 400ms after initial frame #1, replay frame #1 once so Chromium's newly-bound
-			// decoder is 100% guaranteed to paint the screen immediately!
-			time.AfterFunc(400*time.Millisecond, func() {
+			// within 180ms after initial frame #1, replay frame #1 once so Chromium's newly-bound
+			// decoder is guaranteed to paint the screen quickly!
+			time.AfterFunc(180*time.Millisecond, func() {
 				s.replayInitialFrame(myGen)
 			})
 		}
@@ -838,8 +878,8 @@ func (s *Session) setAudio(enable bool) {
 	if want && !already {
 		s.audioNorm.ResetStream()
 		err := s.server.audio.Subscribe(s.ID, func(pkt *rtp.Packet) {
-			norm := s.audioNorm.Normalize(pkt)
-			_ = s.audioTrk.WriteRTP(norm)
+			s.audioNorm.NormalizeInPlace(pkt)
+			_ = s.audioTrk.WriteRTP(pkt)
 		})
 		s.mu.Lock()
 		if s.closed {
@@ -871,8 +911,18 @@ func (s *Session) setAudio(enable bool) {
 	}
 }
 
-// handleBinaryInput handles zero-JSON 5-byte binary mouse packets for 1000Hz gaming mice.
-func (s *Session) handleBinaryInput(data []byte) {
+// handleBinaryInput handles zero-JSON binary packets on the unordered input-fast channel:
+// 5-byte mouse deltas/coords (1000Hz gaming mice) and 9-byte unordered RTT ping echoes.
+func (s *Session) handleBinaryInput(dc *webrtc.DataChannel, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	if data[0] == binOpPing && len(data) == 9 {
+		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
+			_ = dc.Send(data)
+		}
+		return
+	}
 	if len(data) < 5 || !s.server.cfgStore.Get().AllowControl {
 		return
 	}
@@ -881,9 +931,9 @@ func (s *Session) handleBinaryInput(data []byte) {
 		ux := binary.BigEndian.Uint16(data[1:3])
 		uy := binary.BigEndian.Uint16(data[3:5])
 		s.mu.Lock()
-		disp := s.display
+		geom := protocol.DisplayInfo{X: s.display.X, Y: s.display.Y, Width: s.display.Width, Height: s.display.Height}
 		s.mu.Unlock()
-		s.injector.MoveMouseAbsolute(disp, float64(ux)/65535.0, float64(uy)/65535.0)
+		s.injector.MoveMouseAbsolute(geom, float64(ux)/65535.0, float64(uy)/65535.0)
 	case binOpMouseRel:
 		dx := int32(int16(binary.BigEndian.Uint16(data[1:3])))
 		dy := int32(int16(binary.BigEndian.Uint16(data[3:5])))
@@ -1109,8 +1159,13 @@ func (s *Session) Close() {
 	s.initFramePkts = nil
 	audioSubbed := s.audioSubbed
 	s.audioSubbed = false
+	relTimer := s.releaseHiResTimer
+	s.releaseHiResTimer = nil
 	s.mu.Unlock()
 
+	if relTimer != nil {
+		relTimer()
+	}
 	s.injector.ReleaseAll()
 	if pipe != nil {
 		pipe.Stop()

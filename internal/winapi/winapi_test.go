@@ -353,3 +353,42 @@ func TestComputeWindowBoundsDPIAndClamp(t *testing.T) {
 		t.Fatalf("small screen clamp violated: got (%d,%d) min=(%d,%d) max=(%d,%d)", w, h, minW, minH, maxW, maxH)
 	}
 }
+
+func TestFramelessChromeHelpers(t *testing.T) {
+	if got := computeFramelessTop(100, false, 8); got != 100 {
+		t.Fatalf("restored top mismatch: got %d want 100", got)
+	}
+	if got := computeFramelessTop(-8, true, 8); got != 0 {
+		t.Fatalf("maximized top mismatch: got %d want 0", got)
+	}
+
+	// Negative coordinates on a monitor positioned left/above primary must preserve signed 16-bit halves.
+	lp := packScreenPointLParam(-320, -12)
+	gotX := int32(int16(lp & 0xFFFF))
+	gotY := int32(int16((lp >> 16) & 0xFFFF))
+	if gotX != -320 || gotY != -12 {
+		t.Fatalf("packScreenPointLParam mismatch: got (%d,%d) want (-320,-12)", gotX, gotY)
+	}
+
+	cases := map[string]uintptr{
+		"top":          htTop,
+		"top-left":     htTopLeft,
+		"top-right":    htTopRight,
+		"left":         htLeft,
+		"right":        htRight,
+		"bottom":       htBottom,
+		"bottom-left":  htBottomLeft,
+		"bottom-right": htBottomRight,
+		"unknown":      0,
+	}
+	for edge, want := range cases {
+		if got := resizeHitTestFromEdge(edge); got != want {
+			t.Fatalf("resizeHitTestFromEdge(%q) = %d, want %d", edge, got, want)
+		}
+	}
+
+	var nilFS *FullscreenController
+	if nilFS.IsFullscreen() {
+		t.Fatal("nil FullscreenController must report false")
+	}
+}

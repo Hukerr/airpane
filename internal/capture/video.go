@@ -85,8 +85,10 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		drawMouse = "1"
 	}
 	br := fmt.Sprintf("%dk", brKbps)
-	// Tight 2-3 frame VBV buffer (~50ms) for HW encoders; safer 250ms buffer for x264 so IDR never VBV-underflows!
+	// Tight ~50ms VBV buffer for NVENC, ~62ms for QSV/AMF (reduces IDR bursts on Wi-Fi/NAT routers);
+	// safer 250ms buffer for CPU libx264 so IDR never VBV-underflows!
 	hwBufSize := fmt.Sprintf("%dk", max(brKbps/20, 1000))
+	midHWBufSize := fmt.Sprintf("%dk", max(brKbps/16, 1200))
 	swBufSize := fmt.Sprintf("%dk", max(brKbps/4, 3000))
 	gop := strconv.Itoa(fps)
 	if isRemote {
@@ -121,7 +123,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-surfaces", "4",
 			"-profile:v", profile,
 			"-bf", "0",
-			"-spatial-aq", "1",
 			"-g", gop,
 			"-forced-idr", "1",
 			"-colorspace", "bt709",
@@ -137,6 +138,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 				aqStr = "8"
 			}
 			args = append(args,
+				"-spatial-aq", "1",
 				"-rc", "vbr",
 				"-cq", cq,
 				"-b:v", "0",
@@ -146,6 +148,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			)
 		} else {
 			args = append(args,
+				"-spatial-aq", "0",
 				"-rc", "cbr",
 				"-b:v", br,
 				"-maxrate", br,
@@ -172,6 +175,8 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-scenario", scenario,
 			"-async_depth", "1",
 			"-low_delay_brc", "1",
+			"-mbbrc", "0",
+			"-extbrc", "0",
 			"-bf", "0",
 			"-refs", "1",
 			"-profile:v", profile,
@@ -190,9 +195,9 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			if isRemote {
 				q = "25"
 			}
-			args = append(args, "-global_quality", q, "-maxrate", br, "-bufsize", swBufSize)
+			args = append(args, "-global_quality", q, "-maxrate", br, "-bufsize", midHWBufSize)
 		} else {
-			args = append(args, "-b:v", br, "-maxrate", br, "-bufsize", swBufSize)
+			args = append(args, "-b:v", br, "-maxrate", br, "-bufsize", midHWBufSize)
 		}
 		return args
 	}
@@ -210,7 +215,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-g", gop,
 			"-b:v", br,
 			"-maxrate", br,
-			"-bufsize", swBufSize,
+			"-bufsize", midHWBufSize,
 			"-colorspace", "bt709",
 			"-color_primaries", "bt709",
 			"-color_trc", "bt709",
@@ -328,9 +333,14 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 
 	scaleBT709 := ",scale=out_color_matrix=bt709"
 	hasDownscale := p.Config.MaxHeight > 0 && p.Display.Height > p.Config.MaxHeight
+	scaledW, scaledH := 0, 0
 	if hasDownscale {
 		mh := p.Config.MaxHeight - (p.Config.MaxHeight % 2)
-		scaleBT709 = fmt.Sprintf(",scale=-2:%d:flags=fast_bilinear:out_color_matrix=bt709", mh)
+		scaledH = max(mh, 2)
+		if p.Display.Height > 0 && p.Display.Width > 0 {
+			scaledW = max(((p.Display.Width*scaledH)/p.Display.Height)&^1, 2)
+		}
+		scaleBT709 = fmt.Sprintf(",scale=-2:%d:flags=fast_bilinear:out_color_matrix=bt709", scaledH)
 	}
 
 	// Office mode uses dup_frames=0 + passthrough -> ZERO frames captured/encoded on static screens!
@@ -350,12 +360,18 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 
 	// Candidate 1: DXGI Desktop Duplication (ddagrab) on the exact GPU owning this monitor
 	if len(encArgsCPU) > 0 && caps.HasDDAGrab && p.Config.CaptureMode != "gdigrab" && p.Display.AdapterIdx >= 0 && p.Display.OutputIdx >= 0 {
-		isNvidiaAdapter := strings.Contains(strings.ToLower(p.Display.AdapterName), "nvidia")
+		lowAdapter := strings.ToLower(p.Display.AdapterName)
+		isNvidiaAdapter := strings.Contains(lowAdapter, "nvidia")
+		isIntelAdapter := strings.Contains(lowAdapter, "intel")
 
-		// Fast zero-copy path: NVIDIA monitor + NVENC + native res -> 100% VRAM D3D11 zero-copy!
-		if encBackend == "nvenc" && len(encArgsZeroCopy) > 0 && isNvidiaAdapter && !hasDownscale {
-			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s[out]",
-				p.Display.OutputIdx, ddaRate, drawMouse, dupFlag)
+		// Fast zero-copy path A: NVIDIA monitor + NVENC (native OR GPU scale_d3d11 downscale -> 100% VRAM!)
+		if encBackend == "nvenc" && len(encArgsZeroCopy) > 0 && isNvidiaAdapter && (!hasDownscale || (caps.HasScaleD3D11 && scaledW > 0 && scaledH > 0)) {
+			scaleFilter := ""
+			if hasDownscale {
+				scaleFilter = fmt.Sprintf(",scale_d3d11=width=%d:height=%d:format=nv12", scaledW, scaledH)
+			}
+			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s%s[out]",
+				p.Display.OutputIdx, ddaRate, drawMouse, dupFlag, scaleFilter)
 			args := []string{
 				"-hide_banner", "-loglevel", "warning",
 				"-fflags", "nobuffer", "-flags", "low_delay",
@@ -373,6 +389,38 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			}
 			list = append(list, captureCandidate{
 				label: fmt.Sprintf("%s · %s · %s", modeTag, grabTag, encName),
+				args:  args,
+			})
+		}
+
+		// Fast zero-copy path B: Intel monitor + QSV via D3D11->QSV hwmap + vpp_qsv (async_depth=1).
+		// Eliminates 500MB/s GPU->CPU BGRA hwdownload + CPU swscale (~1.9x faster on Intel UHD QSV);
+		// falls back automatically to the CPU hwdownload candidate right below if a driver rejects hwmap.
+		if encBackend == "qsv" && isIntelAdapter && caps.HasVPPQSV {
+			vppArgs := "format=nv12:out_color_matrix=bt709:async_depth=1"
+			if hasDownscale && scaledW > 0 && scaledH > 0 {
+				vppArgs = fmt.Sprintf("w=%d:h=%d:%s", scaledW, scaledH, vppArgs)
+			}
+			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s,hwmap=derive_device=qsv:extra_hw_frames=16,format=qsv,vpp_qsv=%s[out]",
+				p.Display.OutputIdx, ddaRate, drawMouse, dupFlag, vppArgs)
+			args := []string{
+				"-hide_banner", "-loglevel", "warning",
+				"-fflags", "nobuffer", "-flags", "low_delay",
+				"-init_hw_device", fmt.Sprintf("d3d11va=dx:%d", p.Display.AdapterIdx),
+				"-init_hw_device", "qsv=qs@dx",
+				"-filter_hw_device", "dx",
+				"-filter_complex", fc,
+				"-map", "[out]",
+			}
+			args = append(args, fpsModeArgs...)
+			args = append(args, encArgsCPU...)
+			args = append(args, rtpOutArgs...)
+			grabTag := "DXGI 零拷贝"
+			if isOffice {
+				grabTag = "DXGI 按需零拷贝"
+			}
+			list = append(list, captureCandidate{
+				label: fmt.Sprintf("%s · %s(Intel) · %s", modeTag, grabTag, encName),
 				args:  args,
 			})
 		}
@@ -411,6 +459,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		gdiArgs := []string{
 			"-hide_banner", "-loglevel", "warning",
 			"-fflags", "nobuffer", "-flags", "low_delay",
+			"-probesize", "32", "-analyzeduration", "0",
 			"-f", "gdigrab",
 			"-framerate", strconv.Itoa(fps),
 			"-draw_mouse", drawMouse,
@@ -440,6 +489,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		mfGdi := []string{
 			"-hide_banner", "-loglevel", "warning",
 			"-fflags", "nobuffer", "-flags", "low_delay",
+			"-probesize", "32", "-analyzeduration", "0",
 			"-f", "gdigrab",
 			"-framerate", strconv.Itoa(fps),
 			"-draw_mouse", drawMouse,
@@ -482,6 +532,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		swArgs := []string{
 			"-hide_banner", "-loglevel", "warning",
 			"-fflags", "nobuffer", "-flags", "low_delay",
+			"-probesize", "32", "-analyzeduration", "0",
 			"-f", "gdigrab",
 			"-framerate", strconv.Itoa(fps),
 			"-draw_mouse", drawMouse,
@@ -605,7 +656,7 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 	defer runCancel()
 
 	cmd := exec.CommandContext(runCtx, ffmpegPath, cand.args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow | aboveNormalPriorityClass}
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -668,6 +719,8 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 
 	emittedFirst := false
 	buf := make([]byte, 2048)
+	var pkt rtp.Packet
+	nextDeadlineRefresh := time.Time{}
 
 	for {
 		select {
@@ -677,8 +730,12 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 			goto doneRead
 		default:
 		}
-		// Bounded 250ms read deadline guarantees the loop can never wedge forever under any race
-		_ = udpConn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		// Refresh read deadline at most every ~100ms (instead of every single RTP packet) to cut
+		// netpoller timer-heap churn from ~5,000/s down to ~10/s while keeping reads bounded.
+		if now := time.Now(); now.After(nextDeadlineRefresh) {
+			_ = udpConn.SetReadDeadline(now.Add(280 * time.Millisecond))
+			nextDeadlineRefresh = now.Add(100 * time.Millisecond)
+		}
 		n, err := udpConn.Read(buf)
 		if err != nil {
 			select {
@@ -688,13 +745,14 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 				goto doneRead
 			default:
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					nextDeadlineRefresh = time.Time{}
 					continue
 				}
 				goto doneRead
 			}
 		}
 
-		var pkt rtp.Packet
+		pkt = rtp.Packet{}
 		if err := pkt.Unmarshal(buf[:n]); err != nil {
 			continue
 		}
