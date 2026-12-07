@@ -255,6 +255,12 @@ func TestBuildCoreCommandHidesSecretsFromArgs(t *testing.T) {
 	if !strings.Contains(joinedArgs, "--default-protocol udp") {
 		t.Fatalf("expected --default-protocol udp to avoid UDP-over-TCP bufferbloat, got: %s", joinedArgs)
 	}
+
+	// Default config for fresh installs must auto-reconnect once paired so users never toggle it manually.
+	freshCfg := LoadConfig(filepath.Join(t.TempDir(), "missing_mesh.json"))
+	if !freshCfg.AutoStart {
+		t.Fatalf("expected fresh mesh config to default AutoStart=true, got %+v", freshCfg)
+	}
 }
 
 func TestMatchWindowsAssetAndDownloadSHA256Verification(t *testing.T) {

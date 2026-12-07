@@ -1831,3 +1831,278 @@ html[data-theme="light"] .dev-item.active {
   .set-row { flex-wrap: wrap; gap: 10px; padding: 11px 14px; }
   .form-row { grid-template-columns: 96px minmax(0, 1fr); }
 }
+
+
+/* =====================================================================
+ * Minimalist Layout Refinement (UU-style calm sidebar, stage & 4-tab settings)
+ * Uses existing theme tokens so dark / light / oled / bebop stay cohesive.
+ * ===================================================================== */
+.sb-section-gap {
+  margin-top: 16px;
+}
+.sb-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Single-line airy device rows */
+.dev-item.dev-item-clean {
+  padding: 7px 10px;
+  gap: 8px;
+  border-radius: 9px;
+}
+.dev-item.dev-item-clean.active::before {
+  top: 9px;
+  bottom: 9px;
+}
+.dev-lead-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: transparent;
+}
+.dev-lead-dot.online {
+  background: var(--green);
+}
+.dev-lead-dot.controlling {
+  background: var(--accent);
+}
+.dev-lead-dot.warn {
+  background: var(--amber);
+}
+.dev-item.dev-item-clean .dev-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: none;
+}
+.dev-item.dev-item-clean.is-offline .dev-item-name {
+  color: var(--text-2);
+}
+.dev-disp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  flex-shrink: 0;
+}
+
+/* Calm header: status pill before hostname, no noisy subtitle */
+.dev-header.compact {
+  align-items: center;
+  margin-bottom: 14px;
+}
+.dev-header.compact .dev-title-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.dev-header.compact h1 {
+  font-size: 20px;
+  font-weight: 680;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Active remote-control / 1-click reconnect status strip */
+.ctrl-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--text);
+}
+.ctrl-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--accent);
+}
+.ctrl-strip-title {
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.ctrl-strip-tag {
+  font-size: 11px;
+  font-weight: 640;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.ctrl-strip-text {
+  font-size: 12.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#meshReconnectBar {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto 12px;
+}
+
+.hero-state-hint {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.86);
+  margin-bottom: 8px;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+.hero-dock.dock-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* Assist view spacing */
+.assist-foot {
+  align-items: center;
+  justify-content: space-between;
+}
+.assist-gap {
+  margin-top: 22px;
+}
+
+/* Unified 4-tab Settings header with clean underline indicator */
+.settings-head {
+  margin-bottom: 16px;
+}
+.settings-head h1 {
+  margin-bottom: 12px;
+}
+.set-tabs {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  border-bottom: 1px solid var(--hairline);
+}
+.set-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 2px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+.set-tab:hover {
+  color: var(--text);
+}
+.set-tab.active {
+  color: var(--text);
+  font-weight: 640;
+}
+.set-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.tab-dot.green { background: var(--green); }
+.tab-dot.accent { background: var(--accent); }
+
+.set-group-gap {
+  margin-top: 12px;
+}
+#viewSettings .set-row {
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
+/* Pairing section header inside Settings -> Network */
+.pair-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.pair-title-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.pair-title-line h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+.pair-sub {
+  margin: 5px 0 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+/* Device Details read-only sheet */
+.detail-kv-list {
+  margin: 12px 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.detail-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--hairline);
+}
+.detail-kv-row:last-child {
+  border-bottom: none;
+}
+.detail-k {
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.detail-v {
+  color: var(--text);
+  text-align: right;
+  word-break: break-all;
+  font-variant-numeric: tabular-nums;
+}
+.detail-v.mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}

@@ -194,7 +194,7 @@ func (m *Manager) MaybeAutoStart() {
 		return
 	}
 	// Do not ambush the user with an unexpected UAC popup on non-elevated launch.
-	m.setProgress("needs_auth", 0, 0, 0, 0, "等待管理员授权启动（开启「高权限开机常驻守护」后可免弹窗自动连）", "")
+	m.setProgress("needs_auth", 0, 0, 0, 0, "已绑定跨网设备，点击「一键连回」即可自动上线（在「设置 → 常规」开启开机自动启动后可免弹窗静默连回）", "")
 }
 
 // CancelDownload aborts an active EasyTier release download.
@@ -536,6 +536,9 @@ func (m *Manager) startInternal() error {
 	}
 	m.cfg = cfg
 	m.cfg.Enabled = true
+	if !m.cfg.AutoStartExplicit {
+		m.cfg.AutoStart = true
+	}
 	_ = SaveConfig(m.cfgPath, m.cfg)
 	m.mu.Unlock()
 
@@ -874,6 +877,7 @@ func (m *Manager) UpdateConfig(p ConfigPatch) error {
 	next := m.cfg
 	if p.AutoStart != nil {
 		next.AutoStart = *p.AutoStart
+		next.AutoStartExplicit = true
 	}
 	if p.NetworkName != nil {
 		next.NetworkName = strings.TrimSpace(*p.NetworkName)

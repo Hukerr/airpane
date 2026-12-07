@@ -90,16 +90,17 @@ func isDefaultPeerList(peers []string) bool {
 
 // Config persists the user's built-in EasyTier mesh VPN settings in %APPDATA%\AirPane\mesh.json.
 type Config struct {
-	Enabled       bool     `json:"enabled"`
-	AutoStart     bool     `json:"auto_start"`
-	NetworkName   string   `json:"network_name"`
-	NetworkSecret string   `json:"network_secret"`
-	Peers         []string `json:"peers"`
-	CustomIPv4    string   `json:"custom_ipv4,omitempty"`
-	RPCPortal     string   `json:"rpc_portal,omitempty"`
-	ListenPort    int      `json:"listen_port,omitempty"`
-	DevName       string   `json:"dev_name,omitempty"`
-	Version       string   `json:"version,omitempty"`
+	Enabled           bool     `json:"enabled"`
+	AutoStart         bool     `json:"auto_start"`
+	AutoStartExplicit bool     `json:"auto_start_explicit,omitempty"`
+	NetworkName       string   `json:"network_name"`
+	NetworkSecret     string   `json:"network_secret"`
+	Peers             []string `json:"peers"`
+	CustomIPv4        string   `json:"custom_ipv4,omitempty"`
+	RPCPortal         string   `json:"rpc_portal,omitempty"`
+	ListenPort        int      `json:"listen_port,omitempty"`
+	DevName           string   `json:"dev_name,omitempty"`
+	Version           string   `json:"version,omitempty"`
 }
 
 // runtimeSpec is written to <installDir>/runtime.json (0600) for the elevated supervisor helper.
@@ -534,11 +535,11 @@ func LoadConfig(path string) Config {
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return NormalizeConfig(Config{})
+		return NormalizeConfig(Config{AutoStart: true})
 	}
 	var cfg Config
 	if json.Unmarshal(b, &cfg) != nil {
-		return NormalizeConfig(Config{})
+		return NormalizeConfig(Config{AutoStart: true})
 	}
 	return NormalizeConfig(cfg)
 }
