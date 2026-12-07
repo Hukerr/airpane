@@ -1333,7 +1333,24 @@ html[data-theme="light"] .dev-item.active {
   margin-top: 8px;
   font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
   font-size: 11px;
-  max-height: 92px;
+  max-height: 96px;
+  word-break: break-word;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.mesh-log::-webkit-scrollbar,
+.upd-notes::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.mesh-log::-webkit-scrollbar-thumb,
+.upd-notes::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+.mesh-log::-webkit-scrollbar-track,
+.upd-notes::-webkit-scrollbar-track {
+  background: transparent;
 }
 .mesh-code-line {
   margin-top: 7px;

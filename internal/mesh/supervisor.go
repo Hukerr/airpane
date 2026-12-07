@@ -92,13 +92,99 @@ func validateRuntimeSpec(spec runtimeSpec) (runtimeSpec, error) {
 	if !isValidLoopbackAddr(spec.RPCPortal) {
 		spec.RPCPortal = DefaultRPCPortal
 	}
-	if spec.ListenPort < 1024 || spec.ListenPort > 65535 {
+	if spec.ListenPort != 0 && (spec.ListenPort < 1024 || spec.ListenPort > 65535) {
 		spec.ListenPort = DefaultListenPort
 	}
 	if !devNameRe.MatchString(spec.DevName) {
 		spec.DevName = DefaultDevName
 	}
 	return spec, nil
+}
+
+func canBindTCP4(addr string) bool {
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func canBindTCPAndUDP(port int) bool {
+	if port < 1024 || port > 65535 {
+		return false
+	}
+	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return false
+	}
+	defer ln.Close()
+	pc, err := net.ListenPacket("udp4", addr)
+	if err != nil {
+		return false
+	}
+	_ = pc.Close()
+	return true
+}
+
+// pickAvailableListenPort returns preferred if both tcp4 and udp4 can bind on it,
+// otherwise transparently skips Windows Hyper-V/WSL2 excluded port ranges (WSAEACCES 10013)
+// and busy ports (WSAEADDRINUSE 10048) to select a guaranteed-bindable port.
+// Returns 0 as a last resort so easytier-core delegates ephemeral port selection to the OS.
+func pickAvailableListenPort(preferred int) int {
+	candidates := []int{preferred, DefaultListenPort, 19488, 21018, 31018, 39488, 41018, 45488}
+	seen := make(map[int]bool, len(candidates))
+	for _, p := range candidates {
+		if p < 1024 || p > 65535 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if canBindTCPAndUDP(p) {
+			return p
+		}
+	}
+	for i := 0; i < 24; i++ {
+		ln, err := net.Listen("tcp4", "0.0.0.0:0")
+		if err != nil {
+			break
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		if p >= 1024 && canBindTCPAndUDP(p) {
+			return p
+		}
+	}
+	return 0
+}
+
+// pickAvailableRPCPortal returns preferred (127.0.0.1:<port>) if bindable,
+// otherwise picks a free loopback port outside Windows excluded port ranges.
+func pickAvailableRPCPortal(preferred string) string {
+	candidates := []string{
+		strings.TrimSpace(preferred),
+		DefaultRPCPortal,
+		"127.0.0.1:15908",
+		"127.0.0.1:19588",
+		"127.0.0.1:25898",
+		"127.0.0.1:29588",
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		if !isValidLoopbackAddr(c) || seen[c] {
+			continue
+		}
+		seen[c] = true
+		if canBindTCP4(c) {
+			return c
+		}
+	}
+	if ln, err := net.Listen("tcp4", "127.0.0.1:0"); err == nil {
+		addr := ln.Addr().String()
+		_ = ln.Close()
+		return addr
+	}
+	return DefaultRPCPortal
 }
 
 // buildCoreCommand constructs the hidden easytier-core.exe process invocation.
@@ -246,6 +332,10 @@ func RunSupervisor(baseDir string, parentPID int) error {
 	spec, err = validateRuntimeSpec(spec)
 	if err != nil {
 		return writeErr(err)
+	}
+	// Re-verify bindability inside elevated helper (guards against Hyper-V/WSL2 excluded ports & race).
+	if spec.ListenPort > 0 && !canBindTCPAndUDP(spec.ListenPort) {
+		spec.ListenPort = pickAvailableListenPort(spec.ListenPort)
 	}
 
 	_ = os.Remove(stopReqPath(runDir))

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -301,5 +302,31 @@ func TestMatchWindowsAssetAndDownloadSHA256Verification(t *testing.T) {
 	}
 	if !mGood.IsInstalled() || mGood.Status(false).Version != "v2.6.4" {
 		t.Fatalf("expected clean EasyTier install v2.6.4, got %+v", mGood.Status(false))
+	}
+}
+
+func TestPickAvailablePorts(t *testing.T) {
+	// Occupy a loopback TCP port and verify pickAvailableRPCPortal skips it.
+	lnRPC, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnRPC.Close()
+	busyRPC := lnRPC.Addr().String()
+	pickedRPC := pickAvailableRPCPortal(busyRPC)
+	if pickedRPC == busyRPC || !isValidLoopbackAddr(pickedRPC) {
+		t.Fatalf("expected alternate loopback RPC portal away from %s, got %s", busyRPC, pickedRPC)
+	}
+
+	// Occupy a wildcard TCP port and verify pickAvailableListenPort skips it.
+	lnData, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnData.Close()
+	busyPort := lnData.Addr().(*net.TCPAddr).Port
+	pickedPort := pickAvailableListenPort(busyPort)
+	if pickedPort == busyPort {
+		t.Fatalf("expected alternate listen port away from busy port %d", busyPort)
 	}
 }

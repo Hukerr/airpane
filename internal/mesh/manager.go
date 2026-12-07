@@ -536,6 +536,21 @@ func (m *Manager) startInternal() error {
 	if err := os.MkdirAll(m.runDir, 0o755); err != nil {
 		return err
 	}
+
+	// Automatically skip Windows Hyper-V/WSL2 excluded port ranges (WSAEACCES 10013) or busy ports.
+	listenPort := pickAvailableListenPort(cfg.ListenPort)
+	rpcPortal := pickAvailableRPCPortal(cfg.RPCPortal)
+	if (listenPort > 0 && listenPort != cfg.ListenPort) || rpcPortal != cfg.RPCPortal {
+		m.mu.Lock()
+		if listenPort > 0 {
+			m.cfg.ListenPort = listenPort
+		}
+		m.cfg.RPCPortal = rpcPortal
+		cfg = m.cfg
+		_ = SaveConfig(m.cfgPath, m.cfg)
+		m.mu.Unlock()
+	}
+
 	hostName, _ := os.Hostname()
 	nonce := randomToken(20)
 	spec, err := validateRuntimeSpec(runtimeSpec{
@@ -544,8 +559,8 @@ func (m *Manager) startInternal() error {
 		Hostname:      hostName,
 		Peers:         cfg.Peers,
 		CustomIPv4:    cfg.CustomIPv4,
-		RPCPortal:     cfg.RPCPortal,
-		ListenPort:    cfg.ListenPort,
+		RPCPortal:     rpcPortal,
+		ListenPort:    listenPort,
 		DevName:       cfg.DevName,
 		StopNonce:     nonce,
 	})

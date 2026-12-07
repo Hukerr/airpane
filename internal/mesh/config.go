@@ -17,7 +17,7 @@ import (
 const (
 	DefaultPeerNode   = "tcp://public.easytier.top:11010"
 	DefaultRPCPortal  = "127.0.0.1:15898"
-	DefaultListenPort = 11018
+	DefaultListenPort = 29488
 	DefaultDevName    = "easytier-ap"
 
 	InviteScheme       = "airpane-mesh"
