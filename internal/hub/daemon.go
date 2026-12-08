@@ -2229,6 +2229,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		var req struct {
 			InviteCode string `json:"invite_code"`
 			Passphrase string `json:"passphrase"`
+			Server     string `json:"server"`
 			AutoStart  *bool  `json:"auto_start"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2240,12 +2241,18 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			startNow = *req.AutoStart
 		}
 		if strings.TrimSpace(req.Passphrase) != "" {
-			downloading, err := d.mesh.JoinWithPassphrase(req.Passphrase, startNow)
+			srvLabel, downloading, err := d.mesh.JoinWithPassphraseAndServer(req.Passphrase, req.Server, startNow)
 			if err != nil {
 				writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
 				return
 			}
-			writeJSON(w, map[string]any{"ok": true, "mode": "passphrase", "downloading": downloading, "status": d.mesh.Status(true)})
+			writeJSON(w, map[string]any{
+				"ok":          true,
+				"mode":        "passphrase",
+				"server":      srvLabel,
+				"downloading": downloading,
+				"status":      d.mesh.Status(true),
+			})
 			return
 		}
 		payload, downloading, err := d.mesh.JoinWithPayload(req.InviteCode, startNow)
@@ -2357,6 +2364,49 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "peers": peers, "status": d.mesh.Status(true)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/relay-guide", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req struct {
+			Server    string `json:"server"`
+			Secret    string `json:"secret"`
+			Whitelist *bool  `json:"whitelist"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		wl := true
+		if req.Whitelist != nil {
+			wl = *req.Whitelist
+		}
+		guide, err := d.mesh.BuildRelayGuide(req.Server, req.Secret, wl)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "guide": guide, "status": d.mesh.Status(false)})
+	})
+
+	mux.HandleFunc("/api/hub/mesh/probe-peer", func(w http.ResponseWriter, r *http.Request) {
+		if d.mesh == nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
+			return
+		}
+		var req struct {
+			Server string `json:"server"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		res, err := d.mesh.ProbeRelayServer(r.Context(), req.Server)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "result": res})
 	})
 
 	mux.HandleFunc("/api/hub/mesh/download", func(w http.ResponseWriter, r *http.Request) {

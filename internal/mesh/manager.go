@@ -986,35 +986,342 @@ func (m *Manager) JoinWithInvite(rawCode string, autoStartNow bool) (downloading
 
 // JoinWithPassphrase derives deterministic EasyTier network credentials from a user-chosen shared
 // passphrase (server-less "same account" pairing), saves mesh.json, and installs/starts EasyTier.
+// It also accepts "passphrase@server[:port]" to switch to a self-hosted relay in one line.
 func (m *Manager) JoinWithPassphrase(passphrase string, autoStartNow bool) (downloading bool, err error) {
-	name, secret, err := DeriveCredentialsFromPassphrase(passphrase)
+	_, dl, err := m.JoinWithPassphraseAndServer(passphrase, "", autoStartNow)
+	return dl, err
+}
+
+// JoinWithPassphraseAndServer extends JoinWithPassphrase with optional inline ("@server") or
+// explicit server override (bare IP, domain, host:port, or tcp:///udp:// URI).
+func (m *Manager) JoinWithPassphraseAndServer(passphrase, server string, autoStartNow bool) (serverLabel string, downloading bool, err error) {
+	phrase, overridePeers, serverLabel, err := ParsePassphraseInput(passphrase)
 	if err != nil {
-		return false, err
+		return "", false, err
+	}
+	if strings.TrimSpace(server) != "" {
+		explicitPeers, _ := filterRetiredPeers(CleanPeerList([]string{server}))
+		if len(explicitPeers) == 0 {
+			return "", false, fmt.Errorf("服务器地址格式无效，请填写有效的 IP 或域名（例如 203.0.113.10 或 relay.example.com:11010）")
+		}
+		overridePeers = explicitPeers
+		_, serverLabel, _ = SummarizeCustomServer(overridePeers)
+	}
+	name, secret, err := DeriveCredentialsFromPassphrase(phrase)
+	if err != nil {
+		return "", false, err
 	}
 	wasRunning := m.isProcessRunning()
 	m.mu.Lock()
-	same := m.cfg.NetworkName == name && m.cfg.NetworkSecret == secret
+	peersMatch := len(overridePeers) == 0 || equalStringSlice(m.cfg.Peers, overridePeers)
+	same := m.cfg.NetworkName == name && m.cfg.NetworkSecret == secret && peersMatch
 	if !same {
 		m.cfg.NetworkName = name
 		m.cfg.NetworkSecret = secret
-		if len(m.cfg.Peers) == 0 {
+		if len(overridePeers) > 0 {
+			m.cfg.Peers = overridePeers
+		} else if len(m.cfg.Peers) == 0 {
 			m.cfg.Peers = DefaultPeers()
 		}
 		m.cfg = NormalizeConfig(m.cfg)
 		if err := SaveConfig(m.cfgPath, m.cfg); err != nil {
 			m.mu.Unlock()
-			return false, err
+			return "", false, err
 		}
 	}
 	m.mu.Unlock()
 
 	if !autoStartNow || (same && wasRunning) {
-		return false, nil
+		return serverLabel, false, nil
 	}
 	if wasRunning {
 		_ = m.stopInternal(false)
 	}
-	return m.StartOrInstall()
+	dl, err := m.StartOrInstall()
+	return serverLabel, dl, err
+}
+
+// BuildRelayGuide ensures local mesh credentials exist (for the network whitelist) and returns
+// copy-paste deployment commands for a self-hosted EasyTier relay server.
+func (m *Manager) BuildRelayGuide(rawServer, relaySecret string, whitelistEnabled bool) (RelayDeployGuide, error) {
+	m.mu.Lock()
+	m.ensureCredentialsLocked()
+	netName := m.cfg.NetworkName
+	ver := m.cfg.Version
+	curPeers := append([]string(nil), m.cfg.Peers...)
+	m.mu.Unlock()
+
+	srv := strings.TrimSpace(rawServer)
+	if srv == "" {
+		if custom, lbl, _ := SummarizeCustomServer(curPeers); custom && !strings.Contains(lbl, " ") {
+			srv = lbl
+		}
+	}
+	return BuildRelayDeployGuide(srv, netName, ver, relaySecret, whitelistEnabled)
+}
+
+// RelayProbeItem captures the reachability check outcome for a single relay URI.
+type RelayProbeItem struct {
+	URI       string `json:"uri"`
+	Proto     string `json:"proto"`
+	OK        bool   `json:"ok"`
+	Method    string `json:"method"` // "handshake" | "tcp_dial"
+	LatencyMs string `json:"latency_ms,omitempty"`
+	LossRate  string `json:"loss_rate,omitempty"`
+	NodeName  string `json:"node_name,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// RelayProbeResult summarizes a self-hosted EasyTier relay reachability test.
+type RelayProbeResult struct {
+	ServerLabel      string           `json:"server_label"`
+	Peers            []string         `json:"peers"`
+	AnyOK            bool             `json:"any_ok"`
+	Method           string           `json:"method"` // "handshake" | "tcp_dial"
+	ProxyTUNDetected bool             `json:"proxy_tun_detected,omitempty"`
+	Items            []RelayProbeItem `json:"items"`
+}
+
+func parseRelayProbePeer(raw []byte) (ok bool, nodeName, latMs, lossRate, version string) {
+	var items []struct {
+		Hostname string `json:"hostname"`
+		Cost     string `json:"cost"`
+		LatMs    string `json:"lat_ms"`
+		LossRate string `json:"loss_rate"`
+		Version  string `json:"version"`
+	}
+	if json.Unmarshal(raw, &items) != nil {
+		return false, "", "", "", ""
+	}
+	for _, it := range items {
+		costLow := strings.ToLower(strings.TrimSpace(it.Cost))
+		if costLow == "local" {
+			continue
+		}
+		if costLow == "p2p" || costLow == "direct" || strings.HasPrefix(it.Hostname, "PublicServer") {
+			lat := strings.TrimSpace(it.LatMs)
+			if lat == "-" || lat == "0" || lat == "0.000" {
+				lat = ""
+			}
+			loss := strings.TrimSpace(it.LossRate)
+			if loss == "-" {
+				loss = ""
+			}
+			return true, strings.TrimSpace(it.Hostname), lat, loss, strings.TrimSpace(it.Version)
+		}
+	}
+	return false, "", "", "", ""
+}
+
+func allocEphemeralLoopback() (string, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr, nil
+}
+
+func (m *Manager) probeSinglePeerHandshake(ctx context.Context, uri string) RelayProbeItem {
+	proto := "tcp"
+	if u, err := url.Parse(uri); err == nil && u.Scheme != "" {
+		proto = strings.ToLower(u.Scheme)
+	}
+	item := RelayProbeItem{URI: uri, Proto: proto, Method: "handshake"}
+
+	portal, err := allocEphemeralLoopback()
+	if err != nil {
+		item.Error = "无法分配临时检测端口"
+		return item
+	}
+
+	pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+
+	cmd := exec.CommandContext(pCtx, m.coreExePath(),
+		"--no-tun",
+		"--no-listener",
+		"--rpc-portal", portal,
+		"--hostname", "ap-probe",
+		"-p", uri,
+	)
+	cmd.Dir = filepath.Dir(m.coreExePath())
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(strings.ToUpper(kv), "ET_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"ET_NETWORK_NAME=ap-chk-"+randomToken(6),
+		"ET_NETWORK_SECRET="+randomToken(12),
+		"NO_COLOR=1",
+	)
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		item.Error = "无法启动握手检测进程"
+		return item
+	}
+	if m.childJob != nil {
+		m.childJob.AssignPID(cmd.Process.Pid)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	connectedNoLatPolls := 0
+	ticker := time.NewTicker(220 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-pCtx.Done():
+			if item.OK {
+				return item
+			}
+			item.Error = "握手超时（请检查云安全组、防火墙端口与服务状态）"
+			return item
+		case <-ticker.C:
+			qCtx, qCancel := context.WithTimeout(pCtx, 700*time.Millisecond)
+			qCmd := exec.CommandContext(qCtx, m.cliExePath(), "-p", portal, "-o", "json", "peer")
+			qCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+			raw, qErr := qCmd.Output()
+			qCancel()
+			if qErr == nil && len(raw) > 0 {
+				if ok, nodeName, lat, loss, ver := parseRelayProbePeer(raw); ok {
+					item.OK = true
+					item.NodeName = nodeName
+					item.LatencyMs = lat
+					item.LossRate = loss
+					item.Version = ver
+					if lat != "" {
+						return item
+					}
+					connectedNoLatPolls++
+					if connectedNoLatPolls >= 3 {
+						return item
+					}
+					continue
+				}
+			}
+			if !item.OK {
+				cCtx, cCancel := context.WithTimeout(pCtx, 500*time.Millisecond)
+				cCmd := exec.CommandContext(cCtx, m.cliExePath(), "-p", portal, "-o", "json", "connector")
+				cCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+				cRaw, cErr := cCmd.Output()
+				cCancel()
+				if cErr == nil && len(cRaw) > 0 {
+					if up, _ := ParseConnectorsOutput(cRaw); up > 0 {
+						item.OK = true
+						connectedNoLatPolls++
+						if connectedNoLatPolls >= 3 {
+							return item
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// ProbeRelayServer tests whether a user-supplied EasyTier relay server is reachable.
+// When EasyTier is already installed it performs real UDP/TCP handshakes via temporary
+// non-elevated `easytier-core --no-tun --no-listener` processes (accurate even behind TUN proxies).
+func (m *Manager) ProbeRelayServer(ctx context.Context, rawServer string) (RelayProbeResult, error) {
+	peers, _ := filterRetiredPeers(CleanPeerList([]string{rawServer}))
+	if len(peers) == 0 {
+		return RelayProbeResult{}, fmt.Errorf("服务器地址格式无效，请填写有效的 IP 或域名（例如 203.0.113.10 或 relay.example.com:11010）")
+	}
+	if len(peers) > 4 {
+		peers = peers[:4]
+	}
+	_, label, _ := SummarizeCustomServer(peers)
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+	}
+
+	hasProxy, _ := DetectProxyTUN()
+	res := RelayProbeResult{
+		ServerLabel:      label,
+		Peers:            peers,
+		ProxyTUNDetected: hasProxy,
+		Items:            make([]RelayProbeItem, len(peers)),
+	}
+
+	if m.IsInstalled() {
+		res.Method = "handshake"
+		var wg sync.WaitGroup
+		for i, uri := range peers {
+			i, uri := i, uri
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res.Items[i] = m.probeSinglePeerHandshake(ctx, uri)
+			}()
+		}
+		wg.Wait()
+	} else {
+		res.Method = "tcp_dial"
+		var wg sync.WaitGroup
+		for i, uri := range peers {
+			i, uri := i, uri
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				u, err := url.Parse(uri)
+				proto := "tcp"
+				if err == nil && u.Scheme != "" {
+					proto = strings.ToLower(u.Scheme)
+				}
+				if proto != "tcp" && proto != "ws" && proto != "wss" {
+					res.Items[i] = RelayProbeItem{
+						URI:    uri,
+						Proto:  proto,
+						Method: "tcp_dial",
+						Error:  "需安装 EasyTier 组件后才可测真实 UDP 握手",
+					}
+					return
+				}
+				start := time.Now()
+				d := net.Dialer{Timeout: 2500 * time.Millisecond}
+				conn, dErr := d.DialContext(ctx, "tcp", u.Host)
+				if dErr != nil {
+					res.Items[i] = RelayProbeItem{
+						URI:    uri,
+						Proto:  proto,
+						Method: "tcp_dial",
+						Error:  "TCP 端口未连通",
+					}
+					return
+				}
+				_ = conn.Close()
+				res.Items[i] = RelayProbeItem{
+					URI:       uri,
+					Proto:     proto,
+					OK:        true,
+					Method:    "tcp_dial",
+					LatencyMs: fmt.Sprintf("%.1f", float64(time.Since(start).Microseconds())/1000.0),
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for _, it := range res.Items {
+		if it.OK {
+			res.AnyOK = true
+			break
+		}
+	}
+	return res, nil
 }
 
 // RotateCredentials generates a brand-new random network name & secret (and restarts if running).
@@ -1063,11 +1370,23 @@ func (m *Manager) UpdateConfig(p ConfigPatch) error {
 		next.NetworkSecret = strings.TrimSpace(*p.NetworkSecret)
 	}
 	if p.HasPeers {
-		cleaned, _ := filterRetiredPeers(CleanPeerList(p.Peers))
-		if len(cleaned) == 0 {
+		if !hasNonEmptyEntry(p.Peers) {
 			next.Peers = DefaultPeers()
 		} else {
-			next.Peers = cleaned
+			cleaned, removedRetired := filterRetiredPeers(CleanPeerList(p.Peers))
+			if len(cleaned) == 0 {
+				if removedRetired {
+					next.Peers = DefaultPeers()
+				} else {
+					m.mu.Unlock()
+					return fmt.Errorf("节点地址格式无效，请填写服务器 IP、域名或 tcp:///udp:// 地址（如 203.0.113.10）")
+				}
+			} else {
+				next.Peers = cleaned
+			}
+		}
+		if p.NetworkName == nil && p.NetworkSecret == nil && next.NetworkName == "" && next.NetworkSecret == "" {
+			next.NetworkName, next.NetworkSecret = GenerateCredentials()
 		}
 	}
 	if p.CustomIPv4 != nil {
@@ -1410,6 +1729,8 @@ func (m *Manager) Status(force bool) Status {
 		}
 	}
 
+	customRelay, customServer, customPort := SummarizeCustomServer(cfg.Peers)
+
 	var running bool
 	var vip string
 	var peers []PeerStatus
@@ -1417,6 +1738,13 @@ func (m *Manager) Status(force bool) Status {
 	relayWarn := ""
 	if !busy && installed {
 		running, vip, peers, connUp, connTotal = m.queryLiveRPC(force)
+		if customRelay {
+			for i := range peers {
+				if !peers[i].Direct && peers[i].ModeLabel == "公益节点中转" {
+					peers[i].ModeLabel = "自建节点中转"
+				}
+			}
+		}
 		if running {
 			stage = "running"
 			errStr = ""
@@ -1431,7 +1759,11 @@ func (m *Manager) Status(force bool) Status {
 					}
 				}
 				if connUp == 0 && connTotal > 0 && !started.IsZero() && time.Since(started) >= 8*time.Second {
-					relayWarn = "暂未连上任何牵线节点（可能节点失效或被网络/代理拦截），可点「在线获取新节点」自动测速切换，或在下方高级设置填写自建节点。"
+					if customRelay {
+						relayWarn = fmt.Sprintf("暂未连上自建节点（%s），请确认云控制台安全组与系统防火墙已放行 %d（TCP/UDP）且 easytier-core 正在运行。", customServer, customPort)
+					} else {
+						relayWarn = "暂未连上任何牵线节点（可能节点失效或被网络/代理拦截），可点「刷新节点」自动测速切换，或配置自建服务器。"
+					}
 					msg = "牵线节点未连通"
 				} else {
 					msg = "正在向组网节点申请虚拟地址..."
@@ -1488,6 +1820,8 @@ func (m *Manager) Status(force bool) Status {
 		ConnectedRelays:  connUp,
 		TotalRelays:      connTotal,
 		RelayWarning:     relayWarn,
+		CustomRelay:      customRelay,
+		CustomServer:     customServer,
 		DefaultPeers:     DefaultPeers(),
 		ElevatedDaemon:   winapi.IsCurrentProcessElevated(),
 		ElevatedTask:     elevatedTask,

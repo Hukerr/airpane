@@ -85,10 +85,46 @@ func TestCleanPeerListAndValidation(t *testing.T) {
 		"relay1.example.test:11010, udp://peer2.test:11010",
 		"http://evil.invalid:80",
 		"tcp://bad host with space:11010",
-		"tcp://relay1.example.test:11010", // duplicate
+		"singleword",
+		"999.999.999.999",
+		"0.0.0.0",
+		"203.0.113.10:70000",
+		"tcp://relay1.example.test:11010", // duplicate of expanded entry
 	})
-	if len(peers) != 2 || peers[0] != "tcp://relay1.example.test:11010" || peers[1] != "udp://peer2.test:11010" {
-		t.Fatalf("unexpected cleaned peers: %v", peers)
+	want := []string{
+		"udp://relay1.example.test:11010",
+		"tcp://relay1.example.test:11010",
+		"udp://peer2.test:11010",
+	}
+	if !equalStringSlice(peers, want) {
+		t.Fatalf("unexpected cleaned peers: got %v, want %v", peers, want)
+	}
+
+	bareIP := CleanPeerList([]string{"203.0.113.10"})
+	if !equalStringSlice(bareIP, []string{"udp://203.0.113.10:11010", "tcp://203.0.113.10:11010"}) {
+		t.Fatalf("unexpected bare IPv4 expansion: %v", bareIP)
+	}
+	fullWidth := CleanPeerList([]string{"203。0。113。10：12010"})
+	if !equalStringSlice(fullWidth, []string{"udp://203.0.113.10:12010", "tcp://203.0.113.10:12010"}) {
+		t.Fatalf("unexpected full-width IPv4 expansion: %v", fullWidth)
+	}
+	bareDom := CleanPeerList([]string{"Relay.Example.COM"})
+	if !equalStringSlice(bareDom, []string{"udp://relay.example.com:11010", "tcp://relay.example.com:11010"}) {
+		t.Fatalf("unexpected bare domain expansion: %v", bareDom)
+	}
+	bareIPv6 := CleanPeerList([]string{"2001:db8::1, [2001:db8::2]:12010"})
+	wantV6 := []string{
+		"udp://[2001:db8::1]:11010",
+		"tcp://[2001:db8::1]:11010",
+		"udp://[2001:db8::2]:12010",
+		"tcp://[2001:db8::2]:12010",
+	}
+	if !equalStringSlice(bareIPv6, wantV6) {
+		t.Fatalf("unexpected IPv6 expansion: %v", bareIPv6)
+	}
+	schemeNoPort := CleanPeerList([]string{"udp://203.0.113.10"})
+	if !equalStringSlice(schemeNoPort, []string{"udp://203.0.113.10:11010"}) {
+		t.Fatalf("unexpected scheme-without-port expansion: %v", schemeNoPort)
 	}
 
 	if err := ValidateConfig(Config{NetworkName: "ok", NetworkSecret: "ok", CustomIPv4: "not-an-ip", Peers: peers}); err == nil {
@@ -488,5 +524,125 @@ func TestInviteMetaRoundTripAndPassphraseDerivation(t *testing.T) {
 	}
 	if err := ValidateConfig(Config{NetworkName: n1, NetworkSecret: s1, Peers: DefaultPeers()}); err != nil {
 		t.Fatalf("derived config failed ValidateConfig: %v", err)
+	}
+}
+
+func TestPassphraseWithServerAndRelayGuide(t *testing.T) {
+	// Plain passphrase
+	ph, peers, lbl, err := ParsePassphraseInput("home-pc-8866")
+	if err != nil || ph != "home-pc-8866" || len(peers) != 0 || lbl != "" {
+		t.Fatalf("plain passphrase mismatch: ph=%q peers=%v lbl=%q err=%v", ph, peers, lbl, err)
+	}
+
+	// Passphrase with bare IPv4 (same derived credentials as plain passphrase!)
+	ph, peers, lbl, err = ParsePassphraseInput("home-pc-8866@203.0.113.10")
+	if err != nil || ph != "home-pc-8866" || lbl != "203.0.113.10" ||
+		!equalStringSlice(peers, []string{"udp://203.0.113.10:11010", "tcp://203.0.113.10:11010"}) {
+		t.Fatalf("passphrase@ip mismatch: ph=%q peers=%v lbl=%q err=%v", ph, peers, lbl, err)
+	}
+	nPlain, sPlain, _ := DeriveCredentialsFromPassphrase("home-pc-8866")
+	nSplit, sSplit, _ := DeriveCredentialsFromPassphrase(ph)
+	if nPlain != nSplit || sPlain != sSplit {
+		t.Fatalf("derived credentials diverged: (%q,%q) vs (%q,%q)", nPlain, sPlain, nSplit, sSplit)
+	}
+
+	// Full-width '＠' and custom port
+	ph, peers, lbl, err = ParsePassphraseInput("home-pc-8866＠203.0.113.10:12010")
+	if err != nil || ph != "home-pc-8866" || lbl != "203.0.113.10:12010" ||
+		!equalStringSlice(peers, []string{"udp://203.0.113.10:12010", "tcp://203.0.113.10:12010"}) {
+		t.Fatalf("full-width @ mismatch: ph=%q peers=%v lbl=%q err=%v", ph, peers, lbl, err)
+	}
+
+	// Passphrase itself containing '@'
+	ph, peers, lbl, err = ParsePassphraseInput("my@pass!99@relay.example.com")
+	if err != nil || ph != "my@pass!99" || lbl != "relay.example.com" || len(peers) != 2 {
+		t.Fatalf("multi-@ passphrase mismatch: ph=%q peers=%v lbl=%q err=%v", ph, peers, lbl, err)
+	}
+
+	// Password with '@' and common free email addresses must stay plain passphrases
+	for _, raw := range []string{"P@ssw0rd123", "alice@qq.com", "bob@gmail.com"} {
+		ph, peers, lbl, err = ParsePassphraseInput(raw)
+		if err != nil || ph != raw || len(peers) != 0 || lbl != "" {
+			t.Fatalf("expected %q treated as plain passphrase, got ph=%q peers=%v lbl=%q err=%v", raw, ph, peers, lbl, err)
+		}
+	}
+
+	// Mistyped servers & empty passphrase before '@' return clear errors
+	for _, bad := range []string{"@203.0.113.10", "home-pc-8866@999.999.999.999", "home-pc-8866@203.0.113.10:99999", "home-pc-8866@http://evil.invalid:80"} {
+		if _, _, _, err := ParsePassphraseInput(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+
+	// SummarizeCustomServer
+	if custom, _, _ := SummarizeCustomServer(DefaultPeers()); custom {
+		t.Fatal("default peer list should not be marked custom")
+	}
+	if custom, lbl, port := SummarizeCustomServer([]string{"udp://203.0.113.10:11010", "tcp://203.0.113.10:11010"}); !custom || lbl != "203.0.113.10" || port != 11010 {
+		t.Fatalf("unexpected single-host summary: custom=%v lbl=%q port=%d", custom, lbl, port)
+	}
+	if custom, lbl, port := SummarizeCustomServer([]string{"udp://203.0.113.10:12010", "tcp://203.0.113.10:12010"}); !custom || lbl != "203.0.113.10:12010" || port != 12010 {
+		t.Fatalf("unexpected custom-port summary: custom=%v lbl=%q port=%d", custom, lbl, port)
+	}
+	if custom, lbl, _ := SummarizeCustomServer([]string{"tcp://a.example.com:11010", "tcp://b.example.com:11010"}); !custom || !strings.Contains(lbl, "2 个节点") {
+		t.Fatalf("unexpected multi-host summary: custom=%v lbl=%q", custom, lbl)
+	}
+
+	// Manager UpdateConfig validation & JoinWithPassphraseAndServer persistence
+	mgr := NewManager(t.TempDir(), nil, nil)
+	if err := mgr.UpdateConfig(ConfigPatch{Peers: []string{"not-valid-peer"}, HasPeers: true}); err == nil {
+		t.Fatal("expected UpdateConfig to reject invalid non-empty peers instead of silently resetting")
+	}
+	if err := mgr.UpdateConfig(ConfigPatch{Peers: []string{"203.0.113.10"}, HasPeers: true}); err != nil {
+		t.Fatalf("UpdateConfig with bare IP failed: %v", err)
+	}
+	st := mgr.Status(false)
+	if !st.CustomRelay || st.CustomServer != "203.0.113.10" || st.Config.NetworkName == "" {
+		t.Fatalf("unexpected status after setting bare IP: custom=%v srv=%q net=%q", st.CustomRelay, st.CustomServer, st.Config.NetworkName)
+	}
+	srvLbl, _, err := mgr.JoinWithPassphraseAndServer("home-pc-8866@relay.example.com:12010", "", false)
+	if err != nil || srvLbl != "relay.example.com:12010" {
+		t.Fatalf("JoinWithPassphraseAndServer failed: srv=%q err=%v", srvLbl, err)
+	}
+	st = mgr.Status(false)
+	if st.Config.NetworkName != nPlain || st.CustomServer != "relay.example.com:12010" {
+		t.Fatalf("unexpected persisted passphrase+server config: net=%q srv=%q peers=%v", st.Config.NetworkName, st.CustomServer, st.Config.Peers)
+	}
+	if err := mgr.UpdateConfig(ConfigPatch{Peers: []string{}, HasPeers: true}); err != nil {
+		t.Fatalf("resetting to default peers failed: %v", err)
+	}
+	if mgr.Status(false).CustomRelay {
+		t.Fatal("expected empty Peers patch to restore default relay pool")
+	}
+
+	// BuildRelayDeployGuide
+	g, err := BuildRelayDeployGuide("203.0.113.10:12010", "ap-test1234", "v2.6.4", "sec123456789", true)
+	if err != nil {
+		t.Fatalf("BuildRelayDeployGuide failed: %v", err)
+	}
+	if g.Port != 12010 || g.ServerLabel != "203.0.113.10:12010" || !g.WhitelistEnabled {
+		t.Fatalf("unexpected guide header: %+v", g)
+	}
+	if !strings.Contains(g.BtCmd, "--relay-network-whitelist ap-test1234 --relay-all-peer-rpc") {
+		t.Fatalf("missing spaced whitelist flag in bt_cmd: %s", g.BtCmd)
+	}
+	if !strings.Contains(g.DockerCmd, "-p 12010:12010/tcp -p 12010:12010/udp") {
+		t.Fatalf("missing port mapping in docker_cmd: %s", g.DockerCmd)
+	}
+	if !strings.Contains(g.LinuxCmd, "unzip -jo /tmp/easytier.zip '*easytier-core'") {
+		t.Fatalf("unexpected unzip pattern in linux_cmd: %s", g.LinuxCmd)
+	}
+	gOpen, err := BuildRelayDeployGuide("", "ap-test1234", "", "", false)
+	if err != nil || gOpen.WhitelistEnabled || strings.Contains(gOpen.BtCmd, "--relay-network-whitelist") {
+		t.Fatalf("expected whitelist omitted when disabled: err=%v cmd=%s", err, gOpen.BtCmd)
+	}
+
+	// parseRelayProbePeer matches PublicServer even when ipv4 is empty
+	ok, nodeName, lat, loss, ver := parseRelayProbePeer([]byte(`[
+		{"ipv4":"","hostname":"ap-probe","cost":"Local","lat_ms":"-","loss_rate":"-","version":"2.6.4"},
+		{"ipv4":"","hostname":"PublicServer_VM-0-11-debian","cost":"p2p","lat_ms":"7.72","loss_rate":"0.0%","version":"2.6.4-8428a89d"}
+	]`))
+	if !ok || nodeName != "PublicServer_VM-0-11-debian" || lat != "7.72" || loss != "0.0%" || ver != "2.6.4-8428a89d" {
+		t.Fatalf("unexpected probe parse: ok=%v node=%q lat=%q loss=%q ver=%q", ok, nodeName, lat, loss, ver)
 	}
 }

@@ -19,6 +19,12 @@ const app = {
   cmBusy: false,
   cmMsg: null, // { type, text, showRefreshPeers, showImport }
   cmShowElevNudge: false,
+  rmOpen: false,
+  rmTab: 'linux', // 'linux' | 'docker' | 'bt'
+  rmBusy: false,
+  rmSecret: '',
+  rmGuide: null,
+  rmGuideTimer: null,
   pendingPairHint: null, // { pin, hostname, lanAddr, virtualIp, fromPassphrase, startedAt, prevHosts, busy }
   pendingPairTimer: null,
   autoResumeState: null, // { devId, label, gen }
@@ -1256,6 +1262,103 @@ async function resumeMeshAndLaunch(dev, action) {
 }
 
 // ================= UNIFIED 2-CLICK CONNECT / PAIR MODAL =================
+const FREE_EMAIL_DOMAINS = new Set([
+  'gmail.com', 'qq.com', '163.com', '126.com', 'outlook.com', 'hotmail.com',
+  'live.com', 'icloud.com', 'me.com', 'foxmail.com', 'yahoo.com', 'sina.com',
+  'sohu.com', 'aliyun.com', 'yeah.net', 'proton.me', 'protonmail.com', 'pm.me',
+]);
+
+function isValidIPv4JS(h) {
+  const parts = h.split('.');
+  if (parts.length !== 4) return false;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return false;
+    const n = Number(p);
+    if (n < 0 || n > 255) return false;
+  }
+  return h !== '0.0.0.0';
+}
+
+function isValidPeerDomainJS(h) {
+  const s = h.replace(/\.$/, '').toLowerCase();
+  if (s.length < 3 || s.length > 253 || !s.includes('.')) return false;
+  const labels = s.split('.');
+  if (labels.every((l) => /^\d+$/.test(l))) return false;
+  for (const l of labels) {
+    if (!l || l.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(l)) return false;
+  }
+  return /[a-z]/.test(labels[labels.length - 1]);
+}
+
+function parsePeerServerTokenJS(raw) {
+  let s = String(raw || '').trim().replace(/：/g, ':').replace(/。/g, '.').replace(/\/+$/, '');
+  if (!s) return null;
+  let scheme = '';
+  const scIdx = s.indexOf('://');
+  if (scIdx >= 0) {
+    scheme = s.slice(0, scIdx).toLowerCase();
+    if (!['tcp', 'udp', 'wg', 'ws', 'wss'].includes(scheme)) return null;
+    s = s.slice(scIdx + 3);
+    if (!s) return null;
+  }
+  if (/[\s"'`$;|&<>\\/?#@]/.test(s)) return null;
+  let host = s;
+  let port = 11010;
+  let hasExplicitPort = false;
+  if (s.startsWith('[')) {
+    const closeIdx = s.indexOf(']');
+    if (closeIdx <= 1) return null;
+    host = s.slice(1, closeIdx);
+    if (closeIdx < s.length - 1) {
+      if (s[closeIdx + 1] !== ':') return null;
+      const pStr = s.slice(closeIdx + 2);
+      if (!/^\d{1,5}$/.test(pStr)) return null;
+      port = Number(pStr);
+      if (port < 1 || port > 65535) return null;
+      hasExplicitPort = true;
+    }
+    if (!/^[0-9a-f:]+$/i.test(host) || !host.includes(':')) return null;
+  } else if ((s.match(/:/g) || []).length > 1) {
+    if (!/^[0-9a-f:]+$/i.test(s)) return null;
+    host = s;
+  } else if (s.includes(':')) {
+    const idx = s.lastIndexOf(':');
+    host = s.slice(0, idx);
+    const pStr = s.slice(idx + 1);
+    if (!/^\d{1,5}$/.test(pStr)) return null;
+    port = Number(pStr);
+    if (port < 1 || port > 65535) return null;
+    hasExplicitPort = true;
+  }
+  if (scheme && !['tcp', 'udp'].includes(scheme) && !hasExplicitPort) return null;
+  const isIP = host.includes(':') || isValidIPv4JS(host);
+  if (!isIP && !isValidPeerDomainJS(host)) return null;
+  const normHost = isIP ? host : host.replace(/\.$/, '').toLowerCase();
+  const label = port === 11010 ? normHost : (normHost.includes(':') ? `[${normHost}]:${port}` : `${normHost}:${port}`);
+  return { scheme, host: normHost, port, label, isIP, hasExplicitPort };
+}
+
+function splitPassphraseAndServerJS(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return { phrase: '', server: null, badServer: false };
+  const idx = Math.max(s.lastIndexOf('@'), s.lastIndexOf('＠'));
+  if (idx < 0) return { phrase: s, server: null, badServer: false };
+  const left = s.slice(0, idx).trim();
+  const right = s.slice(idx + 1).trim();
+  if (!right) return { phrase: s, server: null, badServer: false };
+  const normRight = right.replace(/：/g, ':').replace(/。/g, '.').replace(/\.$/, '').toLowerCase();
+  if (!normRight.includes('://') && !normRight.includes(':') && FREE_EMAIL_DOMAINS.has(normRight)) {
+    return { phrase: s, server: null, badServer: false };
+  }
+  const srv = parsePeerServerTokenJS(right);
+  if (srv) return { phrase: left, server: srv, badServer: false };
+  const looksBad = normRight.includes('://')
+    || (normRight.includes('.') && normRight.split(':')[0].split('.').every((p) => /^\d+$/.test(p)))
+    || (/:\d+$/.test(normRight) && (normRight.includes('.') || normRight.startsWith('[')));
+  if (looksBad) return { phrase: left, server: null, badServer: true };
+  return { phrase: s, server: null, badServer: false };
+}
+
 function extractMeshURI(raw) {
   const s = String(raw || '').trim()
     .replace(/？/g, '?')
@@ -1295,6 +1398,27 @@ function classifyConnectInput(raw) {
   const normText = trimmed.replace(/：/g, ':').replace(/。/g, '.');
   if (/^ap-[a-z0-9_-]+\s*\/\s*\S+$/i.test(normText)) {
     return { kind: 'mesh', raw: normText, hasPin: false };
+  }
+
+  // One-line "passphrase@server[:port]" syntax (must run BEFORE ipPinRe so the IP isn't misread as LAN direct!)
+  if (!/\s/.test(trimmed) && (trimmed.includes('@') || trimmed.includes('＠'))) {
+    const ps = splitPassphraseAndServerJS(trimmed);
+    if (ps.server) {
+      if ([...ps.phrase].length < 6) {
+        return { kind: 'mesh_bad', message: '暗号至少需要 6 个字符（@ 前部分，如 home-pc-8866@服务器IP）' };
+      }
+      return {
+        kind: 'phrase_server',
+        raw: trimmed,
+        phrase: ps.phrase,
+        server: ps.server.label,
+        port: ps.server.port,
+        scheme: ps.server.scheme,
+      };
+    }
+    if (ps.badServer) {
+      return { kind: 'mesh_bad', message: '服务器地址格式无效，请填写正确的 IP 或域名（如 203.0.113.10）' };
+    }
   }
 
   // Embedded "IP(:port) ... PIN:123456" inside chat message or "192.168.1.10:9477  PIN:828102"
@@ -1394,7 +1518,14 @@ function updateConnectInputPreview() {
     if (btnConn && !app.cmBusy) btnConn.textContent = '立即连接';
     return;
   }
-  if (parsed.kind === 'mesh') {
+  if (parsed.kind === 'phrase_server') {
+    const protoTxt = parsed.scheme ? `${parsed.scheme.toUpperCase()} ${parsed.port}` : `UDP+TCP ${parsed.port}`;
+    hint.textContent = `已识别：暗号互通 · 专属服务器 ${parsed.server}（${protoTxt}）`;
+    hint.className = 'cm-detect-hint ok';
+    pinRow?.classList.add('hidden');
+    btnFiles?.classList.add('hidden');
+    if (btnConn && !app.cmBusy) btnConn.textContent = '启用暗号并连接';
+  } else if (parsed.kind === 'mesh') {
     const who = parsed.hostname ? ` · ${parsed.hostname}` : '';
     hint.textContent = parsed.hasPin
       ? `已识别：跨网连接码${who}（含 PIN，绑定后自动进桌面）`
@@ -1476,6 +1607,23 @@ function renderConnectModal() {
   if ($('btnCmPhraseJoin')) $('btnCmPhraseJoin').disabled = app.cmBusy || app.meshBusy;
 
   updateConnectInputPreview();
+  updatePassphraseHint();
+
+  // Current relay line bar on passphrase tab
+  const relayLbl = $('cmRelayLabel');
+  if (relayLbl) {
+    if (st && st.custom_relay && st.custom_server) {
+      relayLbl.textContent = `当前线路：专属 ${st.custom_server}`;
+      relayLbl.title = (st.config && st.config.peers ? st.config.peers.join(', ') : st.custom_server);
+      if ($('btnCmRelayConfig')) $('btnCmRelayConfig').textContent = '管理';
+      $('btnCmRelayReset')?.classList.remove('hidden');
+    } else {
+      relayLbl.textContent = '当前线路：默认公益节点';
+      relayLbl.title = '';
+      if ($('btnCmRelayConfig')) $('btnCmRelayConfig').textContent = '使用我的服务器';
+      $('btnCmRelayReset')?.classList.add('hidden');
+    }
+  }
 
   // Active peers chips on passphrase tab
   const peersWrap = $('cmPeersWrap');
@@ -1531,7 +1679,7 @@ function renderConnectModal() {
   const showMeshErr = !!(st && st.stage === 'error' && (st.error || st.message));
   let msgObj = app.cmMsg;
   if (!msgObj && showRelayWarn) {
-    msgObj = { type: 'err', text: st.relay_warning, showRefreshPeers: true };
+    msgObj = { type: 'err', text: st.relay_warning, showRefreshPeers: !st.custom_relay };
   } else if (!msgObj && showMeshErr) {
     msgObj = {
       type: 'err',
@@ -1761,15 +1909,18 @@ async function handleCopyShareCode() {
     }
     copyTextSafe(res.code);
     app.cmShowElevNudge = true;
+    const srvTag = (res.status && res.status.custom_relay && res.status.custom_server)
+      ? `（已自动附带专属服务器 ${res.status.custom_server}）`
+      : '';
     if (res.downloading) {
       beginMeshStatusPoll();
-      setCmMessage('accent', '已复制本机连接码！正在自动准备跨网组件，发给另一台电脑粘贴即可');
+      setCmMessage('accent', `已复制本机连接码${srvTag}！正在自动准备跨网组件，发给另一台电脑粘贴即可`);
     } else {
       setCmMessage('ok', includePin
-        ? '已复制连接码（含 PIN）。在另一台电脑点「+」粘贴即可直接进桌面'
-        : '已复制连接码（不含 PIN）。对方粘贴绑定后需输入 6 位 PIN');
+        ? `已复制连接码（含 PIN）${srvTag}。在另一台电脑点「+」粘贴即可直接进桌面`
+        : `已复制连接码（不含 PIN）${srvTag}。对方粘贴绑定后需输入 6 位 PIN`);
     }
-    showToast('已复制本机连接码');
+    showToast(srvTag ? '已复制连接码（含专属服务器）' : '已复制本机连接码');
   } finally {
     app.cmBusy = false;
     if (btn) btn.textContent = '复制本机连接码';
@@ -1794,10 +1945,37 @@ async function handleConnectSubmit(mode = 'session') {
   app.cmBusy = true;
   const btn = $('btnCmConnect');
   const origTxt = btn ? btn.textContent : '立即连接';
-  if (btn) btn.textContent = parsed.kind === 'mesh' ? '绑定中...' : '连接中...';
+  if (btn) btn.textContent = parsed.kind === 'phrase_server' ? '启用中...' : (parsed.kind === 'mesh' ? '绑定中...' : '连接中...');
   setCmMessage('', '');
   renderConnectModal();
   try {
+    if (parsed.kind === 'phrase_server') {
+      const st0 = app.meshState;
+      if (st0 && st0.installed && !st0.running && !st0.elevated_daemon) {
+        showToast('请在弹出的系统权限窗口点「是」...');
+      }
+      const res = await apiPost('/api/hub/mesh/join', { passphrase: parsed.raw, auto_start: true });
+      if (res.status) updateMeshState(res.status);
+      if (!res.ok) {
+        setCmMessage('err', res.error || '启用暗号失败', {
+          showImport: !!(res.status && !res.status.installed),
+        });
+        return;
+      }
+      $('cmInput').value = '';
+      app.cmShowElevNudge = true;
+      const srv = res.server || parsed.server;
+      if (res.downloading) {
+        beginMeshStatusPoll();
+        setCmMessage('accent', `暗号已生效（专属服务器 ${srv}），正在自动准备跨网组件...`);
+      } else {
+        setCmMessage('ok', `已启用暗号互通（走专属服务器 ${srv}），正在搜索对方电脑...`);
+      }
+      showToast(`已切到专属服务器 ${srv}`);
+      startPendingPairWatcher({ fromPassphrase: true });
+      return;
+    }
+
     if (parsed.kind === 'mesh') {
       const st0 = app.meshState;
       if (st0 && st0.installed && !st0.running && !st0.elevated_daemon) {
@@ -1918,11 +2096,41 @@ async function handleConnectSubmit(mode = 'session') {
   }
 }
 
+function updatePassphraseHint() {
+  const inp = $('cmPhraseInput');
+  const hint = $('cmPhraseHint');
+  if (!inp || !hint) return;
+  const raw = inp.value.trim();
+  if (!raw) {
+    hint.classList.add('hidden');
+    return;
+  }
+  const ps = splitPassphraseAndServerJS(raw);
+  if (ps.server) {
+    const protoTxt = ps.server.scheme ? `${ps.server.scheme.toUpperCase()} ${ps.server.port}` : `UDP+TCP ${ps.server.port}`;
+    hint.textContent = `将自动切到专属服务器：${ps.server.label}（${protoTxt}）`;
+    hint.className = 'cm-detect-hint ok';
+  } else if (ps.badServer) {
+    hint.textContent = '服务器地址格式有误，请填正确 IP 或域名（如 203.0.113.10）';
+    hint.className = 'cm-detect-hint';
+  } else {
+    hint.classList.add('hidden');
+  }
+}
+
 async function handlePassphraseJoin() {
   if (app.cmBusy || app.meshBusy) return;
-  const phrase = ($('cmPhraseInput')?.value || '').trim();
-  if ([...phrase].length < 6) {
-    setCmMessage('err', '暗号至少需要 6 个字符（建议字母+数字，例如 home-pc-8866）');
+  const raw = ($('cmPhraseInput')?.value || '').trim();
+  const ps = splitPassphraseAndServerJS(raw);
+  if (ps.badServer) {
+    setCmMessage('err', '服务器地址格式无效，请填写有效的 IP 或域名（例如 203.0.113.10）');
+    $('cmPhraseInput')?.focus();
+    return;
+  }
+  if ([...ps.phrase].length < 6) {
+    setCmMessage('err', ps.server
+      ? '暗号至少需要 6 个字符（@ 前部分，例如 home-pc-8866@服务器IP）'
+      : '暗号至少需要 6 个字符（建议字母+数字，例如 home-pc-8866）');
     $('cmPhraseInput')?.focus();
     return;
   }
@@ -1936,7 +2144,7 @@ async function handlePassphraseJoin() {
     if (st0 && st0.installed && !st0.running && !st0.elevated_daemon) {
       showToast('请在弹出的系统权限窗口点「是」...');
     }
-    const res = await apiPost('/api/hub/mesh/join', { passphrase: phrase, auto_start: true });
+    const res = await apiPost('/api/hub/mesh/join', { passphrase: raw, auto_start: true });
     if (res.status) updateMeshState(res.status);
     if (!res.ok) {
       setCmMessage('err', res.error || '启用暗号失败', {
@@ -1945,18 +2153,259 @@ async function handlePassphraseJoin() {
       return;
     }
     app.cmShowElevNudge = true;
+    const srvTag = res.server ? `（走专属服务器 ${res.server}）` : '';
     if (res.downloading) {
       beginMeshStatusPoll();
-      setCmMessage('accent', '暗号已生效，正在自动准备跨网组件（完成后自动搜索设备）...');
+      setCmMessage('accent', `暗号已生效${srvTag}，正在自动准备跨网组件（完成后自动搜索设备）...`);
     } else {
-      setCmMessage('ok', '暗号已启用！在另一台电脑输入同一暗号，约 5~15 秒会自动出现在「我的设备」中');
+      setCmMessage('ok', res.server
+        ? `暗号已启用${srvTag}！在另一台电脑输入同一行，约 5~15 秒自动出现在「我的设备」中`
+        : '暗号已启用！在另一台电脑输入同一暗号，约 5~15 秒会自动出现在「我的设备」中');
     }
-    showToast('已启用暗号互通');
+    showToast(res.server ? `已启用暗号并切到 ${res.server}` : '已启用暗号互通');
     startPendingPairWatcher({ fromPassphrase: true });
   } finally {
     app.cmBusy = false;
     if (btn) btn.textContent = '启用暗号并互通';
     renderConnectModal();
+  }
+}
+
+// ================= SELF-HOSTED RELAY QUICK SETUP MODAL =================
+async function openRelayModal() {
+  app.rmOpen = true;
+  const st = app.meshState;
+  const inp = $('rmServerInput');
+  if (inp) {
+    if (st && st.custom_relay && st.custom_server && !st.custom_server.includes(' ')) {
+      inp.value = st.custom_server;
+    } else if (!inp.value.trim()) {
+      inp.value = '';
+    }
+  }
+  const probeBox = $('rmProbeResult');
+  if (probeBox) {
+    probeBox.className = 'rm-probe-box hidden';
+    probeBox.innerHTML = '';
+  }
+  $('relayModal')?.classList.remove('hidden');
+  renderRelayModal();
+  await fetchRelayGuide(false);
+  setTimeout(() => $('rmServerInput')?.focus(), 40);
+}
+
+function closeRelayModal() {
+  app.rmOpen = false;
+  clearTimeout(app.rmGuideTimer);
+  app.rmGuideTimer = null;
+  $('relayModal')?.classList.add('hidden');
+}
+
+function switchRelayTab(tab) {
+  app.rmTab = ['linux', 'docker', 'bt'].includes(tab) ? tab : 'linux';
+  document.querySelectorAll('[data-rm-tab]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.rmTab === app.rmTab);
+  });
+  renderRelayModal();
+}
+
+async function fetchRelayGuide(regenSecret = false) {
+  const rawSrv = ($('rmServerInput')?.value || '').trim();
+  const parsed = rawSrv ? parsePeerServerTokenJS(rawSrv) : null;
+  const serverArg = parsed ? rawSrv : '';
+  const wl = $('chkRmWhitelist') ? !!$('chkRmWhitelist').checked : true;
+  if (regenSecret) app.rmSecret = '';
+  try {
+    const res = await apiPost('/api/hub/mesh/relay-guide', {
+      server: serverArg,
+      secret: app.rmSecret,
+      whitelist: wl,
+    });
+    if (res.status) updateMeshState(res.status);
+    if (res.ok && res.guide) {
+      app.rmGuide = res.guide;
+      app.rmSecret = res.guide.relay_secret || app.rmSecret;
+      renderRelayModal();
+    }
+  } catch (_) {}
+}
+
+function currentRelayCmdText() {
+  const g = app.rmGuide;
+  if (!g) return '';
+  if (app.rmTab === 'docker') return g.docker_cmd || '';
+  if (app.rmTab === 'bt') return g.bt_cmd || '';
+  return g.linux_cmd || '';
+}
+
+function renderRelayModal() {
+  if (!app.rmOpen) return;
+  const st = app.meshState;
+  const g = app.rmGuide;
+
+  const pill = $('rmStatusPill');
+  if (pill) {
+    if (st && st.custom_relay && st.custom_server) {
+      pill.className = 'cm-pill online';
+      pill.textContent = `当前：${st.custom_server}`;
+    } else {
+      pill.className = 'cm-pill';
+      pill.textContent = '默认公益';
+    }
+  }
+  const rawSrv = ($('rmServerInput')?.value || '').trim();
+  const parsed = rawSrv ? parsePeerServerTokenJS(rawSrv) : null;
+  const port = (parsed && parsed.port) || (g && g.port) || 11010;
+  if ($('rmPortText')) $('rmPortText').textContent = String(port);
+  if ($('rmWhitelistTag')) {
+    $('rmWhitelistTag').textContent = (g && g.network_name) || (st && st.config && st.config.network_name) || '自动生成';
+  }
+  if ($('rmCmdBox')) {
+    $('rmCmdBox').textContent = currentRelayCmdText() || '正在生成部署命令...';
+  }
+  $('btnRmDlLinux')?.classList.toggle('hidden', app.rmTab !== 'bt');
+  const tip = $('rmCmdTip');
+  if (tip) {
+    if (app.rmTab === 'bt') {
+      tip.textContent = `国内机拉不动 GitHub 时：先点右侧「下载 Linux 包」，解压出 easytier-core 上传到 /opt/easytier/（权限 755），将上方命令贴进宝塔「进程守护管理器」，并放行 ${port}（TCP/UDP）。`;
+    } else if (app.rmTab === 'docker') {
+      tip.textContent = `在已装 Docker 的服务器上粘贴执行即可开机自启，并在云控制台与系统防火墙放行 ${port}（TCP/UDP）。`;
+    } else {
+      tip.textContent = `以 root 粘贴执行即可自动安装并设置 systemd 开机自启；请在云控制台与系统防火墙放行 ${port}（TCP/UDP）。`;
+    }
+  }
+  $('btnRmResetDefault')?.classList.toggle('hidden', !(st && st.custom_relay));
+  if ($('btnRmProbe')) $('btnRmProbe').disabled = app.rmBusy;
+  if ($('btnRmApply')) $('btnRmApply').disabled = app.rmBusy || app.meshBusy;
+  if ($('btnRmResetDefault')) $('btnRmResetDefault').disabled = app.rmBusy || app.meshBusy;
+}
+
+async function handleProbeRelayServer() {
+  if (app.rmBusy) return;
+  const raw = ($('rmServerInput')?.value || '').trim();
+  const box = $('rmProbeResult');
+  if (!raw) {
+    if (box) {
+      box.className = 'rm-probe-box err';
+      box.textContent = '请先填写服务器 IP 或域名（如 203.0.113.10）';
+    }
+    $('rmServerInput')?.focus();
+    return;
+  }
+  app.rmBusy = true;
+  const btn = $('btnRmProbe');
+  if (btn) btn.textContent = '检测中...';
+  if (box) {
+    box.className = 'rm-probe-box';
+    box.textContent = '正在测试 UDP / TCP 握手连通性（约 1~4 秒）...';
+  }
+  renderRelayModal();
+  try {
+    const res = await apiPost('/api/hub/mesh/probe-peer', { server: raw });
+    if (!box) return;
+    if (!res.ok || !res.result) {
+      box.className = 'rm-probe-box err';
+      box.textContent = res.error || '检测失败';
+      return;
+    }
+    const r = res.result;
+    const chips = (r.items || []).map((it) => {
+      const proto = String(it.proto || 'tcp').toUpperCase();
+      if (it.ok) {
+        const lat = it.latency_ms ? `${it.latency_ms}ms` : '已通';
+        const loss = it.loss_rate ? ` · 丢包 ${it.loss_rate}` : '';
+        return `<span class="rm-probe-chip ok">${escHtml(proto)} ${escHtml(lat)}${escHtml(loss)}</span>`;
+      }
+      return `<span class="rm-probe-chip fail" title="${escHtml(it.error || '超时')}">${escHtml(proto)} 未通</span>`;
+    }).join('');
+    let note = '';
+    if (r.any_ok) {
+      const ver = (r.items.find((x) => x.ok && x.version) || {}).version || '';
+      note = r.method === 'handshake'
+        ? `真实 EasyTier 握手通过${ver ? `（${ver}）` : ''}，点「应用」即可切换。`
+        : (r.proxy_tun_detected
+          ? 'TCP 端口已通（检测到代理网卡，安装 EasyTier 后将进行真实握手校验）。'
+          : 'TCP 端口已通（安装 EasyTier 后将支持 UDP 真实握手检测）。');
+    } else {
+      note = '未能连上服务器，请检查 easytier-core 是否已启动，以及云安全组/防火墙是否已放行对应 TCP 和 UDP 端口。';
+    }
+    box.className = 'rm-probe-box ' + (r.any_ok ? 'ok' : 'err');
+    box.innerHTML = `<div class="rm-probe-chips">${chips}</div><div class="rm-probe-note">${escHtml(note)}</div>`;
+  } finally {
+    app.rmBusy = false;
+    if (btn) btn.textContent = '测通';
+    renderRelayModal();
+  }
+}
+
+async function handleApplyRelayServer() {
+  if (app.rmBusy || app.meshBusy) return;
+  const raw = ($('rmServerInput')?.value || '').trim();
+  const box = $('rmProbeResult');
+  if (!raw) {
+    if (box) {
+      box.className = 'rm-probe-box err';
+      box.textContent = '请填写服务器 IP 或域名；想用公益节点请点下方「恢复默认公益节点」';
+    }
+    $('rmServerInput')?.focus();
+    return;
+  }
+  app.rmBusy = true;
+  const btn = $('btnRmApply');
+  if (btn) btn.textContent = '应用中...';
+  renderRelayModal();
+  try {
+    const res = await apiPost('/api/hub/mesh/config', {
+      peers: [raw],
+      has_peers: true,
+      restart: true,
+    });
+    if (res.status) {
+      app.meshLastAdvSig = '';
+      updateMeshState(res.status);
+    }
+    if (!res.ok) {
+      if (box) {
+        box.className = 'rm-probe-box err';
+        box.textContent = res.error || '保存失败';
+      }
+      showToast('切换失败：' + (res.error || ''));
+      return;
+    }
+    const lbl = (res.status && res.status.custom_server) || raw;
+    showToast(`已切到专属服务器 ${lbl}（另一台粘贴连接码即可跟随）`);
+    closeRelayModal();
+  } finally {
+    app.rmBusy = false;
+    if (btn) btn.textContent = '应用';
+    renderRelayModal();
+  }
+}
+
+async function handleResetDefaultRelay() {
+  if (app.rmBusy || app.meshBusy) return;
+  app.rmBusy = true;
+  renderRelayModal();
+  try {
+    const res = await apiPost('/api/hub/mesh/config', {
+      peers: [],
+      has_peers: true,
+      restart: true,
+    });
+    if (res.status) {
+      app.meshLastAdvSig = '';
+      updateMeshState(res.status);
+    }
+    if (res.ok) {
+      if ($('rmServerInput')) $('rmServerInput').value = '';
+      showToast('已恢复默认公益节点');
+      if (app.rmOpen) renderRelayModal();
+    } else {
+      showToast('恢复失败：' + (res.error || ''));
+    }
+  } finally {
+    app.rmBusy = false;
+    renderRelayModal();
   }
 }
 
@@ -2064,6 +2513,7 @@ function updateMeshState(st) {
   renderMeshReconnectBanner();
   renderMeshView();
   if (app.cmOpen) renderConnectModal();
+  if (app.rmOpen) renderRelayModal();
   if (app.view === 'device') renderDeviceStage();
 
   // Keep fast polling while downloading / verifying / extracting / starting
@@ -2168,7 +2618,7 @@ function renderMeshView() {
         ? st.relay_warning
         : `${st.message || '操作失败'}${st.error ? '：' + st.error : ''}`;
     }
-    $('btnMeshErrRefreshPeers')?.classList.toggle('hidden', !showRelayWarn);
+    $('btnMeshErrRefreshPeers')?.classList.toggle('hidden', !showRelayWarn || !!st.custom_relay);
     if ($('btnMeshErrRefreshPeers')) $('btnMeshErrRefreshPeers').disabled = busy;
     $('btnMeshErrImport')?.classList.toggle('hidden', !!st.installed || showRelayWarn);
     const showLog = !!st.last_log;
@@ -2207,6 +2657,12 @@ function renderMeshView() {
   $('meshOpenDirWrap')?.classList.toggle('hidden', !st.installed);
   $('btnMeshUninstall')?.classList.toggle('hidden', !st.installed);
   if ($('btnMeshUninstall')) $('btnMeshUninstall').disabled = busy;
+
+  if ($('meshRelayDesc')) {
+    $('meshRelayDesc').textContent = (st.custom_relay && st.custom_server)
+      ? `当前：专属 ${st.custom_server} · 另一台粘贴连接码或输 暗号@${st.custom_server} 即可跟随`
+      : '当前：默认公益节点 · 支持只填 IP 自动补 UDP/TCP 11010';
+  }
 
   // Sync advanced inputs only when user is not actively typing in them
   const advSig = JSON.stringify([cfg.network_name || '', cfg.network_secret || '', (cfg.peers || []).join(', '), cfg.custom_ipv4 || '']);
@@ -2557,6 +3013,7 @@ function bindEvents() {
   // Global Esc closes active modal or overflow menu
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (app.rmOpen) { closeRelayModal(); return; }
     if (app.cmOpen) { closeConnectModal(); return; }
     if ($('detailModal') && !$('detailModal').classList.contains('hidden')) {
       $('detailModal').classList.add('hidden');
@@ -2719,7 +3176,9 @@ function bindEvents() {
     updateConnectInputPreview();
     $('cmInput')?.focus();
     const parsed = classifyConnectInput(txt);
-    if (parsed.kind === 'mesh') {
+    if (parsed.kind === 'phrase_server') {
+      showToast(`已识别暗号与专属服务器 ${parsed.server}，点「启用暗号并连接」即可`);
+    } else if (parsed.kind === 'mesh') {
       showToast(parsed.hasPin ? '已粘贴连接码（含 PIN），点「绑定并进入桌面」即可' : '已粘贴连接码，点「立即绑定」即可');
     } else if (parsed.kind === 'direct') {
       showToast(parsed.pin ? '已识别地址与 PIN，点「连接桌面」即可' : '已粘贴地址，请输入 PIN 后连接');
@@ -2740,10 +3199,53 @@ function bindEvents() {
     inp.type = reveal ? 'text' : 'password';
     $('btnCmPhraseToggle').textContent = reveal ? '隐藏' : '显示';
   });
+  $('cmPhraseInput')?.addEventListener('input', () => {
+    if (app.cmMsg && app.cmMsg.type === 'err') setCmMessage('', '');
+    updatePassphraseHint();
+  });
   $('cmPhraseInput')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') handlePassphraseJoin();
   });
   $('btnCmPhraseJoin')?.addEventListener('click', handlePassphraseJoin);
+  $('btnCmRelayConfig')?.addEventListener('click', openRelayModal);
+  $('btnCmRelayReset')?.addEventListener('click', handleResetDefaultRelay);
+  $('btnMeshOpenRelay')?.addEventListener('click', openRelayModal);
+
+  // Self-Hosted Relay Quick Setup Modal
+  $('btnRmClose')?.addEventListener('click', closeRelayModal);
+  $('relayModal')?.addEventListener('click', (e) => {
+    if (e.target === $('relayModal')) closeRelayModal();
+  });
+  document.querySelectorAll('[data-rm-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchRelayTab(btn.dataset.rmTab));
+  });
+  $('rmServerInput')?.addEventListener('input', () => {
+    renderRelayModal();
+    clearTimeout(app.rmGuideTimer);
+    app.rmGuideTimer = setTimeout(() => fetchRelayGuide(false), 260);
+  });
+  $('rmServerInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') handleApplyRelayServer();
+  });
+  $('chkRmWhitelist')?.addEventListener('change', () => fetchRelayGuide(false));
+  $('btnRmRegenSec')?.addEventListener('click', () => {
+    fetchRelayGuide(true);
+    showToast('已生成新的随机中转密钥');
+  });
+  $('btnRmCopyCmd')?.addEventListener('click', () => {
+    const cmd = currentRelayCmdText();
+    if (!cmd) return;
+    copyTextSafe(cmd);
+    const label = app.rmTab === 'docker' ? 'Docker 命令' : (app.rmTab === 'bt' ? '宝塔启动命令' : 'Linux 一键部署命令');
+    showToast(`已复制 ${label}`);
+  });
+  $('btnRmDlLinux')?.addEventListener('click', () => {
+    const u = (app.rmGuide && app.rmGuide.linux_dl_url) || 'https://github.com/EasyTier/EasyTier/releases';
+    apiPost('/api/hub/open-url', { url: u });
+  });
+  $('btnRmProbe')?.addEventListener('click', handleProbeRelayServer);
+  $('btnRmApply')?.addEventListener('click', handleApplyRelayServer);
+  $('btnRmResetDefault')?.addEventListener('click', handleResetDefaultRelay);
   $('btnCmMeshStop')?.addEventListener('click', async () => {
     await handleMeshStop();
     renderConnectModal();

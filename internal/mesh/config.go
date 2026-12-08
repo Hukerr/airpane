@@ -20,6 +20,7 @@ import (
 
 const (
 	DefaultPeerNode   = "tcp://et-cn-02.kivotos.online:11010"
+	DefaultRelayPort  = 11010
 	DefaultRPCPortal  = "127.0.0.1:15898"
 	DefaultListenPort = 29488
 	DefaultDevName    = "easytier-ap"
@@ -158,6 +159,8 @@ type Status struct {
 	ConnectedRelays  int          `json:"connected_relays"`
 	TotalRelays      int          `json:"total_relays"`
 	RelayWarning     string       `json:"relay_warning,omitempty"`
+	CustomRelay      bool         `json:"custom_relay"`
+	CustomServer     string       `json:"custom_server,omitempty"`
 	DefaultPeers     []string     `json:"default_peers,omitempty"`
 	ElevatedDaemon   bool         `json:"elevated_daemon"`
 	ElevatedTask     bool         `json:"elevated_task"`
@@ -271,7 +274,170 @@ func IsValidPeerURI(raw string) bool {
 	return err == nil && p >= 1 && p <= 65535
 }
 
-// CleanPeerList splits comma/semicolon/newline-separated peer entries, deduplicates, and filters invalid URIs.
+func isAllDigitLabels(host string) bool {
+	parts := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isValidPeerDomain(host string) bool {
+	h := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if len(h) < 3 || len(h) > 253 || !strings.Contains(h, ".") {
+		return false
+	}
+	if isAllDigitLabels(h) {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	hasAlpha := false
+	for i := 0; i < len(tld); i++ {
+		c := tld[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasAlpha = true
+			break
+		}
+	}
+	return hasAlpha
+}
+
+func isValidPeerHost(host string) (string, bool) {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return "", false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if ip.IsUnspecified() || ip.IsMulticast() {
+			return "", false
+		}
+		return ip.String(), true
+	}
+	if isValidPeerDomain(h) {
+		return strings.ToLower(strings.TrimSuffix(h, ".")), true
+	}
+	return "", false
+}
+
+// ParseBarePeerHostPort parses a scheme-less server address such as "203.0.113.10",
+// "203.0.113.10:12010", "relay.example.com", "relay.example.com:11010", or "[2001:db8::1]:11010".
+// When no port is supplied, DefaultRelayPort (11010) is used.
+func ParseBarePeerHostPort(raw string) (hostPort, host string, port int, ok bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.ReplaceAll(s, "：", ":")
+	s = strings.ReplaceAll(s, "。", ".")
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 253 || strings.Contains(s, "://") {
+		return "", "", 0, false
+	}
+	if strings.ContainsAny(s, " \t\r\n\"'`$;|&<>\\/?#@") {
+		return "", "", 0, false
+	}
+
+	port = DefaultRelayPort
+	rawHost := s
+	if strings.HasPrefix(s, "[") {
+		closeIdx := strings.IndexByte(s, ']')
+		if closeIdx <= 1 {
+			return "", "", 0, false
+		}
+		if closeIdx == len(s)-1 {
+			rawHost = s[1:closeIdx]
+		} else {
+			h, pStr, err := net.SplitHostPort(s)
+			if err != nil {
+				return "", "", 0, false
+			}
+			p, err := strconv.Atoi(pStr)
+			if err != nil || p < 1 || p > 65535 {
+				return "", "", 0, false
+			}
+			rawHost = h
+			port = p
+		}
+	} else if ip := net.ParseIP(s); ip != nil {
+		rawHost = ip.String()
+	} else if strings.Contains(s, ":") {
+		if strings.Count(s, ":") > 1 {
+			return "", "", 0, false
+		}
+		h, pStr, err := net.SplitHostPort(s)
+		if err != nil {
+			return "", "", 0, false
+		}
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return "", "", 0, false
+		}
+		rawHost = h
+		port = p
+	}
+
+	cleanHost, valid := isValidPeerHost(rawHost)
+	if !valid {
+		return "", "", 0, false
+	}
+	return net.JoinHostPort(cleanHost, strconv.Itoa(port)), cleanHost, port, true
+}
+
+// ExpandPeerEntry expands a single peer token into one or more validated EasyTier URIs.
+// Bare IP/domain/host:port entries automatically expand to UDP (preferred) + TCP on port 11010 (or explicit port).
+func ExpandPeerEntry(raw string) []string {
+	s := strings.TrimSpace(raw)
+	s = strings.ReplaceAll(s, "：", ":")
+	s = strings.ReplaceAll(s, "。", ".")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if strings.Contains(s, "://") {
+		if IsValidPeerURI(s) {
+			return []string{s}
+		}
+		// Convenience: allow tcp://host or udp://host without explicit port -> default :11010.
+		idx := strings.Index(s, "://")
+		scheme := strings.ToLower(s[:idx])
+		if scheme == "tcp" || scheme == "udp" {
+			if hp, _, _, ok := ParseBarePeerHostPort(s[idx+3:]); ok {
+				cand := scheme + "://" + hp
+				if IsValidPeerURI(cand) {
+					return []string{cand}
+				}
+			}
+		}
+		return nil
+	}
+	if hp, _, _, ok := ParseBarePeerHostPort(s); ok {
+		return []string{"udp://" + hp, "tcp://" + hp}
+	}
+	return nil
+}
+
+// CleanPeerList splits comma/semicolon/newline-separated peer entries, expands bare IP/domain entries
+// to UDP+TCP (default port 11010), deduplicates, and filters invalid URIs.
 func CleanPeerList(raw []string) []string {
 	seen := make(map[string]bool)
 	var out []string
@@ -280,29 +446,77 @@ func CleanPeerList(raw []string) []string {
 			return r == ',' || r == '，' || r == ';' || r == '；' || r == '\n' || r == '\r'
 		})
 		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-			// Convenience: if user pastes host:port without scheme, default to tcp://
-			if !strings.Contains(p, "://") && strings.Contains(p, ":") {
-				p = "tcp://" + p
-			}
-			if !IsValidPeerURI(p) {
-				continue
-			}
-			key := strings.ToLower(p)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, p)
-			if len(out) >= 8 {
-				return out
+			for _, expanded := range ExpandPeerEntry(p) {
+				key := strings.ToLower(expanded)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				out = append(out, expanded)
+				if len(out) >= 8 {
+					return out
+				}
 			}
 		}
 	}
 	return out
+}
+
+func formatServerLabel(host string, port int) string {
+	if port == 0 || port == DefaultRelayPort {
+		return host
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// SummarizeCustomServer describes whether peers use a custom (non-default) relay and returns
+// a compact display label such as "203.0.113.10" or "relay.example.com:12010".
+func SummarizeCustomServer(peers []string) (custom bool, label string, port int) {
+	if len(peers) == 0 || isDefaultPeerList(peers) {
+		return false, "", DefaultRelayPort
+	}
+	seen := make(map[string]bool)
+	firstLabel := ""
+	firstPort := DefaultRelayPort
+	for _, raw := range peers {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Host == "" {
+			continue
+		}
+		h, pStr, err := net.SplitHostPort(u.Host)
+		if err != nil || h == "" {
+			continue
+		}
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			p = DefaultRelayPort
+		}
+		lbl := formatServerLabel(h, p)
+		key := strings.ToLower(lbl)
+		if !seen[key] {
+			seen[key] = true
+			if firstLabel == "" {
+				firstLabel = lbl
+				firstPort = p
+			}
+		}
+	}
+	if firstLabel == "" {
+		return true, "", DefaultRelayPort
+	}
+	if len(seen) == 1 {
+		return true, firstLabel, firstPort
+	}
+	return true, fmt.Sprintf("%s 等 %d 个节点", firstLabel, len(seen)), firstPort
+}
+
+func hasNonEmptyEntry(items []string) bool {
+	for _, item := range items {
+		if strings.TrimSpace(item) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateConfig checks user-editable network fields before launching easytier-core.
@@ -361,6 +575,84 @@ type InvitePayload struct {
 	Hostname      string   `json:"hostname,omitempty"`
 	LANAddr       string   `json:"lan_addr,omitempty"`
 	VirtualIP     string   `json:"virtual_ip,omitempty"`
+}
+
+var commonFreeEmailDomains = map[string]bool{
+	"gmail.com":      true,
+	"qq.com":         true,
+	"163.com":        true,
+	"126.com":        true,
+	"outlook.com":    true,
+	"hotmail.com":    true,
+	"live.com":       true,
+	"icloud.com":     true,
+	"me.com":         true,
+	"foxmail.com":    true,
+	"yahoo.com":      true,
+	"sina.com":       true,
+	"sohu.com":       true,
+	"aliyun.com":     true,
+	"yeah.net":       true,
+	"proton.me":      true,
+	"protonmail.com": true,
+	"pm.me":          true,
+}
+
+var trailingBadPortRe = regexp.MustCompile(`:\d+$`)
+
+func looksLikeMistypedServer(raw string) bool {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "：", ":"), "。", "."))
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	if strings.Contains(low, "://") {
+		return true
+	}
+	if strings.Contains(s, ".") && isAllDigitLabels(strings.SplitN(s, ":", 2)[0]) {
+		return true
+	}
+	if trailingBadPortRe.MatchString(s) && (strings.Contains(s, ".") || strings.HasPrefix(s, "[")) {
+		return true
+	}
+	return false
+}
+
+// ParsePassphraseInput supports both plain passphrases ("home-pc-8866") and
+// one-line self-hosted server syntax ("home-pc-8866@203.0.113.10" or "home-pc-8866@relay.example.com:12010").
+// Common free email domains without explicit port/scheme (e.g. "alice@qq.com") and passwords containing '@'
+// (e.g. "P@ssw0rd123") are kept intact as plain passphrases.
+func ParsePassphraseInput(raw string) (phrase string, peers []string, serverLabel string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil, "", fmt.Errorf("暗号至少需要 %d 个字符（建议字母+数字，例如 home-pc-8866）", passphraseMinRunes)
+	}
+	atIdx := strings.LastIndexAny(s, "@＠")
+	if atIdx >= 0 {
+		sepLen := 1
+		if strings.HasPrefix(s[atIdx:], "＠") {
+			sepLen = len("＠")
+		}
+		left := strings.TrimSpace(s[:atIdx])
+		right := strings.TrimSpace(s[atIdx+sepLen:])
+		if right != "" {
+			normRight := strings.ToLower(strings.TrimSuffix(strings.ReplaceAll(strings.ReplaceAll(right, "：", ":"), "。", "."), "."))
+			isBareFreeEmail := !strings.Contains(normRight, "://") && !strings.Contains(normRight, ":") && commonFreeEmailDomains[normRight]
+			if !isBareFreeEmail {
+				if expanded := CleanPeerList([]string{right}); len(expanded) > 0 {
+					if left == "" {
+						return "", nil, "", fmt.Errorf("请在 @ 前填写暗号（至少 %d 个字符，例如 home-pc-8866@%s）", passphraseMinRunes, right)
+					}
+					_, lbl, _ := SummarizeCustomServer(expanded)
+					return left, expanded, lbl, nil
+				}
+				if looksLikeMistypedServer(right) {
+					return "", nil, "", fmt.Errorf("服务器地址格式无效，请填写有效的 IP 或域名（例如 203.0.113.10 或 relay.example.com:11010）")
+				}
+			}
+		}
+	}
+	return s, nil, "", nil
 }
 
 // DeriveCredentialsFromPassphrase deterministically derives a high-entropy EasyTier network name

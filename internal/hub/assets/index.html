@@ -420,6 +420,15 @@
                       <button id="btnMeshUninstall" type="button" class="btn btn-danger xs hidden">卸载</button>
                     </div>
                   </div>
+                  <div class="set-row">
+                    <div class="set-info">
+                      <div class="set-title">专属服务器（自建节点）</div>
+                      <div class="set-desc" id="meshRelayDesc">当前：默认公益节点 · 支持只填 IP 自动补 UDP/TCP 11010</div>
+                    </div>
+                    <div class="set-ctrl">
+                      <button id="btnMeshOpenRelay" type="button" class="btn btn-secondary xs">配置 / 部署命令</button>
+                    </div>
+                  </div>
                   <div class="form-row">
                     <label for="meshAdvName">网络名称</label>
                     <input id="meshAdvName" type="text" maxlength="64" placeholder="自动生成，如 ap-k7m4x9q2" />
@@ -430,7 +439,7 @@
                   </div>
                   <div class="form-row">
                     <label for="meshAdvPeers">引导节点</label>
-                    <input id="meshAdvPeers" type="text" placeholder="多个节点用英文逗号分隔，留空使用默认" />
+                    <input id="meshAdvPeers" type="text" placeholder="可直接填 IP/域名（如 203.0.113.10，自动补 UDP+TCP 11010）" />
                   </div>
                   <div class="form-row">
                     <label for="meshAdvIPv4">指定虚拟 IP</label>
@@ -605,7 +614,7 @@
       <div id="cmPaneCode" class="cm-pane">
         <div class="cm-label">连另一台电脑</div>
         <div class="cm-input-row">
-          <input id="cmInput" class="cm-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴连接码、IP 地址，或微信整段消息" />
+          <input id="cmInput" class="cm-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴连接码、IP 地址，或 暗号@服务器IP" />
           <button id="btnCmPaste" type="button" class="btn btn-secondary sm">粘贴</button>
         </div>
         <div id="cmDetectHint" class="cm-detect-hint hidden"></div>
@@ -640,15 +649,23 @@
 
       <!-- TAB B: Serverless Shared Passphrase ("Same Account" Experience) -->
       <div id="cmPanePhrase" class="cm-pane hidden">
-        <p class="cm-phrase-desc">在你的所有电脑上输入<strong>同一句暗号</strong>（至少 6 位），免注册、免复制长链接，自动出现在「我的设备」中。</p>
+        <p class="cm-phrase-desc">在你的所有电脑上输入<strong>同一句暗号</strong>（至少 6 位）；走自建服务器可直接写 <code class="mono-inline">暗号@服务器IP</code> 一行直连。</p>
         <div class="cm-input-row">
-          <input id="cmPhraseInput" class="cm-input" type="password" maxlength="128" autocomplete="off" spellcheck="false" placeholder="输入自定义暗号，例如 home-pc-8866" />
+          <input id="cmPhraseInput" class="cm-input" type="password" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例如 home-pc-8866 或 home-pc-8866@203.0.113.10" />
           <button id="btnCmPhraseToggle" type="button" class="btn btn-secondary sm">显示</button>
         </div>
+        <div id="cmPhraseHint" class="cm-detect-hint hidden"></div>
         <div class="cm-act-row">
           <button id="btnCmPhraseJoin" type="button" class="btn btn-primary cm-flex-btn">启用暗号并互通</button>
         </div>
         <div class="cm-footnote">暗号仅在本地通过 PBKDF2-SHA256 派生加密密钥，不经过任何账号服务器；首次进入桌面仍需校验 6 位 PIN 码。</div>
+        <div class="cm-relay-bar">
+          <span id="cmRelayLabel" class="cm-relay-label">当前线路：默认公益节点</span>
+          <div class="cm-relay-acts">
+            <button id="btnCmRelayConfig" type="button" class="link-btn">使用我的服务器</button>
+            <button id="btnCmRelayReset" type="button" class="link-btn hidden">恢复默认</button>
+          </div>
+        </div>
 
         <div id="cmPeersWrap" class="cm-peers-wrap hidden">
           <div class="cm-peers-head">
@@ -685,6 +702,66 @@
           <span>开启开机自启后，重启可免弹窗自动在线</span>
           <button id="btnCmEnableElev" type="button" class="link-btn">一键开启</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Self-Hosted Relay Quick Setup Modal -->
+  <div id="relayModal" class="modal-backdrop relay-modal-backdrop hidden">
+    <div class="modal-card relay-modal-card" role="dialog" aria-modal="true" aria-labelledby="rmTitle">
+      <div class="cm-head">
+        <div class="cm-head-left">
+          <h3 id="rmTitle">我的专属服务器</h3>
+          <span id="rmStatusPill" class="cm-pill hidden"></span>
+        </div>
+        <button id="btnRmClose" type="button" class="tool-btn sm-tool" title="关闭 (Esc)" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="rm-step">
+        <div class="rm-step-head">
+          <span class="rm-step-title">服务器 IP 或域名</span>
+          <span class="rm-step-sub">自动补全 UDP + TCP <span id="rmPortText">11010</span></span>
+        </div>
+        <div class="cm-input-row">
+          <input id="rmServerInput" class="cm-input mono-input" type="text" autocomplete="off" spellcheck="false" placeholder="例如 203.0.113.10 或 relay.example.com:11010" />
+          <button id="btnRmProbe" type="button" class="btn btn-secondary sm">测通</button>
+          <button id="btnRmApply" type="button" class="btn btn-primary sm">应用</button>
+        </div>
+        <div id="rmProbeResult" class="rm-probe-box hidden"></div>
+      </div>
+
+      <div class="cm-sep"><span>还没在服务器部署？复制一行命令（只需一次）</span></div>
+
+      <div class="rm-step">
+        <div class="rm-cmd-bar">
+          <div class="seg-ctrl rm-tabs" role="tablist" aria-label="部署方式">
+            <button id="rmTabLinux" type="button" class="seg-btn active" data-rm-tab="linux" role="tab">Linux 一键</button>
+            <button id="rmTabDocker" type="button" class="seg-btn" data-rm-tab="docker" role="tab">Docker</button>
+            <button id="rmTabBt" type="button" class="seg-btn" data-rm-tab="bt" role="tab">宝塔守护</button>
+          </div>
+          <div class="rm-cmd-tools">
+            <button id="btnRmRegenSec" type="button" class="link-btn">换密钥</button>
+            <button id="btnRmCopyCmd" type="button" class="btn btn-secondary xs">复制命令</button>
+          </div>
+        </div>
+        <pre id="rmCmdBox" class="rm-cmd-box">正在生成部署命令...</pre>
+        <div class="rm-opt-row">
+          <label class="cm-check">
+            <input type="checkbox" id="chkRmWhitelist" checked />
+            <span>仅允许当前网络（<code id="rmWhitelistTag" class="mono-inline">--</code>，防蹭流量）</span>
+          </label>
+          <button id="btnRmDlLinux" type="button" class="link-btn hidden">下载 Linux 包</button>
+        </div>
+        <div id="rmCmdTip" class="cm-footnote">请在云控制台安全组与系统防火墙放行 11010（TCP 和 UDP）。更换暗号或口令后网络名会变化，需同步更新白名单。</div>
+      </div>
+
+      <div class="rm-foot">
+        <button id="btnRmResetDefault" type="button" class="btn btn-secondary xs hidden">恢复默认公益节点</button>
+        <span class="rm-foot-tip">切好后，另一台粘贴「本机连接码」或输 <code class="mono-inline">暗号@IP</code> 即可跟随。</span>
       </div>
     </div>
   </div>

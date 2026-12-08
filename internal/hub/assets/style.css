@@ -2476,3 +2476,174 @@ html[data-theme="light"] .dev-item.active {
   font-size: 11.5px;
   color: var(--text-2);
 }
+
+/* Quiet self-hosted relay bar & quick-setup modal */
+.cm-relay-bar {
+  margin-top: 12px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.cm-relay-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-relay-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.relay-modal-backdrop {
+  z-index: 68;
+}
+.relay-modal-card {
+  width: min(540px, calc(100vw - 28px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+}
+.rm-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rm-step-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rm-step-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.rm-step-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.mono-input {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12.5px;
+}
+.rm-probe-box {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  line-height: 1.45;
+}
+.rm-probe-box.ok {
+  border-color: color-mix(in srgb, var(--green) 36%, transparent);
+}
+.rm-probe-box.err {
+  border-color: color-mix(in srgb, var(--red) 34%, transparent);
+  color: var(--red);
+}
+.rm-probe-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rm-probe-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  background: var(--input-bg);
+  border: 1px solid var(--hairline);
+  color: var(--text-2);
+}
+.rm-probe-chip.ok {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 34%, transparent);
+  background: var(--green-soft);
+}
+.rm-probe-chip.fail {
+  color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 30%, transparent);
+  background: var(--red-soft);
+}
+.rm-probe-note {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.rm-cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rm-tabs .seg-btn {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+.rm-cmd-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+}
+.rm-cmd-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 148px;
+  overflow-y: auto;
+  user-select: text;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.rm-cmd-box::-webkit-scrollbar { width: 6px; height: 6px; }
+.rm-cmd-box::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+.rm-cmd-box::-webkit-scrollbar-track { background: transparent; }
+.rm-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.rm-foot {
+  margin-top: 14px;
+  padding-top: 11px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.rm-foot-tip {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.45;
+}
