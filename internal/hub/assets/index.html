@@ -359,6 +359,19 @@
 
             <!-- Quiet Collapsed Advanced Network Options (everyday pairing lives in + modal!) -->
             <div class="inset-group set-group-gap">
+              <details class="mesh-adv">
+                <summary class="mesh-adv-sum">个人异地中继<span class="mesh-adv-tag" id="personalRelayState">可选</span></summary>
+                <div class="mesh-adv-body">
+                  <div class="set-desc">使用自己的 AirPane 中继服务器时，只需在被控电脑设置一次。保存后重新复制配对码。</div>
+                  <div class="form-row"><label for="relayAddress">服务器地址</label><input id="relayAddress" placeholder="地址:9480" /></div>
+                  <div class="form-row"><label for="relayIdentity">服务器指纹</label><input id="relayIdentity" autocomplete="off" /></div>
+                  <div class="form-row"><label for="relayKey">注册密钥</label><input id="relayKey" type="password" autocomplete="off" /></div>
+                  <div class="set-ctrl">
+                    <button id="btnClearRelay" class="btn btn-secondary xs">停用</button>
+                    <button id="btnSaveRelay" class="btn btn-primary xs">保存中继</button>
+                  </div>
+                </div>
+              </details>
               <details id="meshAdvDetails" class="mesh-adv">
                 <summary class="mesh-adv-sum">
                   <span>高级网络选项（防火墙与跨网引擎）</span>
@@ -519,8 +532,8 @@
               </div>
               <div class="set-row">
                 <div class="set-info">
-                  <div class="set-title">仅限局域网与已绑定设备接入</div>
-                  <div class="set-desc">关闭公网直连，只允许局域网及已配对设备访问</div>
+                  <div class="set-title">仅允许局域网与虚拟组网接入</div>
+                  <div class="set-desc">同时停用公网直连和个人异地中继</div>
                 </div>
                 <label class="apple-switch"><input type="checkbox" id="swLanAndVpnOnly" /><span class="slider"></span></label>
               </div>
@@ -536,6 +549,18 @@
                   <button id="btnTpDisconnectAll" class="btn btn-danger xs hidden">全部断开</button>
                 </div>
               </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-title">仅用一次性配对码新增授权</div>
+                  <div class="set-desc">开启后，已授权电脑仍可使用。其他电脑需要本机生成的新配对码。</div>
+                </div>
+                <label class="apple-switch"><input type="checkbox" id="swPairedOnly" /><span class="slider"></span></label>
+              </div>
+              <div class="set-row"><div class="set-info">
+                <div class="set-title">已授权访问本机的电脑</div>
+                <div id="localIdentity" class="set-desc"></div>
+              </div></div>
+              <div id="trustedDevices"></div>
             </div>
           </div>
 
@@ -648,13 +673,18 @@
             <div class="cm-share-meta mono" id="cmHostMeta">--</div>
           </div>
           <div class="cm-share-btns">
-            <button id="btnCmCopyLan" type="button" class="btn btn-secondary sm cm-flex-btn" title="同一局域网内直接使用">复制局域网地址和 PIN</button>
-            <button id="btnCmCopyCode" type="button" class="btn btn-primary sm cm-flex-btn">复制异地连接码</button>
+            <button id="btnCmInvite" type="button" class="btn btn-primary sm cm-flex-btn">复制一次性配对码</button>
+            <button id="btnCmCopyCode" type="button" class="btn btn-secondary sm cm-flex-btn">复制组网连接码</button>
           </div>
+          <div id="inviteHint" class="set-desc">配对码 10 分钟内有效。异地访问可用个人中继或组网连接码。</div>
+          <details>
+            <summary class="set-desc">兼容旧版与手动连接</summary>
+            <button id="btnCmCopyLan" type="button" class="link-btn" title="同一局域网内直接使用">复制局域网地址和 PIN</button>
           <label class="cm-check">
-            <input type="checkbox" id="chkCmIncludePin" checked />
-            <span>连接码附带 PIN（绑自己的电脑，对方粘贴直接进桌面）</span>
+            <input type="checkbox" id="chkCmIncludePin" />
+            <span>组网连接码附带本机 PIN</span>
           </label>
+          </details>
         </div>
       </div>
 

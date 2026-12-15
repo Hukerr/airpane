@@ -194,6 +194,7 @@ type SessionSnapshot struct {
 
 // Session manages a single WebRTC peer connection (one client window) on the host.
 type Session struct {
+	peerID string
 	ID          string
 	RemoteAddr  string
 	ConnectedAt time.Time
@@ -451,6 +452,11 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	rtcCfg := webrtc.Configuration{}
 	if remoteSignal {
 		rtcCfg.ICEServers = []webrtc.ICEServer{{URLs: defaultRemoteSTUNServers}}
+		if relay := srv.cfgStore.Get().Relay.ICE(); relay != nil {
+			rtcCfg.ICEServers = append(rtcCfg.ICEServers, webrtc.ICEServer{
+				URLs: relay.URLs, Username: relay.Username, Credential: relay.Credential,
+			})
+		}
 	}
 	pc, err := api.NewPeerConnection(rtcCfg)
 	if err != nil {
@@ -590,6 +596,9 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("SetLocalDescription: %w", err)
 	}
 	gatherCap := 650 * time.Millisecond
+	if len(rtcCfg.ICEServers) > 1 {
+		gatherCap = 2500 * time.Millisecond
+	}
 	if !remoteSignal {
 		gatherCap = 450 * time.Millisecond
 	}

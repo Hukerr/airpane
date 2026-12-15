@@ -31,6 +31,7 @@ import (
 	"airpane/internal/discovery"
 	"airpane/internal/host"
 	"airpane/internal/mesh"
+	"airpane/internal/peer"
 	"airpane/internal/protocol"
 	"airpane/internal/updater"
 	"airpane/internal/winapi"
@@ -42,6 +43,7 @@ type OutgoingSession struct {
 	DeviceID  string `json:"device_id,omitempty"`
 	Phase     string `json:"phase"`
 	revision  uint64
+	bridge    *windowBridge
 	WindowKey string `json:"window_key"`
 	Addr      string `json:"addr"`
 	Alias     string `json:"alias"`
@@ -535,8 +537,16 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 	cmd := exec.Command(exe, args...)
 	// Pass PIN and Hub token via env vars (not CLI args) so other local processes cannot inspect them!
 	cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+req.PIN, "AIRPANE_HUB_TOKEN="+d.hubToken)
+	bridge, err := d.bridge(addr, req.PIN)
+	if err != nil {
+		return OutgoingSession{}, false, err
+	}
+	if bridge != nil {
+		cmd.Env = append(cmd.Env, "AIRPANE_BRIDGE="+bridge.base)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
+		bridge.Close()
 		return OutgoingSession{}, false, err
 	}
 	pid := cmd.Process.Pid
@@ -547,6 +557,7 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 	sess := OutgoingSession{
 		ID:        sessID,
 		DeviceID:  deviceID,
+		bridge:    bridge,
 		Phase:     "connecting",
 		WindowKey: winKey,
 		Addr:      addr,
@@ -566,6 +577,7 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 
 	go func() {
 		_ = cmd.Wait()
+		bridge.Close()
 		d.sessMu.Lock()
 		delete(d.outgoing, sessID)
 		delete(d.sessCmds, sessID)
@@ -614,8 +626,16 @@ func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+pin)
+	bridge, err := d.bridge(normAddr, pin)
+	if err != nil {
+		return false, err
+	}
+	if bridge != nil {
+		cmd.Env = append(cmd.Env, "AIRPANE_BRIDGE="+bridge.base)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
+		bridge.Close()
 		return false, err
 	}
 	pid := cmd.Process.Pid
@@ -636,6 +656,7 @@ func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool
 
 	go func() {
 		_ = cmd.Wait()
+		bridge.Close()
 		d.sessMu.Lock()
 		if cur, ok := d.filesProcs[key]; ok && cur == entry {
 			delete(d.filesProcs, key)
@@ -742,7 +763,11 @@ func (d *daemonController) handleSessionResolve(w http.ResponseWriter, r *http.R
 		addDiscoveredRoutes(&saved, hosts, <-peers)
 		stop()
 	}
-	writeJSON(w, d.probeDeviceRoutes(ctx, saved, true, failedAddr))
+	res := d.probeDeviceRoutes(ctx, saved, true, failedAddr)
+	if res.AuthOK && s != nil && s.bridge != nil && res.Info != nil && res.Info.PeerID == saved.PeerID {
+		s.bridge.target.Store(res.ActiveAddr)
+	}
+	writeJSON(w, res)
 }
 
 func addDiscoveredRoutes(saved *SavedDevice, hosts []protocol.DiscoveryPacket, peers []discovery.MeshPeer) {
@@ -878,6 +903,9 @@ func isSameAsSelf(mac, hostname, selfMAC, selfHostname string) bool {
 }
 
 func matchesSavedIdentity(saved SavedDevice, r ProbeResult, savedIsSelf bool, selfIPs map[string]bool, selfPort int, selfMAC, selfHostname string) bool {
+	if saved.PeerID != "" && r.Info != nil {
+		return saved.PeerID == r.Info.PeerID
+	}
 	resMAC := ""
 	if r.Info != nil {
 		resMAC = r.Info.MAC
@@ -946,6 +974,10 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "请输入有效的 IP:端口 或 [IPv6]:端口 地址（例如 192.168.1.10:9477）"}
 	}
 	routeKind, routeLabel, _ := protocol.ClassifyHostAddr(addr)
+	if id := authID(pin); id != "" {
+		saved, _ := d.savedPeer(id)
+		return d.secureProbe(ctx, addr, id, "", "", saved.Relay)
+	}
 	base := "http://" + addr
 
 	// Step 1: Fast unauthenticated /api/ping for reachability & RTT
@@ -998,6 +1030,7 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 	}
 
 	var pingData struct {
+		PeerID   string `json:"peer_id"`
 		OK       bool   `json:"ok"`
 		Hostname string `json:"hostname"`
 		Version  string `json:"version"`
@@ -1031,6 +1064,16 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 		NeedPIN:      pingData.PINReq && pin == "",
 	}
 	if !checkAuth && pingData.PINReq {
+		return res
+	}
+	if peer.ValidID(pingData.PeerID) && d.srv != nil {
+		if pin == "" && pingData.PINReq {
+			return res
+		}
+		return d.secureProbe(ctx, addr, pingData.PeerID, pin, "", peer.Relay{})
+	}
+	if d.srv != nil && pin != "" && routeKind != "lan" {
+		res.ErrorCode, res.ErrorHint = "upgrade", "请在对方电脑升级 AirPane 后再进行异地配对"
 		return res
 	}
 
@@ -1134,7 +1177,16 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 	savedList := d.devices.List()
 	var matchedSaved *SavedDevice
 	for i := range savedList {
+		if info.PeerID != "" && info.PeerID == savedList[i].PeerID {
+			matchedSaved = &savedList[i]
+			break
+		}
+	}
+	for i := range savedList {
 		sv := &savedList[i]
+		if matchedSaved != nil || (sv.PeerID != "" && info.PeerID != sv.PeerID) {
+			continue
+		}
 		if info.MAC != "" && strings.EqualFold(sv.MAC, info.MAC) {
 			matchedSaved = sv
 			break
@@ -1143,7 +1195,7 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 	if matchedSaved == nil && info.Hostname != "" {
 		for i := range savedList {
 			sv := &savedList[i]
-			if strings.EqualFold(sv.Hostname, info.Hostname) && !identityConflicts(info.MAC, info.Hostname, sv.MAC, sv.Hostname) {
+			if (sv.PeerID == "" || sv.PeerID == info.PeerID) && strings.EqualFold(sv.Hostname, info.Hostname) && !identityConflicts(info.MAC, info.Hostname, sv.MAC, sv.Hostname) {
 				matchedSaved = sv
 				break
 			}
@@ -1155,7 +1207,7 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 			if respIsSelf && !isSameAsSelf(sv.MAC, sv.Hostname, selfMAC, selfHostname) {
 				continue
 			}
-			if deviceHasAddr(*sv, addr) && !identityConflicts(info.MAC, info.Hostname, sv.MAC, sv.Hostname) {
+			if (sv.PeerID == "" || sv.PeerID == info.PeerID) && deviceHasAddr(*sv, addr) && !identityConflicts(info.MAC, info.Hostname, sv.MAC, sv.Hostname) {
 				matchedSaved = sv
 				break
 			}
@@ -1169,6 +1221,7 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 		}
 		d.devices.Upsert(SavedDevice{
 			ID:           saved.ID,
+			PeerID:       info.PeerID,
 			Alias:        alias,
 			Hostname:     info.Hostname,
 			Addr:         addr,
@@ -1240,6 +1293,9 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 	for _, ep := range saved.Endpoints {
 		addCand(ep.Addr, ep.Kind, ep.Label)
 	}
+	if saved.Relay.Valid() && peer.ValidID(saved.PeerID) {
+		addCand(peer.RelayAddr(saved.PeerID), "relay", "异地中继")
+	}
 	if len(cands) == 0 {
 		if len(skippedSelf) > 0 {
 			return ProbeResult{
@@ -1251,7 +1307,7 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "设备地址为空"}
 	}
 	if len(cands) == 1 {
-		res := d.inspectHost(ctx, cands[0].addr, saved.PIN, checkAuth, expectedHost)
+		res := d.inspectHost(ctx, cands[0].addr, saved.auth(), checkAuth, expectedHost)
 		if res.NetworkKind == "" || res.NetworkLabel == "" || (res.NetworkLabel == "虚拟组网" && cands[0].label != "") {
 			res.NetworkKind = cands[0].kind
 			res.NetworkLabel = cands[0].label
@@ -1265,13 +1321,13 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 		}
 		return res
 	}
-	cands = cands[:min(8, len(cands))]
+	cands = cands[:min(10, len(cands))]
 	pCtx, cancel := context.WithTimeout(ctx, 2600*time.Millisecond)
 	defer cancel()
 	replies := make(chan ProbeResult, len(cands))
 	for _, c := range cands {
 		go func() {
-			res := d.inspectHost(pCtx, c.addr, saved.PIN, checkAuth, expectedHost)
+			res := d.inspectHost(pCtx, c.addr, saved.auth(), checkAuth, expectedHost)
 			// Preserve explicit saved endpoint metadata (e.g. ZeroTier/EasyTier/WireGuard RFC1918 IPs
 			// or Tailscale) whenever the host's /api/info didn't already supply a specific endpoint match.
 			hasExplicitInfoMatch := false
@@ -1283,7 +1339,7 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 					}
 				}
 			}
-			if !hasExplicitInfoMatch && c.kind != "" {
+			if !hasExplicitInfoMatch && c.kind != "" && res.NetworkKind != "relay" {
 				res.NetworkKind = c.kind
 				if c.label != "" {
 					res.NetworkLabel = c.label
@@ -1531,7 +1587,7 @@ func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.
 	}
 	pin := ""
 	if saved != nil {
-		pin = saved.PIN
+		pin = saved.auth()
 	}
 	candAddr := net.JoinHostPort(remoteIP, strconv.Itoa(port))
 
@@ -1617,6 +1673,7 @@ func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.
 }
 
 func (d *daemonController) registerAPI(mux *http.ServeMux) {
+	d.registerPairing(mux)
 	mux.HandleFunc("/api/hub/wake", func(w http.ResponseWriter, r *http.Request) {
 		go d.openOrFocusHub()
 		writeJSON(w, map[string]any{"ok": true})
@@ -1711,6 +1768,13 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}
 		}
 		findSaved := func(h protocol.DiscoveryPacket) *SavedDevice {
+			if h.PeerID != "" {
+				for i := range savedSnapshot {
+					if savedSnapshot[i].PeerID == h.PeerID {
+						return &savedSnapshot[i]
+					}
+				}
+			}
 			port := h.Port
 			if port <= 0 {
 				port = protocol.DefaultHTTPPort
@@ -1723,18 +1787,27 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}
 			for i := range savedSnapshot {
 				sv := &savedSnapshot[i]
+				if h.PeerID != "" && sv.PeerID != "" && sv.PeerID != h.PeerID {
+					continue
+				}
 				if h.MAC != "" && strings.EqualFold(sv.MAC, h.MAC) {
 					return sv
 				}
 			}
 			for i := range savedSnapshot {
 				sv := &savedSnapshot[i]
+				if h.PeerID != "" && sv.PeerID != "" && sv.PeerID != h.PeerID {
+					continue
+				}
 				if h.Hostname != "" && strings.EqualFold(sv.Hostname, h.Hostname) && !identityConflicts(h.MAC, h.Hostname, sv.MAC, sv.Hostname) {
 					return sv
 				}
 			}
 			for i := range savedSnapshot {
 				sv := &savedSnapshot[i]
+				if h.PeerID != "" && sv.PeerID != "" && sv.PeerID != h.PeerID {
+					continue
+				}
 				if (deviceHasAddr(*sv, hAddr) || (repAddr != "" && deviceHasAddr(*sv, repAddr))) && !identityConflicts(h.MAC, h.Hostname, sv.MAC, sv.Hostname) {
 					return sv
 				}
@@ -1791,7 +1864,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				addr := net.JoinHostPort(mp.IP, strconv.Itoa(mp.Port))
 				pin := ""
 				if sv != nil {
-					pin = sv.PIN
+					pin = sv.auth()
 				}
 				pCtx, cancel := context.WithTimeout(r.Context(), 2400*time.Millisecond)
 				pr := d.probeHost(pCtx, addr, pin, pin != "")
@@ -1867,6 +1940,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				d.devices.Upsert(updDev)
 			} else {
 				id := normalizeDeviceID(SavedDevice{
+					PeerID:   h.PeerID,
 					MAC:      h.MAC,
 					Hostname: h.Hostname,
 					Addr:     net.JoinHostPort(h.IP, strconv.Itoa(h.Port)),
@@ -1969,7 +2043,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				continue
 			}
 			// If UDP already failed on LAN yet device has NO alternate endpoints, keep the fresh LAN diagnostic!
-			if matchedSavedIDs[sv.ID] && len(sv.Endpoints) <= 1 {
+			if matchedSavedIDs[sv.ID] && len(sv.Endpoints) <= 1 && !sv.Relay.Valid() {
 				continue
 			}
 			sv := sv
@@ -1980,7 +2054,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			go func() {
 				defer wg.Done()
 				defer func() { _ = recover() }()
-				res := d.probeSavedDevice(r.Context(), sv, sv.PIN != "")
+				res := d.probeSavedDevice(r.Context(), sv, sv.auth() != "")
 				pMu.Lock()
 				if res.Online || !matchedSavedIDs[sv.ID] {
 					probes[sv.ID] = res
@@ -2021,6 +2095,11 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			if sv, ok := d.devices.Get(req.DeviceID); ok {
 				if strings.TrimSpace(req.PIN) != "" {
 					sv.PIN = strings.TrimSpace(req.PIN)
+					if authID(sv.PIN) == "" && sv.PeerID != "" {
+						res := d.secureProbe(r.Context(), sv.Addr, sv.PeerID, sv.PIN, "", sv.Relay)
+						writeJSON(w, res)
+						return
+					}
 				}
 				if strings.TrimSpace(req.Addr) != "" {
 					sv.Addr = normalizeHostAddr(req.Addr)
@@ -2048,10 +2127,16 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			http.Error(w, "invalid thumbnail url", http.StatusBadRequest)
 			return
 		}
-		if pin != "" {
+		cli := d.httpCli
+		if id := authID(pin); id != "" {
+			saved, _ := d.savedPeer(id)
+			req.URL.Scheme = "https"
+			cli = &http.Client{Transport: d.srv.Identity().Transport(id, saved.Relay), Timeout: 6 * time.Second}
+			defer cli.CloseIdleConnections()
+		} else if pin != "" {
 			req.Header.Set("X-AirPane-PIN", pin)
 		}
-		resp, err := d.httpCli.Do(req)
+		resp, err := cli.Do(req)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -2206,6 +2291,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/api/hub/host/config", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			PIN               string `json:"pin"`
+			PairedOnly        *bool  `json:"paired_only"`
 			AllowControl      bool   `json:"allow_control"`
 			AllowPreview      bool   `json:"allow_preview"`
 			AutoPrivacyScreen bool   `json:"auto_privacy_screen"`
@@ -2226,6 +2312,13 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		if req.PairedOnly != nil {
+			if err := d.srv.ConfigStore().Update(func(c *host.Config) { c.PairedOnly = *req.PairedOnly }); err != nil {
+				writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
+		d.srv.RefreshRelay()
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(false)})
 	})
 

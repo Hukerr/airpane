@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	Version              = "0.6.0-beta"
+	Version              = "0.7.0-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
@@ -225,6 +225,7 @@ type DisplayInfo struct {
 
 // HostInfo is returned by LAN UDP discovery and the HTTP /api/info endpoint.
 type HostInfo struct {
+	PeerID        string            `json:"peer_id,omitempty"`
 	Hostname      string            `json:"hostname"`
 	IP            string            `json:"ip"`
 	MAC           string            `json:"mac,omitempty"`
@@ -346,6 +347,7 @@ type FileEntry struct {
 
 // DiscoveryPacket is sent over UDP for zero-config LAN & Mesh host discovery.
 type DiscoveryPacket struct {
+	PeerID       string `json:"peer_id,omitempty"`
 	Magic        string `json:"magic"` // "AIRPANE_DISCOVER_V1" or "AIRPANE_HOST_V1"
 	Hostname     string `json:"hostname,omitempty"`
 	IP           string `json:"ip,omitempty"`

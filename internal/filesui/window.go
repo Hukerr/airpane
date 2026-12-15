@@ -25,6 +25,7 @@ var uiAssets embed.FS
 
 // Options configures the standalone Apple Finder-style dual-pane file transfer window.
 type Options struct {
+	Bridge           string
 	HostAddr         string
 	PIN              string
 	RemoteName       string
@@ -148,6 +149,9 @@ func Run(opts Options) error {
 	}
 
 	eng = NewEngine(opts.HostAddr, opts.PIN, pushQueue)
+	if opts.Bridge != "" {
+		eng.hostBase = opts.Bridge
+	}
 
 	// Throttled live speed/progress ticker (only pushes while transfers are active -> 0% idle overhead)
 	stopTick := make(chan struct{})

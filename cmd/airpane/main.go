@@ -108,6 +108,8 @@ func main() {
 	}
 	hubToken := os.Getenv("AIRPANE_HUB_TOKEN")
 	_ = os.Unsetenv("AIRPANE_HUB_TOKEN")
+	bridge := os.Getenv("AIRPANE_BRIDGE")
+	_ = os.Unsetenv("AIRPANE_BRIDGE")
 
 	// Role 1: Ephemeral Unified Hub Window (exits completely on close -> 100% WebView2 RAM reclaimed!)
 	if *hubURL != "" {
@@ -120,6 +122,7 @@ func main() {
 	// Role 2: Dedicated Remote Desktop Session Window
 	if *sessionMode {
 		opts := client.LaunchOptions{
+			Bridge:        bridge,
 			HostAddr:      *hostAddr,
 			PIN:           *pin,
 			Alias:         *alias,
@@ -143,6 +146,7 @@ func main() {
 	// Role 3: Dedicated Dual-Pane Full-Speed LAN File Manager Window
 	if *filesMode {
 		opts := filesui.Options{
+			Bridge:           bridge,
 			HostAddr:         *hostAddr,
 			PIN:              *pin,
 			RemoteName:       *alias,

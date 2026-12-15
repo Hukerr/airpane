@@ -38,6 +38,7 @@ type rawClientConfigJSON struct {
 
 // LaunchOptions represents CLI parameters used when launching session or pop-out windows.
 type LaunchOptions struct {
+	Bridge        string
 	HostAddr      string
 	PIN           string
 	Alias         string

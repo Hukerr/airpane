@@ -153,6 +153,10 @@ function getRouteInfo(dev, probe) {
   return classifyAddrJS(active);
 }
 
+function verifiedAuth(probe, fallback) {
+  return probe?.info?.peer_id ? 'cert:' + probe.info.peer_id : fallback;
+}
+
 function showToast(msg) {
   const el = $('toast');
   el.textContent = msg;
@@ -234,6 +238,7 @@ function rebuildMergedDevices(liveList) {
     liveList.forEach((h) => {
       const addr = formatHostPort(h.ip, h.port);
       if (!addr) return;
+      if (h.peer_id) app.liveByKey.set('peer:' + h.peer_id, h);
       if (h.mac) app.liveByKey.set('mac:' + h.mac.toLowerCase(), h);
       if (h.hostname) app.liveByKey.set('host:' + h.hostname.toLowerCase(), h);
       app.liveByKey.set('addr:' + normAddr(addr), h);
@@ -242,6 +247,7 @@ function rebuildMergedDevices(liveList) {
 
   const isSameIdentity = (a, b) => {
     if (!a || !b) return false;
+    if (a.peer_id && b.peer_id) return a.peer_id === b.peer_id;
     const mA = (a.mac || '').trim().toLowerCase();
     const mB = (b.mac || '').trim().toLowerCase();
     if (mA && mB) return mA === mB;
@@ -274,7 +280,11 @@ function rebuildMergedDevices(liveList) {
   const out = [];
 
   for (const s of app.savedDevices) {
-    let live = (s.mac && app.liveByKey.get('mac:' + s.mac.toLowerCase())) || null;
+    let live = (s.peer_id && app.liveByKey.get('peer:' + s.peer_id)) || null;
+    if (!live && s.mac) {
+      const hit = app.liveByKey.get('mac:' + s.mac.toLowerCase());
+      if (hit && isSameIdentity(s, hit)) live = hit;
+    }
     if (!live && s.hostname) {
       const hit = app.liveByKey.get('host:' + s.hostname.toLowerCase());
       if (hit && isSameIdentity(s, hit)) live = hit;
@@ -305,6 +315,7 @@ function rebuildMergedDevices(liveList) {
     const mergedMAC = (live && live.mac) || s.mac || '';
     const mergedHostname = (live && live.hostname) || (probe && probe.hostname) || s.hostname || '';
     markDeviceKeys(s.id, mergedMAC, mergedHostname, s.addr, s.endpoints);
+    if (s.peer_id) usedKeys.add('peer:' + s.peer_id);
     markDeviceKeys('', s.mac, s.hostname, resolvedAddr, eps);
     if (live) {
       markDeviceKeys('', live.mac, live.hostname, liveAddr, null);
@@ -319,7 +330,8 @@ function rebuildMergedDevices(liveList) {
       endpoints: eps,
       networkKind: (probe && probe.network_kind) || (live && live.network_kind) || '',
       networkLabel: (probe && probe.network_label) || (live && live.network_label) || '',
-      pin: s.pin || '',
+      peerId: s.peer_id || '',
+      pin: s.peer_id ? 'cert:' + s.peer_id : (s.pin || ''),
       mac: mergedMAC,
       favorite: !!s.favorite,
       gpu: (live && live.gpu) || s.gpu || '',
@@ -335,11 +347,11 @@ function rebuildMergedDevices(liveList) {
     const nAddr = normAddr(addr);
     const owners = usedLive.get(nAddr);
     if (!nAddr || seenAddr.has(nAddr) || (owners && owners.some((o) => isSameIdentity(o, h)))) continue;
-    const id = h.mac ? ('mac:' + h.mac.toLowerCase()) : (h.hostname ? ('host:' + h.hostname.toLowerCase()) : ('addr:' + nAddr));
+    const id = h.peer_id ? ('peer:' + h.peer_id) : (h.mac ? ('mac:' + h.mac.toLowerCase()) : (h.hostname ? ('host:' + h.hostname.toLowerCase()) : ('addr:' + nAddr)));
     if (
       usedKeys.has(id.toLowerCase()) ||
-      (h.mac && usedKeys.has('mac:' + h.mac.toLowerCase())) ||
-      (h.hostname && usedKeys.has('host:' + h.hostname.toLowerCase()))
+      (!h.peer_id && h.mac && usedKeys.has('mac:' + h.mac.toLowerCase())) ||
+      (!h.peer_id && h.hostname && usedKeys.has('host:' + h.hostname.toLowerCase()))
     ) {
       continue;
     }
@@ -356,6 +368,7 @@ function rebuildMergedDevices(liveList) {
     out.push({
       id,
       saved: false,
+      peerId: h.peer_id || '',
       online: liveOnline,
       alias: h.hostname || addr,
       hostname: h.hostname || '',
@@ -651,7 +664,9 @@ function renderDeviceStage() {
 
   // Minimal Header: ● 在线  DESKTOP  ⋮
   $('devTitle').textContent = dev.alias;
-  $('deviceRoute').textContent = isOnline ? getRouteInfo(dev, probe).label : '';
+  $('deviceRoute').textContent = isOnline
+    ? [getRouteInfo(dev, probe).label, probe?.auth_ok && probe.info?.peer_id ? '已加密' : ''].filter(Boolean).join(' · ')
+    : '';
   const pill = $('devStatusPill');
   if (pill) {
     const pillCls = (stateKey === 'warn' && meshRunning && isNAT) ? 'offline' : stateKey;
@@ -758,7 +773,7 @@ function renderDeviceStage() {
     else if (action?.privacyScreen) label = '验证并开启隐私屏';
     else if (action?.displayId > 1) label = `验证并进入屏幕 ${action.displayId}`;
     $('btnInlinePinVerify').textContent = label;
-    $('inlinePinTitle').textContent = (probe && probe.need_pin && dev.pin) ? 'PIN 码不正确' : '输入连接 PIN 码';
+    $('inlinePinTitle').textContent = dev.peerId && dev.saved ? '请重新配对' : '输入连接 PIN 码';
     $('inlinePinDesc').textContent = (probe && probe.need_pin && dev.pin)
       ? '请核对对方「设置 → 安全」中的 6 位 PIN 码'
       : '首次验证后自动记住，下次一键进入';
@@ -848,7 +863,8 @@ function renderDeviceStage() {
 function loadHeroThumbnail(dev, force = false) {
   if (!dev) return;
   const img = $('heroThumbImg');
-  const url = `/api/hub/thumbnail?addr=${encodeURIComponent(dev.addr)}&pin=${encodeURIComponent(dev.pin || '')}&display=1&force=${force ? '1' : '0'}&t=${Date.now()}`;
+  const auth = verifiedAuth(app.probeCache.get(dev.id), dev.pin || '');
+  const url = `/api/hub/thumbnail?addr=${encodeURIComponent(dev.addr)}&pin=${encodeURIComponent(auth)}&display=1&force=${force ? '1' : '0'}&t=${Date.now()}`;
   const loader = new Image();
   loader.onload = () => {
     const cur = getSelectedDevice();
@@ -984,7 +1000,7 @@ async function runDeviceAction(dev, action) {
   if (action.type === 'files') {
     const targetAddr = (probe && probe.online && probe.active_addr) || dev.addr;
     const r = await apiPost('/api/hub/launch-files', {
-      addr: targetAddr, pin: dev.pin, alias: dev.alias, dir: action.dir || 'desktop',
+      addr: targetAddr, pin: verifiedAuth(probe, dev.pin), alias: dev.alias, dir: action.dir || 'desktop',
     });
     if (!r.ok) showToast('打开文件传输失败：' + (r.error || ''));
     else showToast(r.reused ? '已切回文件传输窗口' : `已打开 ${dev.alias} 文件传输`);
@@ -1006,7 +1022,7 @@ async function runDeviceAction(dev, action) {
     const r = await apiPost('/api/hub/launch-session', {
       device_id: dev.saved ? dev.id : '',
       addr: targetAddr,
-      pin: dev.pin,
+      pin: verifiedAuth(probe, dev.pin),
       alias: dev.alias,
       hostname: dev.hostname,
       mac: dev.mac,
@@ -1067,7 +1083,7 @@ async function verifyInlinePinAndConnect() {
       hostname: (probe.info && probe.info.hostname) || dev.hostname,
       addr: verifiedAddr,
       endpoints: probe.info?.endpoints,
-      pin,
+      pin: verifiedAuth(probe, pin),
       mac: (probe.info && probe.info.mac) || dev.mac,
       favorite: dev.favorite,
       gpu: (probe.info && probe.info.displays && probe.info.displays[0] && probe.info.displays[0].adapter_name) || dev.gpu,
@@ -1100,7 +1116,8 @@ async function verifyInlinePinAndConnect() {
 // Edit Modal
 function openEditModal(dev) {
   $('editAlias').value = dev.alias || dev.hostname || '';
-  $('editPin').value = dev.pin || '';
+  $('editPin').value = dev.peerId ? '' : (dev.pin || '');
+  $('editPin').placeholder = dev.peerId ? '已配对，无需 PIN' : '输入连接 PIN';
   $('editAddr').value = dev.addr || '';
   $('editErr').classList.add('hidden');
 
@@ -1213,6 +1230,7 @@ function findMatchingMergedDevice(ref) {
     if (n) refAddrs.add(n);
   });
   return app.mergedDevices.find((d) => {
+    if (idLow.startsWith('peer:') && d.peerId) return idLow === 'peer:' + d.peerId;
     if (idLow && String(d.id || '').toLowerCase() === idLow) return true;
     if (macLow && d.mac) return d.mac.toLowerCase() === macLow;
     if (hostLow && d.hostname) return d.hostname.toLowerCase() === hostLow;
@@ -1431,6 +1449,8 @@ function extractMeshURI(raw) {
 function classifyConnectInput(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return { kind: 'empty' };
+  const invite = trimmed.match(/AP1-[A-Za-z0-9_-]{32,}/);
+  if (invite) return { kind: 'invite', raw: invite[0] };
 
   const meshURI = extractMeshURI(trimmed);
   if (meshURI) {
@@ -1582,7 +1602,13 @@ function updateConnectInputPreview() {
     if (btnConn && !app.cmBusy) btnConn.textContent = '立即连接';
     return;
   }
-  if (parsed.kind === 'phrase_server') {
+  if (parsed.kind === 'invite') {
+    hint.textContent = '一次性配对码 · 验证后记住这台电脑';
+    hint.className = 'cm-detect-hint ok';
+    pinRow.classList.add('hidden');
+    btnFiles.classList.remove('hidden');
+    if (!app.cmBusy) btnConn.textContent = '配对并进入桌面';
+  } else if (parsed.kind === 'phrase_server') {
     const protoTxt = parsed.scheme ? `${parsed.scheme.toUpperCase()} ${parsed.port}` : `UDP+TCP ${parsed.port}`;
     hint.textContent = `已识别：暗号互通 · 专属服务器 ${parsed.server}（${protoTxt}）`;
     hint.className = 'cm-detect-hint ok';
@@ -1662,7 +1688,10 @@ function renderConnectModal() {
   // Local host summary in share card
   if ($('cmHostName')) $('cmHostName').textContent = (h && h.hostname) || '本机';
   if ($('cmHostMeta')) {
-    $('cmHostMeta').textContent = h ? `${h.lan_ip}:${h.port} · PIN ${h.pin || '--'}` : '--';
+    $('cmHostMeta').textContent = h ? `${h.lan_ip}:${h.port}` : '--';
+    $('inviteHint').textContent = h?.relay?.address && !h.lan_and_vpn_only
+      ? '配对码 10 分钟内有效，包含个人异地中继地址。'
+      : '配对码 10 分钟内有效。跨网时可使用组网连接码，或配置个人中继。';
   }
   if ($('btnCmCopyCode')) {
     $('btnCmCopyCode').disabled = app.cmBusy || app.meshBusy;
@@ -1810,6 +1839,7 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias, mode 
   const alias = fallbackAlias || info.hostname || targetAddr;
   const gpu = (info.displays && info.displays[0] && info.displays[0].adapter_name) || '';
   const existing = findMatchingMergedDevice({
+    id: info.peer_id ? 'peer:' + info.peer_id : '',
     hostname: info.hostname || fallbackAlias,
     mac: info.mac || '',
     addr: targetAddr,
@@ -1820,7 +1850,7 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias, mode 
     hostname: info.hostname || fallbackAlias || '',
     addr: (probe && probe.active_addr) || targetAddr,
     endpoints: info.endpoints,
-    pin,
+    pin: verifiedAuth(probe, pin),
     mac: info.mac || (existing && existing.mac) || '',
     favorite: existing ? !!existing.favorite : false,
     gpu,
@@ -1991,7 +2021,7 @@ async function handleCopyShareCode() {
     showToast(srvTag ? '已复制连接码（含专属服务器）' : '已复制本机连接码');
   } finally {
     app.cmBusy = false;
-    if (btn) btn.textContent = '复制异地连接码';
+    if (btn) btn.textContent = '复制组网连接码';
     renderConnectModal();
   }
 }
@@ -2018,6 +2048,17 @@ async function handleConnectSubmit(mode = 'session', bindRemote = false) {
   setCmMessage('', '');
   renderConnectModal();
   try {
+    if (parsed.kind === 'invite') {
+      setCmMessage('accent', '正在验证电脑身份并选择连接线路…');
+      const res = await apiPost('/api/hub/pair', { code: parsed.raw });
+      if (!res.ok) {
+        setCmMessage('err', res.error || '配对失败，请重新复制配对码');
+        return;
+      }
+      $('cmInput').value = '';
+      await finalizePairedDevice(res.probe.active_addr, '', res.probe, res.probe.hostname, mode);
+      return;
+    }
     if (parsed.kind === 'phrase_server') {
       const st0 = app.meshState;
       if (st0 && st0.installed && !st0.running && !st0.elevated_daemon) {
@@ -2471,6 +2512,25 @@ function revealLocalPin(visible) {
 function renderHostViews() {
   const h = app.hostSnap;
   if (!h) return;
+  $('swPairedOnly').checked = !!h.paired_only;
+  $('localIdentity').textContent = h.peer_id ? `本机指纹 ${h.peer_id.slice(0, 16)}` : '';
+  const grants = $('trustedDevices');
+  const signature = JSON.stringify(h.grants || []);
+  if (signature !== grants.dataset.signature) {
+    grants.dataset.signature = signature;
+    grants.innerHTML = (h.grants || []).map(g => `
+      <div class="set-row">
+        <div class="set-info"><div class="set-title">${escHtml(g.name)}</div>
+        <div class="set-desc">${escHtml(g.id.slice(0, 16))}</div></div>
+        <button data-revoke="${escHtml(g.id)}" class="btn btn-danger xs">撤销授权</button>
+      </div>`).join('') || '<div class="set-row set-desc">暂无授权</div>';
+  }
+  $('personalRelayState').textContent = h.lan_and_vpn_only ? '仅局域网' : (h.relay?.address || '可选');
+  if ($('relayAddress').dataset.saved !== (h.relay?.address || '')) {
+    $('relayAddress').dataset.saved = h.relay?.address || '';
+    $('relayAddress').value = h.relay?.address || '';
+    $('relayIdentity').value = h.relay?.id || '';
+  }
 
   $('sbLocalIp').textContent = h.lan_ip ? formatHostPort(h.lan_ip, h.port) : h.hostname;
   $('sbBrandBox').title = `${h.hostname} · 点击复制本机地址`;
@@ -2550,6 +2610,7 @@ async function saveHostConfig(extraMsg) {
     pin: $('tpPinInput').value.trim(),
     allow_control: $('swAllowControl').checked,
     allow_preview: $('swAllowPreview').checked,
+    paired_only: $('swPairedOnly').checked,
     auto_privacy_screen: $('swAutoPrivacy').checked,
     audio_enabled: $('swAudio').checked,
     lan_and_vpn_only: $('swLanAndVpnOnly') ? $('swLanAndVpnOnly').checked : false,
@@ -3051,7 +3112,7 @@ async function scanDevices(background) {
         if (old?._ts > startedAt) return;
         // Background checks omit the PIN. Keep a verified preview and its
         // original expiry time until the route or identity actually changes.
-        if (background && pr.online && pr.need_pin && old?.online &&
+        if (background && pr.online && pr.need_pin && !pr.error_code && old?.online &&
             old.active_addr === pr.active_addr && old.hostname === pr.hostname) return;
         pr._ts = now;
         app.probeCache.set(id, pr);
@@ -3078,6 +3139,39 @@ async function scanDevices(background) {
 }
 
 function bindEvents() {
+  $('btnCmInvite').addEventListener('click', async () => {
+    try {
+      const res = await apiPost('/api/hub/invite', {});
+      copyTextSafe(res.code);
+      setCmMessage('ok', '已复制配对码。请在另一台电脑粘贴，10 分钟内可用一次。');
+    } catch (_) {
+      setCmMessage('err', '生成配对码失败，请重试');
+    }
+  });
+  $('trustedDevices').addEventListener('click', async event => {
+    const id = event.target.dataset.revoke;
+    if (!id) return;
+    const res = await apiPost('/api/hub/revoke', { id });
+    showToast(res.ok ? '已撤销授权并断开该电脑的远控会话' : '撤销失败，请重试');
+    await refreshState();
+  });
+  const saveRelay = async (clear) => {
+    const config = clear ? {} : {
+      address: $('relayAddress').value.trim(),
+      id: $('relayIdentity').value.trim().toLowerCase(),
+      key: $('relayKey').value.trim(),
+    };
+    if (!clear && !config.address) return showToast('请填写中继地址');
+    const res = await apiPost('/api/hub/relay', config);
+    if (!res.ok) return showToast(res.error);
+    $('relayKey').value = '';
+    delete $('relayAddress').dataset.saved;
+    await refreshState(true);
+    showToast(clear ? '已停用个人中继' : '已保存中继配置');
+  };
+  $('btnSaveRelay').addEventListener('click', () => saveRelay(false));
+  $('btnClearRelay').addEventListener('click', () => saveRelay(true));
+  $('swPairedOnly').addEventListener('change', () => saveHostConfig());
   $('deviceSearch').addEventListener('input', () => renderSidebarDevices(true));
   $('deviceSearch').addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;

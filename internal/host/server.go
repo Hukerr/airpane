@@ -27,6 +27,7 @@ import (
 
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
+	"airpane/internal/peer"
 	"airpane/internal/protocol"
 	"airpane/internal/transfer"
 	"airpane/internal/winapi"
@@ -34,6 +35,10 @@ import (
 
 // DashboardSnapshot represents the full host status displayed in AirPane's Host view.
 type DashboardSnapshot struct {
+	PeerID            string                    `json:"peer_id,omitempty"`
+	Grants            []peer.Grant              `json:"grants,omitempty"`
+	Relay             peer.Relay                `json:"relay"`
+	PairedOnly        bool                      `json:"paired_only"`
 	Hostname          string                    `json:"hostname"`
 	LANIP             string                    `json:"lan_ip"`
 	LANIPs            []string                  `json:"lan_ips,omitempty"`
@@ -75,6 +80,11 @@ type pinAttemptState struct {
 
 // Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, privacy screen, and WebRTC sessions.
 type Server struct {
+	identity *peer.Identity
+	peerListener *peer.Listener
+	relayMu sync.Mutex
+	stopRelay context.CancelFunc
+	serviceCtx context.Context
 	cfgStore *ConfigStore
 	transfer *transfer.Manager
 	audio    *capture.AudioBroadcaster
@@ -289,7 +299,13 @@ func (s *Server) InvalidateTaskCache() {
 }
 
 func (s *Server) Start(ctx context.Context) (string, error) {
+	identity, err := peer.Open(s.cfgStore.path + ".identity")
+	if err != nil {
+		return "", fmt.Errorf("无法读取设备身份: %w", err)
+	}
+	s.identity = identity
 	runCtx, cancel := context.WithCancel(ctx)
+	s.serviceCtx = runCtx
 	s.cancel = cancel
 
 	cfg := s.cfgStore.Get()
@@ -355,6 +371,14 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/pair", s.withRecovery(s.withNetworkPolicy(s.handlePair)))
+	mux.HandleFunc("/api/ice", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(func(w http.ResponseWriter, r *http.Request) {
+		if s.authorizedID(r) == "" {
+			http.Error(w, "需要已配对的电脑", http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.cfgStore.Get().Relay.ICE())
+	})))))
 	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.handlePing))))
 	mux.HandleFunc("/api/local/show-panel", s.withRecovery(s.handleLocalShowPanel))
 	mux.HandleFunc("/api/info", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleInfo)))))
@@ -372,9 +396,9 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go func() {
-		_ = s.httpServer.Serve(ln)
-	}()
+	s.peerListener = peer.Listen(ln, identity.ServerTLS())
+	go func() { _ = s.httpServer.Serve(s.peerListener) }()
+	s.RefreshRelay()
 
 	// Warm display, LAN, and real hardware encoder probe caches once at startup
 	_, _ = s.getDisplaysCached(true)
@@ -399,6 +423,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 			gpu = displays[0].AdapterName
 		}
 		return protocol.DiscoveryPacket{
+			PeerID:       s.identity.ID,
 			Hostname:     hostname,
 			IP:           ip,
 			MAC:          mac,
@@ -677,6 +702,21 @@ func (s *Server) withNetworkPolicy(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authorizedID(r) != "" {
+			next(w, r)
+			return
+		}
+		if s.identity != nil && r.URL.Path != "/api/pair" {
+			if r.TLS != nil || s.cfgStore.Get().PairedOnly {
+				http.Error(w, "请重新配对这台电脑", http.StatusUnauthorized)
+				return
+			}
+			ip := net.ParseIP(remoteIPKey(r.RemoteAddr))
+			if ip == nil || !ip.IsLoopback() {
+				http.Error(w, "请升级控制端，使用加密连接", http.StatusUpgradeRequired)
+				return
+			}
+		}
 		expected := s.cfgStore.Get().PIN
 		if expected != "" {
 			ipKey, isPublic := pinRateLimitKey(r.RemoteAddr)
@@ -750,6 +790,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	hostname, _ := os.Hostname()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
+		"peer_id":  s.IdentityID(),
 		"ok":       true,
 		"hostname": hostname,
 		"version":  protocol.Version,
@@ -765,6 +806,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 
 	info := protocol.HostInfo{
+		PeerID:        s.IdentityID(),
 		Hostname:      hostname,
 		IP:            ip,
 		MAC:           mac,
@@ -885,6 +927,13 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	sess.peerID = s.authorizedID(r)
+	if r.TLS != nil && sess.peerID == "" {
+		s.mu.Unlock()
+		sess.Close()
+		http.Error(w, "授权已撤销", http.StatusUnauthorized)
+		return
+	}
 	if s.stopping.Load() || sess.IsClosed() {
 		s.mu.Unlock()
 		sess.Close()
@@ -961,6 +1010,10 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 
 	ip, mac := s.getLANInfoCached(forceRefresh)
 	return DashboardSnapshot{
+		PeerID:            s.IdentityID(),
+		Grants:            s.grants(),
+		Relay:             cfg.Relay.Relay,
+		PairedOnly:        cfg.PairedOnly,
 		Hostname:          hostname,
 		LANIP:             ip,
 		LANIPs:            discovery.GetAllLANIPs(),

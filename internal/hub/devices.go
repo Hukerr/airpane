@@ -12,12 +12,15 @@ import (
 	"sync"
 	"time"
 
+	"airpane/internal/peer"
 	"airpane/internal/protocol"
 )
 
 // SavedDevice stores a remembered/favorite host PC in %APPDATA%\AirPane\devices.json
 // along with all auto-learned LAN, Mesh VPN, and IPv6 endpoints for automatic multi-route failover.
 type SavedDevice struct {
+	PeerID        string                     `json:"peer_id,omitempty"`
+	Relay         peer.Relay                 `json:"relay"`
 	ID            string                     `json:"id"`
 	Alias         string                     `json:"alias"`
 	Hostname      string                     `json:"hostname"`
@@ -50,9 +53,28 @@ func endpointPriorityForKind(kind string) int {
 		return 40
 	case "ipv6":
 		return 60
+	case "relay":
+		return 90
 	default:
 		return 70
 	}
+}
+
+// An identity reference is public. Only the daemon holding the local
+// certificate can actually authenticate a connection.
+func (d SavedDevice) auth() string {
+	if peer.ValidID(d.PeerID) {
+		return "cert:" + d.PeerID
+	}
+	return d.PIN
+}
+
+func authID(ref string) string {
+	id, ok := strings.CutPrefix(ref, "cert:")
+	if ok && peer.ValidID(id) {
+		return id
+	}
+	return ""
 }
 
 func makeEndpointFromAddr(rawAddr string) (protocol.NetworkEndpoint, bool) {
@@ -278,6 +300,9 @@ func LoadDeviceStore() *DeviceStore {
 }
 
 func normalizeDeviceID(d SavedDevice) string {
+	if peer.ValidID(d.PeerID) {
+		return "peer:" + d.PeerID
+	}
 	if m := strings.ToLower(strings.TrimSpace(d.MAC)); m != "" {
 		return "mac:" + m
 	}
@@ -331,6 +356,9 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if id := authID(in.PIN); id != "" {
+		in.PeerID, in.PIN = id, ""
+	}
 	if norm := protocol.NormalizeHostAddr(in.Addr); norm != "" {
 		in.Addr = norm
 	}
@@ -338,8 +366,19 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	// Match existing device in strict priority passes (1. ID -> 2. MAC -> 3. Hostname -> 4. normalized Addr)
 	// so randomized Go map iteration can never let a stale DHCP IP overwrite an exact MAC match!
 	var matchKey string
-	if in.ID != "" {
-		if _, ok := s.devices[in.ID]; ok {
+	if in.PeerID != "" {
+		for k, dev := range s.devices {
+			if in.PeerID == dev.PeerID {
+				matchKey = k
+				break
+			}
+		}
+	}
+	compatible := func(dev SavedDevice) bool {
+		return dev.PeerID == "" || in.PeerID == "" || dev.PeerID == in.PeerID
+	}
+	if matchKey == "" && in.ID != "" {
+		if dev, ok := s.devices[in.ID]; ok && compatible(dev) {
 			matchKey = in.ID
 		}
 	}
@@ -349,7 +388,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 
 	if matchKey == "" && inMAC != "" {
 		for k, ex := range s.devices {
-			if strings.EqualFold(ex.MAC, inMAC) {
+			if compatible(ex) && strings.EqualFold(ex.MAC, inMAC) {
 				matchKey = k
 				break
 			}
@@ -357,7 +396,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	}
 	if matchKey == "" && inHost != "" {
 		for k, ex := range s.devices {
-			if strings.EqualFold(ex.Hostname, inHost) && !identityConflicts(inMAC, inHost, ex.MAC, ex.Hostname) {
+			if compatible(ex) && strings.EqualFold(ex.Hostname, inHost) && !identityConflicts(inMAC, inHost, ex.MAC, ex.Hostname) {
 				matchKey = k
 				break
 			}
@@ -365,7 +404,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	}
 	if matchKey == "" && inAddr != "" {
 		for k, ex := range s.devices {
-			if deviceHasAddr(ex, inAddr) && !identityConflicts(inMAC, inHost, ex.MAC, ex.Hostname) {
+			if compatible(ex) && deviceHasAddr(ex, inAddr) && !identityConflicts(inMAC, inHost, ex.MAC, ex.Hostname) {
 				matchKey = k
 				break
 			}
@@ -421,7 +460,12 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 			}
 		}
 	}
-	if in.PIN != "" {
+	if in.PeerID != "" {
+		cur.PeerID, cur.PIN = in.PeerID, ""
+		if in.Relay.Valid() {
+			cur.Relay = in.Relay
+		}
+	} else if in.PIN != "" && cur.PeerID == "" {
 		cur.PIN = in.PIN
 	}
 	if strings.TrimSpace(in.MAC) != "" {
@@ -468,8 +512,11 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 	if alias != nil && strings.TrimSpace(*alias) != "" {
 		cur.Alias = strings.TrimSpace(*alias)
 	}
-	if pin != nil {
+	if pin != nil && cur.PeerID == "" {
 		cur.PIN = strings.TrimSpace(*pin)
+		if id := authID(cur.PIN); id != "" {
+			cur.PeerID, cur.PIN = id, ""
+		}
 	}
 	if addr != nil && strings.TrimSpace(*addr) != "" {
 		if norm := protocol.NormalizeHostAddr(*addr); norm != "" {

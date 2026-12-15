@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <img alt="Status" src="https://img.shields.io/badge/status-v0.6.0--beta-0A84FF?style=flat-square" />
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.7.0--beta-0A84FF?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" />
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26%20(Pure%20Go%20%2F%20CGO__ENABLED%3D0)-00ADD8?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" />
 </p>
 
-> **v0.6.0-beta** 在每台电脑上使用同一个 `AirPane.exe`。需要共享桌面的电脑还要准备 `ffmpeg.exe`。同一局域网会自动发现设备，异地连接可使用内置组网、已有 VPN 或可达的 IPv6 地址。
+> **v0.7.0-beta** 在每台电脑上使用同一个 `AirPane.exe`。需要共享桌面的电脑还要准备 `ffmpeg.exe`。同一局域网会自动发现设备，异地连接可使用内置组网、已有 VPN 或可达的 IPv6 地址。
 
 ---
 

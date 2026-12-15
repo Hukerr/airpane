@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"airpane/internal/peer"
 	"airpane/internal/protocol"
 )
 
@@ -24,6 +25,8 @@ type Config struct {
 	AudioEnabled      bool   `json:"audio_enabled"`
 	PreventSleep      bool   `json:"prevent_sleep"`
 	LANAndVPNOnly     bool   `json:"lan_and_vpn_only"`
+	Relay             peer.RelayConfig `json:"relay"`
+	PairedOnly        bool `json:"paired_only"`
 }
 
 type rawConfigJSON struct {
@@ -37,6 +40,8 @@ type rawConfigJSON struct {
 	AudioEnabled      *bool  `json:"audio_enabled"`
 	PreventSleep      *bool  `json:"prevent_sleep"`
 	LANAndVPNOnly     *bool  `json:"lan_and_vpn_only"`
+	Relay             peer.RelayConfig `json:"relay"`
+	PairedOnly        bool `json:"paired_only"`
 }
 
 type ConfigStore struct {
@@ -82,6 +87,8 @@ func LoadConfigStore(customPath string) *ConfigStore {
 	if data, err := os.ReadFile(p); err == nil {
 		var loaded rawConfigJSON
 		if json.Unmarshal(data, &loaded) == nil {
+			cfg.Relay = loaded.Relay
+			cfg.PairedOnly = loaded.PairedOnly
 			if loaded.Port > 0 {
 				cfg.Port = loaded.Port
 			}
@@ -128,14 +135,20 @@ func (s *ConfigStore) Get() Config {
 
 func (s *ConfigStore) Update(fn func(*Config)) error {
 	s.mu.Lock()
-	fn(&s.cfg)
-	cfgCopy := s.cfg
-	s.mu.Unlock()
-	return s.writeFile(cfgCopy)
+	defer s.mu.Unlock()
+	next := s.cfg
+	fn(&next)
+	if err := s.writeFile(next); err != nil {
+		return err
+	}
+	s.cfg = next
+	return nil
 }
 
 func (s *ConfigStore) Save() error {
-	return s.writeFile(s.Get())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeFile(s.cfg)
 }
 
 func (s *ConfigStore) writeFile(cfg Config) error {

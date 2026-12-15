@@ -82,6 +82,7 @@ const state = {
   autoConnect: false,
   fromHub: false,
   managed: false,
+  bridge: '',
   sessionRevision: 0,
   phase: 'connecting',
   viewOnly: false,
@@ -351,7 +352,7 @@ function classifyRemoteAddrJS(raw) {
 }
 
 function hostBaseURL() {
-  return 'http://' + normalizeHostAddrJS(state.hostAddr);
+  return state.bridge || 'http://' + normalizeHostAddrJS(state.hostAddr);
 }
 
 /* ================= UI Preferences, Frameless Chrome & Stats Overlay ================= */
@@ -1225,6 +1226,14 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     const rtcCfg = connRoute.remote
       ? { iceServers: [{ urls: REMOTE_STUN_SERVERS }] }
       : { iceServers: [] };
+    if (state.bridge && isRemoteLink) {
+      try {
+        const res = await fetch(state.bridge + '/api/ice', { signal: AbortSignal.timeout(4000) });
+        const ice = res.ok ? await res.json() : null;
+        if (ice?.urls?.length) rtcCfg.iceServers.push(ice);
+      } catch (_) {}
+      if (myGen !== state.connGen) return;
+    }
     const pc = new RTCPeerConnection(rtcCfg);
     state.pc = pc;
     state.videoReceiver = null;
@@ -1424,7 +1433,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     await pc.setLocalDescription(offer);
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
-    const gatherCapMs = connRoute.remote ? 650 : 400;
+    const gatherCapMs = rtcCfg.iceServers.some(server => server.credential) ? 2500 : (connRoute.remote ? 650 : 400);
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
       const timer = setTimeout(resolve, gatherCapMs);
@@ -1472,6 +1481,9 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     }
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
+    if (resp.status === 401 && state.bridge) {
+      throw new Error('这台电脑的授权已失效，请关闭窗口后重新配对');
+    }
     if (resp.status === 401) {
       const e = new Error('PIN 码错误');
       e.needPin = true;
@@ -3354,6 +3366,7 @@ async function init() {
     }
     if (boot && boot.options) {
       const o = boot.options;
+      state.bridge = o.Bridge || '';
       state.popout = !!o.Popout;
       state.muted = !!o.Muted;
       state.fromHub = !!o.AutoConn;
