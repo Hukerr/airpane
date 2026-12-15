@@ -21,6 +21,7 @@ import (
 	"airpane/internal/host"
 	"airpane/internal/peer"
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 type invitation struct {
@@ -43,16 +44,18 @@ func (d *daemonController) savedPeer(id string) (SavedDevice, bool) {
 }
 
 func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token string, relay peer.Relay) ProbeResult {
+	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
 	kind, label, _ := protocol.ClassifyHostAddr(addr)
 	if addr == peer.RelayAddr(id) {
 		kind, label = "relay", "异地中继"
 	}
 	res := ProbeResult{ActiveAddr: addr, NetworkKind: kind, NetworkLabel: label}
-	if !peer.ValidID(id) || d.srv == nil || d.srv.Identity() == nil || d.srv.IdentityID() == id {
+	if !peer.ValidID(id) || d.local == nil || d.local.ID == id {
 		res.ErrorCode, res.ErrorHint = "host_mismatch", "请选择另一台电脑"
 		return res
 	}
-	transport := d.srv.Identity().Transport(id, relay)
+	transport := d.local.Transport(id, relay)
 	defer transport.CloseIdleConnections()
 	base := "https://" + addr
 	start := time.Now()
@@ -61,9 +64,14 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 		res.ErrorCode, res.ErrorHint = "invalid", "电脑地址无效"
 		return res
 	}
-	resp, err := transport.RoundTrip(req)
-	if err == nil && resp.StatusCode == http.StatusUnauthorized && (pin != "" || token != "") {
-		resp.Body.Close()
+	var resp *http.Response
+	if token == "" {
+		resp, err = transport.RoundTrip(req)
+	}
+	if err == nil && (token != "" || (resp.StatusCode == http.StatusUnauthorized && pin != "")) {
+		if resp != nil {
+			resp.Body.Close()
+		}
 		name, _ := os.Hostname()
 		data, _ := json.Marshal(map[string]string{"name": name, "token": token})
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/pair", strings.NewReader(string(data)))
@@ -109,7 +117,7 @@ func (d *daemonController) pairInvite(ctx context.Context, code string) (ProbeRe
 	data, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(strings.TrimSpace(code), "AP1-"))
 	var invite invitation
 	if err != nil || len(data) > 8192 || json.Unmarshal(data, &invite) != nil ||
-		!peer.ValidID(invite.PeerID) || invite.Token == "" || invite.PeerID == d.srv.IdentityID() {
+		!peer.ValidID(invite.PeerID) || invite.Token == "" || invite.PeerID == d.local.ID {
 		return ProbeResult{}, errors.New("请粘贴另一台电脑的完整配对码")
 	}
 	candidates := invite.Addresses[:min(len(invite.Addresses), 6)]
@@ -191,6 +199,9 @@ func (d *daemonController) registerPairing(mux *http.ServeMux) {
 		}
 		if cfg.Address == "" {
 			cfg = peer.RelayConfig{}
+		} else if err := d.srv.Identity().CheckRelay(r.Context(), cfg); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "中继握手失败，请核对地址、指纹和注册密钥"})
+			return
 		}
 		if err := d.srv.ConfigStore().Update(func(c *host.Config) { c.Relay = cfg }); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -219,7 +230,46 @@ func (d *daemonController) bridge(addr, ref string) (*windowBridge, error) {
 	if !ok {
 		return nil, fmt.Errorf("请先配对这台电脑")
 	}
-	return newWindowBridge(addr, d.srv.Identity().Transport(id, saved.Relay))
+	return newWindowBridge(addr, d.local.Transport(id, saved.Relay))
+}
+
+// Standalone --files and --session windows do not own the daemon. Use its
+// identity read-only and keep each window's transport local to the process.
+func StandaloneBridge(ctx context.Context, addr, auth string) (string, func(), error) {
+	addr = normalizeHostAddr(addr)
+	if addr == "" {
+		return "", nil, errors.New("请输入有效的电脑地址")
+	}
+	local, err := peer.Open(host.IdentityDir(""))
+	if err != nil {
+		return "", nil, err
+	}
+	cli := &http.Client{Timeout: 5 * time.Second, Transport: winapi.NewDirectLANTransport()}
+	defer cli.CloseIdleConnections()
+	d := &daemonController{local: local, devices: LoadDeviceStore(), httpCli: cli, pingCli: cli}
+	for _, dev := range d.devices.List() {
+		if dev.PeerID != "" && deviceHasAddr(dev, addr) && auth == "" {
+			auth = dev.auth()
+			break
+		}
+	}
+	res := d.inspectHost(ctx, addr, auth, true, "")
+	if !res.AuthOK || res.Info == nil {
+		if res.NeedPIN {
+			return "", nil, errors.New("请核对 PIN 或重新配对")
+		}
+		return "", nil, fmt.Errorf("连接失败 %s", res.ErrorHint)
+	}
+	id := res.Info.PeerID
+	if id == "" {
+		return "", func() {}, nil
+	}
+	saved, _ := d.savedPeer(id)
+	b, err := newWindowBridge(addr, local.Transport(id, saved.Relay))
+	if err != nil {
+		return "", nil, err
+	}
+	return b.base, b.Close, nil
 }
 
 func newWindowBridge(addr string, transport *http.Transport) (*windowBridge, error) {

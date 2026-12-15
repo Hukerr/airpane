@@ -503,6 +503,11 @@ func TestInviteMetaRoundTripAndPassphraseDerivation(t *testing.T) {
 		t.Fatalf("legacy ParseInviteCode failed: n=%q s=%q err=%v", n, s, err)
 	}
 
+	once := InviteMeta{PeerID: strings.Repeat("1", 64), Token: "single-use", Hostname: "studio"}
+	secured, err := ParseInvitePayload(BuildInviteCodeWithMeta(cfg, once))
+	if err != nil || secured.PeerID != once.PeerID || secured.Token != once.Token || secured.PIN != "" {
+		t.Fatalf("one-time device grant lost during mesh pairing: %v", err)
+	}
 	// Deterministic PBKDF2-SHA256 passphrase derivation.
 	if _, _, err := DeriveCredentialsFromPassphrase("12345"); err == nil {
 		t.Fatal("expected short passphrase (<6 runes) to be rejected")

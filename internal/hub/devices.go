@@ -502,7 +502,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 }
 
 // Patch updates explicit user-editable fields and optional freshly probed hardware metadata.
-func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int, endpoints []protocol.NetworkEndpoint) (SavedDevice, bool) {
+func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int, endpoints []protocol.NetworkEndpoint, relay peer.Relay) (SavedDevice, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.devices[id]
@@ -517,6 +517,9 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 		if id := authID(cur.PIN); id != "" {
 			cur.PeerID, cur.PIN = id, ""
 		}
+	}
+	if peer.ValidID(cur.PeerID) && relay.Valid() {
+		cur.Relay = relay
 	}
 	if addr != nil && strings.TrimSpace(*addr) != "" {
 		if norm := protocol.NormalizeHostAddr(*addr); norm != "" {

@@ -159,6 +159,14 @@ func main() {
 
 	// Role 3: Dedicated Dual-Pane Full-Speed LAN File Manager Window
 	if *filesMode {
+		if bridge == "" {
+			base, closeBridge, err := hub.StandaloneBridge(context.Background(), *hostAddr, *pin)
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer closeBridge()
+			bridge = base
+		}
 		opts := filesui.Options{
 			Bridge:           bridge,
 			HostAddr:         *hostAddr,

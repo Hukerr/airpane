@@ -6,8 +6,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/pion/turn/v5"
 )
 
 func TestPairingAndRelay(t *testing.T) {
@@ -72,6 +75,14 @@ func TestPairingAndRelay(t *testing.T) {
 	cfg := RelayConfig{Relay: Relay{ID: relay.ID, Address: ln.Addr().String()}, Key: rand.Text()}
 	broker := NewBroker(cfg.Key)
 	go broker.Serve(ctx, ln, relay)
+	if err := server.CheckRelay(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	badConfig := cfg
+	badConfig.Key = rand.Text()
+	if err := server.CheckRelay(ctx, badConfig); err == nil {
+		t.Fatal("wrong registration key accepted")
+	}
 	listener.Register(ctx, server, cfg)
 	deadline := time.Now().Add(4 * time.Second)
 	for {
@@ -102,6 +113,16 @@ func TestPairingAndRelay(t *testing.T) {
 	}
 	check(listener.Addr().String(), 200)
 	check(RelayAddr(server.ID), 200)
+	payload := strings.Repeat("paired-transfer", 65536)
+	upload, err := cli.Post("https://"+RelayAddr(server.ID)+"/api/files/upload", "application/octet-stream", strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(upload.Body)
+	upload.Body.Close()
+	if err != nil || string(got) != payload {
+		t.Fatalf("relayed file mismatch (%d bytes): %v", len(got), err)
+	}
 	if err := server.Revoke(client.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -112,5 +133,85 @@ func TestPairingAndRelay(t *testing.T) {
 	bad := &http.Client{Transport: client.Transport(third.ID, Relay{}), Timeout: 2 * time.Second}
 	if _, err := bad.Get("https://" + listener.Addr().String()); err == nil {
 		t.Fatal("wrong server public key accepted")
+	}
+}
+
+func TestMediaRelay(t *testing.T) {
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	cfg := RelayConfig{Relay: Relay{Address: udp.LocalAddr().String(), ID: strings.Repeat("1", 64)}, Key: rand.Text()}
+	ice := cfg.ICE()
+	if ice == nil || len(ice.URLs) != 2 {
+		t.Fatal("missing UDP or TCP TURN credentials")
+	}
+	generator := func() *turn.RelayAddressGeneratorStatic {
+		return &turn.RelayAddressGeneratorStatic{RelayAddress: net.IPv4(127, 0, 0, 1), Address: "127.0.0.1"}
+	}
+	s, err := turn.NewServer(turn.ServerConfig{
+		Realm: "airpane", AuthHandler: turn.LongTermTURNRESTAuthHandler(cfg.Key, nil),
+		PacketConnConfigs: []turn.PacketConnConfig{{PacketConn: udp, RelayAddressGenerator: generator()}},
+		ListenerConfigs:   []turn.ListenerConfig{{Listener: tcp, RelayAddressGenerator: generator()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, network := range []string{"udp", "tcp"} {
+		t.Run(network, func(t *testing.T) {
+			var socket net.PacketConn
+			addr := udp.LocalAddr().String()
+			if network == "tcp" {
+				addr = tcp.Addr().String()
+				stream, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				socket = turn.NewSTUNConn(stream)
+			} else {
+				local, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				socket = local
+			}
+			defer socket.Close()
+			client, err := turn.NewClient(&turn.ClientConfig{
+				TURNServerAddr: addr, Conn: socket, Username: ice.Username, Password: ice.Credential, Realm: "airpane",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.Listen(); err != nil {
+				t.Fatal(err)
+			}
+			media, err := client.Allocate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer media.Close()
+			dst, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err := media.WriteTo([]byte("rtp"), dst.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			var buf [16]byte
+			n, _, err := dst.ReadFrom(buf[:])
+			if err != nil || string(buf[:n]) != "rtp" {
+				t.Fatalf("media relay failed: %v", err)
+			}
+		})
 	}
 }

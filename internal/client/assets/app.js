@@ -83,6 +83,7 @@ const state = {
   fromHub: false,
   managed: false,
   bridge: '',
+  standalone: false,
   sessionRevision: 0,
   phase: 'connecting',
   firstFrameMs: null,
@@ -1141,6 +1142,11 @@ async function resolveReconnectRoute(signal) {
   const probe = await response.json();
   if (probe.error_code === 'unsaved') return { active_addr: state.hostAddr };
   if (probe.need_pin && probe.error_code !== 'rate_limited') {
+    if (state.bridge) {
+      const error = new Error('该电脑已撤销授权，请回到主界面重新配对');
+      error.revoked = true;
+      throw error;
+    }
     const error = new Error(probe.error_hint || '请重新验证 PIN 码');
     error.needPin = true;
     throw error;
@@ -1236,6 +1242,20 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     if (state.pc) {
       try { state.pc.close(); } catch (_) {}
       state.pc = null;
+    }
+    if (state.standalone && !isReconnect) {
+      const res = await fetch('/api/direct', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ addr: state.hostAddr, pin: state.pin }),
+      });
+      if (!res.ok) {
+        const err = new Error(await res.text());
+        err.needPin = err.message.includes('PIN');
+        throw err;
+      }
+      const direct = await res.json();
+      if (myGen !== state.connGen) return;
+      state.bridge = direct.bridge;
     }
     if (resolveRoute && state.managed) {
       const routeAbort = new AbortController();
@@ -1535,7 +1555,9 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
     if (resp.status === 401 && state.bridge) {
-      throw new Error('这台电脑的授权已失效，请关闭窗口后重新配对');
+      const err = new Error('这台电脑的授权已失效，请关闭窗口后重新配对');
+      err.revoked = true;
+      throw err;
     }
     if (resp.status === 401) {
       const e = new Error('PIN 码错误');
@@ -1565,7 +1587,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     }
     if (!state.fromHub && !state.popout && !isReconnect && window.clientSaveConfig) {
       await window.clientSaveConfig(
-        state.hostAddr, state.hostMAC, state.pin, state.fps, state.bitrateKbps,
+        state.hostAddr, state.hostMAC, state.bridge ? '' : state.pin, state.fps, state.bitrateKbps,
         state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
       );
     }
@@ -1628,7 +1650,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     $('viewport').focus();
   } catch (e) {
     if (myGen !== state.connGen) return;
-    if (isReconnect && !state.manualDisconnect && !(e && e.needPin)) {
+    if (isReconnect && !state.manualDisconnect && !e?.needPin && !e?.revoked) {
       scheduleReconnect();
       return;
     }
@@ -3102,7 +3124,7 @@ function bindCustomizationUI() {
 function persistClientConfig() {
   if (!state.fromHub && !state.popout && window.clientSaveConfig) {
     window.clientSaveConfig(
-      state.hostAddr, state.hostMAC, state.pin, state.fps, state.bitrateKbps,
+      state.hostAddr, state.hostMAC, state.bridge ? '' : state.pin, state.fps, state.bitrateKbps,
       state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
     );
   }
@@ -3431,6 +3453,7 @@ async function init() {
     if (boot && boot.options) {
       const o = boot.options;
       state.bridge = o.Bridge || '';
+      state.standalone = !state.managed && !state.bridge;
       state.popout = !!o.Popout;
       state.muted = !!o.Muted;
       state.fromHub = !!o.AutoConn;
@@ -3468,7 +3491,7 @@ async function init() {
       if (o.HostAddr) $('inputHost').value = o.HostAddr;
       if (o.PIN) $('inputPin').value = o.PIN;
     }
-    if (!state.popout && state.autoConnect && $('inputHost').value && $('inputPin').value) {
+    if (!state.popout && state.autoConnect && $('inputHost').value) {
       await connect(false);
       return;
     }

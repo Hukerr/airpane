@@ -300,7 +300,7 @@ func (s *Server) InvalidateTaskCache() {
 }
 
 func (s *Server) Start(ctx context.Context) (string, error) {
-	identity, err := peer.Open(s.cfgStore.path + ".identity")
+	identity, err := peer.Open(IdentityDir(s.cfgStore.path))
 	if err != nil {
 		return "", fmt.Errorf("无法读取设备身份: %w", err)
 	}
@@ -824,6 +824,9 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		AllowPreview:  cfg.AllowPreview,
 		PrivacyActive: s.PrivacyScreenEnabled(),
 	}
+	if r.TLS != nil && !cfg.LANAndVPNOnly && cfg.Relay.Valid() {
+		info.RelayAddress, info.RelayID = cfg.Relay.Address, cfg.Relay.ID
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(info)
 }
@@ -1063,6 +1066,11 @@ func (s *Server) UpdateConfigEx(pin string, allowControl, allowPreview, autoPriv
 }
 
 func (s *Server) UpdateConfigV2(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly bool, receiveDir string) error {
+	return s.UpdateAccess(pin, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly, receiveDir, nil)
+}
+
+func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly bool, receiveDir string, pairedOnly *bool) error {
+	var relayChanged bool
 	err := s.cfgStore.Update(func(c *Config) {
 		if pin != "" {
 			c.PIN = pin
@@ -1072,11 +1080,21 @@ func (s *Server) UpdateConfigV2(pin string, allowControl, allowPreview, autoPriv
 		c.AutoPrivacyScreen = autoPrivacy
 		c.AudioEnabled = audioEnabled
 		c.PreventSleep = preventSleep
+		relayChanged = c.LANAndVPNOnly != lanAndVPNOnly
 		c.LANAndVPNOnly = lanAndVPNOnly
+		if pairedOnly != nil {
+			c.PairedOnly = *pairedOnly
+		}
 		if receiveDir != "" {
 			c.ReceiveDir = receiveDir
 		}
 	})
+	if err != nil {
+		return err
+	}
+	if relayChanged {
+		s.RefreshRelay()
+	}
 	winapi.SetPreventSystemSleep(preventSleep)
 	if receiveDir != "" {
 		s.transfer.SetReceiveDir(receiveDir)

@@ -58,6 +58,13 @@ func defaultConfigPath() string {
 	return filepath.Join(dir, "AirPane", "host.json")
 }
 
+func IdentityDir(configPath string) string {
+	if configPath == "" {
+		configPath = defaultConfigPath()
+	}
+	return configPath + ".identity"
+}
+
 func generatePIN() string {
 	n, err := rand.Int(rand.Reader, big.NewInt(900000))
 	if err != nil {

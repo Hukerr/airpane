@@ -31,7 +31,7 @@ type RelayConfig struct {
 func (r Relay) Valid() bool {
 	h, p, err := net.SplitHostPort(r.Address)
 	port, parseErr := strconv.Atoi(p)
-	return err == nil && h != "" && !strings.ContainsAny(h, "/@ \r\n") && parseErr == nil && port > 0 && port <= 65535 && ValidID(r.ID)
+	return err == nil && h != "" && !strings.ContainsAny(h, "/@ \r\n") && parseErr == nil && port > 0 && port < 65535 && ValidID(r.ID)
 }
 
 func RelayAddr(id string) string {
@@ -44,6 +44,7 @@ func RelayAddr(id string) string {
 type handshake struct {
 	Target string
 	Key    string
+	Check  bool
 }
 
 type Broker struct {
@@ -96,6 +97,10 @@ func (b *Broker) handle(ctx context.Context, c *tls.Conn) {
 		if id != hello.Target || len(b.key) < 20 || subtle.ConstantTimeCompare([]byte(hello.Key), []byte(b.key)) != 1 {
 			return
 		}
+		if hello.Check {
+			_, _ = c.Write([]byte{1})
+			return
+		}
 		s := &standby{Conn: c, done: make(chan struct{})}
 		b.mu.Lock()
 		if len(b.waiting[id]) >= 12 {
@@ -133,11 +138,11 @@ func (b *Broker) handle(ctx context.Context, c *tls.Conn) {
 		b.mu.Unlock()
 		return
 	}
-	s := list[0]
+	s := list[len(list)-1]
 	if len(list) == 1 {
 		delete(b.waiting, hello.Target)
 	} else {
-		b.waiting[hello.Target] = list[1:]
+		b.waiting[hello.Target] = list[:len(list)-1]
 	}
 	b.mu.Unlock()
 	defer close(s.done)
@@ -163,6 +168,20 @@ type standby struct {
 }
 
 func (i *Identity) relaySocket(ctx context.Context, r Relay, target, key string) (net.Conn, error) {
+	return i.openSocket(ctx, r, handshake{Target: target, Key: key})
+}
+
+func (i *Identity) CheckRelay(ctx context.Context, cfg RelayConfig) error {
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	c, err := i.openSocket(ctx, cfg.Relay, handshake{Target: i.ID, Key: cfg.Key, Check: true})
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+
+func (i *Identity) openSocket(ctx context.Context, r Relay, hello handshake) (net.Conn, error) {
 	d := tls.Dialer{Config: i.ClientTLS(r.ID), NetDialer: &net.Dialer{Timeout: 6 * time.Second}}
 	c, err := d.DialContext(ctx, "tcp", r.Address)
 	if err != nil {
@@ -171,7 +190,7 @@ func (i *Identity) relaySocket(ctx context.Context, r Relay, target, key string)
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	_ = c.SetDeadline(time.Now().Add(48 * time.Second))
-	if err := json.NewEncoder(c).Encode(handshake{Target: target, Key: key}); err != nil {
+	if err := json.NewEncoder(c).Encode(hello); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -187,6 +206,11 @@ func (i *Identity) relaySocket(ctx context.Context, r Relay, target, key string)
 func (l *Listener) Register(ctx context.Context, i *Identity, cfg RelayConfig) {
 	for n := 0; n < 3; n++ {
 		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(n) * 350 * time.Millisecond):
+			}
 			for ctx.Err() == nil {
 				started := time.Now()
 				c, err := i.relaySocket(ctx, cfg.Relay, i.ID, cfg.Key)
@@ -237,5 +261,8 @@ func (cfg RelayConfig) ICE() *ICE {
 		return nil
 	}
 	base := "turn:" + cfg.Address
-	return &ICE{URLs: []string{base + "?transport=udp"}, Username: user, Credential: pass}
+	host, port, _ := net.SplitHostPort(cfg.Address)
+	n, _ := strconv.Atoi(port)
+	tcp := "turn:" + net.JoinHostPort(host, strconv.Itoa(n+1))
+	return &ICE{URLs: []string{base + "?transport=udp", tcp + "?transport=tcp"}, Username: user, Credential: pass}
 }

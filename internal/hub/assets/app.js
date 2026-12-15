@@ -157,6 +157,12 @@ function verifiedAuth(probe, fallback) {
   return probe?.info?.peer_id ? 'cert:' + probe.info.peer_id : fallback;
 }
 
+function verifiedRelay(info) {
+  if (info?.peer_id && info.relay_address && info.relay_id) {
+    return { address: info.relay_address, id: info.relay_id };
+  }
+}
+
 function showToast(msg) {
   const el = $('toast');
   el.textContent = msg;
@@ -786,13 +792,17 @@ function renderDeviceStage() {
   // Contextual Strip B: Plain-language offline / pairing bar
   const diagBar = $('inlineDiagBar');
   const missingEncoder = isOnline && probe?.auth_ok && info?.ffmpeg_found === false;
-  const showDiag = stateKey === 'locked' || missingEncoder || (!isOnline && probe && !probe.online && probe.error_hint);
+  const needsUpgrade = probe?.error_code === 'upgrade';
+  const showDiag = needsUpgrade || stateKey === 'locked' || missingEncoder || (!isOnline && probe && !probe.online && probe.error_hint);
   diagBar.classList.toggle('hidden', !showDiag);
   if (showDiag) {
     let title = '设备当前未在线';
     let desc = '请确认对方电脑已开机并运行 AirPane';
     let showBindBtn = false;
-    if (stateKey === 'locked') {
+    if (needsUpgrade) {
+      title = '对方需要更新 AirPane';
+      desc = probe.error_hint;
+    } else if (stateKey === 'locked') {
       title = '对方电脑已锁屏';
       desc = '解锁后会自动恢复画面。已开启 Windows 远程桌面时，可通过右上角菜单登录。';
     } else if (missingEncoder) {
@@ -1090,6 +1100,7 @@ async function verifyInlinePinAndConnect() {
       hostname: (probe.info && probe.info.hostname) || dev.hostname,
       addr: verifiedAddr,
       endpoints: probe.info?.endpoints,
+      relay: verifiedRelay(probe.info),
       pin: verifiedAuth(probe, pin),
       mac: (probe.info && probe.info.mac) || dev.mac,
       favorite: dev.favorite,
@@ -1469,14 +1480,16 @@ function classifyConnectInput(raw) {
         return { kind: 'mesh_bad', message: '连接码不完整，请重新复制完整连接码' };
       }
       const pin = (u.searchParams.get('pin') || '').trim();
+      const peerId = u.searchParams.get('id') || '';
+      const token = u.searchParams.get('once') || '';
       const hostname = (u.searchParams.get('h') || '').trim();
       const lanAddr = (u.searchParams.get('l') || '').trim();
       const virtualIp = (u.searchParams.get('v') || '').trim();
       const cfg = app.meshState?.config;
       const switchesNetwork = !!(cfg?.enabled && cfg.network_name &&
         (cfg.network_name !== n || cfg.network_secret !== s));
-      const canTryLAN = !!(hostname && pin && normAddr(lanAddr) && classifyAddrJS(lanAddr).kind === 'lan');
-      return { kind: 'mesh', raw: meshURI, hasPin: !!pin, pin, hostname, lanAddr, virtualIp, switchesNetwork, canTryLAN };
+      const canTryLAN = !!(hostname && (pin || token) && normAddr(lanAddr) && classifyAddrJS(lanAddr).kind === 'lan');
+      return { kind: 'mesh', raw: meshURI, hasPin: !!pin, pin, peerId, token, hostname, lanAddr, virtualIp, switchesNetwork, canTryLAN };
     } catch (_) {
       return { kind: 'mesh_bad', message: '连接码格式有误，请重新复制' };
     }
@@ -1625,6 +1638,7 @@ function updateConnectInputPreview() {
   } else if (parsed.kind === 'mesh') {
     const who = parsed.hostname ? ` · ${parsed.hostname}` : '';
     let message = parsed.hasPin ? `异地连接码${who}（含 PIN）` : `异地连接码${who}（连接时需输入 PIN）`;
+    if (parsed.token) message = `组网连接码${who}（附带一次性配对授权）`;
     if (parsed.canTryLAN) message = `优先在局域网连接${who}。需要以后在外面访问，请点「开通异地连接」。`;
     if (parsed.switchesNetwork) message += ' 切换异地网络后，原网络的电脑可能暂时离线。';
     hint.textContent = message;
@@ -1828,6 +1842,8 @@ function startPendingPairWatcher(hint) {
       .filter(Boolean)
   );
   app.pendingPairHint = {
+    peerId: hint.peerId || '',
+    token: hint.token || '',
     pin: String(hint.pin || '').trim(),
     hostname: String(hint.hostname || '').trim(),
     lanAddr: String(hint.lanAddr || '').trim(),
@@ -1857,6 +1873,7 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias, mode 
     hostname: info.hostname || fallbackAlias || '',
     addr: (probe && probe.active_addr) || targetAddr,
     endpoints: info.endpoints,
+    relay: verifiedRelay(info),
     pin: verifiedAuth(probe, pin),
     mac: info.mac || (existing && existing.mac) || '',
     favorite: existing ? !!existing.favorite : false,
@@ -1895,11 +1912,12 @@ async function tryCompletePendingPair() {
   if (!hint || hint.busy) return;
   const st = app.meshState;
   const downloading = !!(st && ['checking', 'downloading', 'verifying', 'extracting'].includes(st.stage));
-  const maxWait = downloading ? 120000 : 50000;
-  if (Date.now() - hint.startedAt > maxWait) {
+  if (downloading) hint.readySince = null;
+  else if (!hint.readySince) hint.readySince = Date.now();
+  if (Date.now() - hint.startedAt > 600000 || (hint.readySince && Date.now() - hint.readySince > 50000)) {
     stopPendingPairWatcher();
     if (app.cmOpen) {
-      setCmMessage('', '跨网通道已就绪，暂未搜到对方；对方上线后会自动出现在左侧「我的设备」中');
+      setCmMessage('err', downloading ? '组件下载超时，请重新复制连接码' : '暂未找到对方，请确认对方电脑在线，再试一次');
     }
     return;
   }
@@ -1944,13 +1962,19 @@ async function tryCompletePendingPair() {
     const probeAddr = peerAddr || candidate?.addr || hint.virtualIp;
     if (!probeAddr) return;
 
-    if (hint.pin) {
+    if (hint.pin || hint.token) {
       const pr = await apiPost('/api/hub/probe', {
         addr: normAddr(probeAddr), pin: hint.pin, expected_host: hint.hostname, exact: true,
+        peer_id: hint.peerId, token: hint.token,
       });
       if (app.pendingPairHint !== hint) return;
       if (pr && pr.online && pr.auth_ok) {
         await finalizePairedDevice(normAddr(probeAddr), hint.pin, pr, hint.hostname || (candidate && candidate.alias) || '');
+        return;
+      }
+      if (pr?.online && hint.token) {
+        stopPendingPairWatcher();
+        setCmMessage('err', pr.error_hint || '配对码已失效，请重新复制');
         return;
       }
       if (pr && pr.online && pr.need_pin) {
@@ -2023,7 +2047,7 @@ async function handleCopyShareCode() {
     } else {
       setCmMessage('ok', includePin
         ? `已复制连接码（含 PIN）${srvTag}。在另一台电脑点「+」粘贴即可直接进桌面`
-        : `已复制连接码（不含 PIN）${srvTag}。对方粘贴绑定后需输入 6 位 PIN`);
+        : `已复制组网连接码${srvTag}。其中的设备授权 10 分钟内可使用一次。`);
     }
     showToast(srvTag ? '已复制连接码（含专属服务器）' : '已复制本机连接码');
   } finally {
@@ -2101,12 +2125,17 @@ async function handleConnectSubmit(mode = 'session', bindRemote = false) {
         setCmMessage('accent', `正在局域网查找 ${parsed.hostname}…`);
         const probe = await apiPost('/api/hub/probe', {
           addr: lanAddr, pin: parsed.pin, expected_host: parsed.hostname, exact: true,
+          peer_id: parsed.peerId, token: parsed.token,
         });
         if (!app.cmOpen) return;
         if (probe.online && probe.auth_ok) {
           $('cmInput').value = '';
           $('cmPinInput').value = '';
           await finalizePairedDevice(lanAddr, parsed.pin, probe, parsed.hostname, mode);
+          return;
+        }
+        if (probe.online && parsed.token) {
+          setCmMessage('err', probe.error_hint || '请重新复制配对码');
           return;
         }
         if (probe.online && probe.need_pin) {
@@ -2144,15 +2173,17 @@ async function handleConnectSubmit(mode = 'session', bindRemote = false) {
       const who = hint.hostname ? ` ${hint.hostname} ` : '对方电脑';
       if (res.downloading) {
         beginMeshStatusPoll();
-        setCmMessage('accent', hint.pin
+        setCmMessage('accent', hint.pin || hint.token
           ? `连接码已保存，准备完跨网组件后将自动免密连入${who}...`
           : `连接码已保存，正在自动准备跨网组件...`);
       } else {
-        setCmMessage('accent', hint.pin
+        setCmMessage('accent', hint.pin || hint.token
           ? `已开启互通，正在等待${who}上线并自动进入桌面...`
           : `已开启互通，正在搜索${who}（约 5~15 秒）...`);
       }
       startPendingPairWatcher({
+        peerId: hint.peer_id || '',
+        token: hint.token || '',
         pin: hint.pin || '',
         hostname: hint.hostname || '',
         lanAddr: hint.lan_addr || '',
@@ -2177,7 +2208,7 @@ async function handleConnectSubmit(mode = 'session', bindRemote = false) {
         $('cmPinInput').value = '';
       }
       $('cmPinRow')?.classList.remove('hidden');
-      setCmMessage('err', pin ? (probe.error_hint || 'PIN 码不正确，请核对后重试') : '请输入对方 6 位连接 PIN 码');
+      setCmMessage('err', probe.error_hint || (pin ? 'PIN 码不正确，请核对后重试' : '请输入对方 6 位连接 PIN 码'));
       setTimeout(() => $('cmPinInput')?.focus(), 30);
       return;
     }
@@ -2604,7 +2635,7 @@ function renderHostViews() {
   hwParts.push(`${(h.displays || []).length} 块屏幕`);
   hwParts.push(`守护内存 ${(h.host_mem_mb || 0).toFixed(1)} MB`);
   $('tpHardwareLine').textContent = h.ffmpeg_path ? hwParts.join(' · ')
-    : '共享本机桌面需要 FFmpeg。可下载 Gyan Windows 版（约 113 MB），也可将 ffmpeg.exe 放在程序旁边后重新检测。';
+    : '共享本机桌面需要 FFmpeg。可下载 Gyan Windows 版（约 114 MB），也可将 ffmpeg.exe 放在程序旁边后重新检测。';
 
   const inst = h.app_install || {};
   const fully = inst.installed_in_local_appdata && inst.has_desktop_shortcut && inst.has_start_menu_shortcut;

@@ -27,6 +27,7 @@ import (
 	webview2 "github.com/jchv/go-webview2"
 
 	"airpane/internal/discovery"
+	"airpane/internal/hub"
 	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
@@ -67,6 +68,35 @@ func Run(opts LaunchOptions) error {
 		if err := registerSessionProxy(uiMux, uiLn.Addr().String(), opts); err != nil {
 			return err
 		}
+	} else if opts.Bridge == "" {
+		var directMu sync.Mutex
+		var closeDirect func()
+		defer func() {
+			directMu.Lock()
+			defer directMu.Unlock()
+			if closeDirect != nil {
+				closeDirect()
+			}
+		}()
+		uiMux.HandleFunc("POST /api/direct", func(w http.ResponseWriter, r *http.Request) {
+			var req struct{ Addr, PIN string }
+			if r.Host != uiLn.Addr().String() || r.Header.Get("Origin") != "http://"+r.Host || json.NewDecoder(r.Body).Decode(&req) != nil {
+				http.Error(w, "invalid direct request", http.StatusForbidden)
+				return
+			}
+			directMu.Lock()
+			defer directMu.Unlock()
+			base, closeBridge, err := hub.StandaloneBridge(r.Context(), req.Addr, req.PIN)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if closeDirect != nil {
+				closeDirect()
+			}
+			closeDirect = closeBridge
+			_ = json.NewEncoder(w).Encode(map[string]string{"bridge": base})
+		})
 	}
 	uiMux.Handle("/", http.FileServer(http.FS(subFS)))
 	uiSrv := &http.Server{Handler: uiMux}

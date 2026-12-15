@@ -92,6 +92,7 @@ type natDiscoveryHint struct {
 
 type daemonController struct {
 	srv        *host.Server
+	local      *peer.Identity
 	devices    *DeviceStore
 	upd        *updater.Manager
 	mesh       *mesh.Manager
@@ -1063,18 +1064,20 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 		Version:      pingData.Version,
 		NeedPIN:      pingData.PINReq && pin == "",
 	}
+	h, _, _ := net.SplitHostPort(addr)
+	if d.local != nil && !peer.ValidID(pingData.PeerID) && !net.ParseIP(h).IsLoopback() {
+		res.NeedPIN = false
+		res.ErrorCode, res.ErrorHint = "upgrade", "对方使用旧版 AirPane。请将两台电脑都升级到 v1.0 后再配对"
+		return res
+	}
 	if !checkAuth && pingData.PINReq {
 		return res
 	}
-	if peer.ValidID(pingData.PeerID) && d.srv != nil {
-		if pin == "" && pingData.PINReq {
-			return res
+	if peer.ValidID(pingData.PeerID) && d.local != nil {
+		if known, ok := d.savedPeer(pingData.PeerID); ok {
+			return d.secureProbe(ctx, addr, known.PeerID, pin, "", known.Relay)
 		}
 		return d.secureProbe(ctx, addr, pingData.PeerID, pin, "", peer.Relay{})
-	}
-	if d.srv != nil && pin != "" && routeKind != "lan" {
-		res.ErrorCode, res.ErrorHint = "upgrade", "请在对方电脑升级 AirPane 后再进行异地配对"
-		return res
 	}
 
 	// Step 2: Authenticated /api/info (also run when host requires no PIN so hardware info & preview work immediately!)
@@ -1222,6 +1225,7 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 		d.devices.Upsert(SavedDevice{
 			ID:           saved.ID,
 			PeerID:       info.PeerID,
+			Relay:        peer.Relay{Address: info.RelayAddress, ID: info.RelayID},
 			Alias:        alias,
 			Hostname:     info.Hostname,
 			Addr:         addr,
@@ -1327,6 +1331,15 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 	replies := make(chan ProbeResult, len(cands))
 	for _, c := range cands {
 		go func() {
+			// Avoid allocating a public tunnel when the LAN path is healthy.
+			if c.kind == "relay" || strings.HasSuffix(c.addr, ".airpane.invalid:9477") {
+				select {
+				case <-pCtx.Done():
+					replies <- ProbeResult{ActiveAddr: c.addr}
+					return
+				case <-time.After(150 * time.Millisecond):
+				}
+			}
 			res := d.inspectHost(pCtx, c.addr, saved.auth(), checkAuth, expectedHost)
 			// Preserve explicit saved endpoint metadata (e.g. ZeroTier/EasyTier/WireGuard RFC1918 IPs
 			// or Tailscale) whenever the host's /api/info didn't already supply a specific endpoint match.
@@ -1456,6 +1469,7 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
 		srv:        srv,
+		local:      srv.Identity(),
 		devices:    LoadDeviceStore(),
 		upd:        upd,
 		mesh:       meshMgr,
@@ -2080,9 +2094,17 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			PIN          string `json:"pin"`
 			Exact        bool   `json:"exact"`
 			ExpectedHost string `json:"expected_host"`
+			PeerID       string `json:"peer_id"`
+			Token        string `json:"token"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (strings.TrimSpace(req.Addr) == "" && strings.TrimSpace(req.DeviceID) == "") {
 			http.Error(w, "invalid probe request", http.StatusBadRequest)
+			return
+		}
+		if req.Token != "" && peer.ValidID(req.PeerID) {
+			ctx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
+			defer cancel()
+			writeJSON(w, d.secureProbe(ctx, normalizeHostAddr(req.Addr), req.PeerID, "", req.Token, peer.Relay{}))
 			return
 		}
 		if req.ExpectedHost != "" {
@@ -2165,13 +2187,14 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			BackendLabel string                     `json:"backend_label"`
 			DisplayCount int                        `json:"display_count"`
 			Endpoints    []protocol.NetworkEndpoint `json:"endpoints"`
+			Relay        peer.Relay                 `json:"relay"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
 		if req.ID != "" {
-			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount, req.Endpoints); ok {
+			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount, req.Endpoints, req.Relay); ok {
 				writeJSON(w, map[string]any{"ok": true, "device": updated, "devices": d.devices.List()})
 				return
 			}
@@ -2198,6 +2221,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		dev.BackendLabel = req.BackendLabel
 		dev.DisplayCount = req.DisplayCount
 		dev.Endpoints = req.Endpoints
+		dev.Relay = req.Relay
 		saved := d.devices.Upsert(dev)
 		writeJSON(w, map[string]any{"ok": true, "device": saved, "devices": d.devices.List()})
 	})
@@ -2338,17 +2362,10 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		if req.LANAndVPNOnly != nil {
 			lanOnly = *req.LANAndVPNOnly
 		}
-		if err := d.srv.UpdateConfigV2(req.PIN, req.AllowControl, req.AllowPreview, req.AutoPrivacyScreen, req.AudioEnabled, req.PreventSleep, lanOnly, req.ReceiveDir); err != nil {
+		if err := d.srv.UpdateAccess(req.PIN, req.AllowControl, req.AllowPreview, req.AutoPrivacyScreen, req.AudioEnabled, req.PreventSleep, lanOnly, req.ReceiveDir, req.PairedOnly); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		if req.PairedOnly != nil {
-			if err := d.srv.ConfigStore().Update(func(c *host.Config) { c.PairedOnly = *req.PairedOnly }); err != nil {
-				writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-				return
-			}
-		}
-		d.srv.RefreshRelay()
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(false)})
 	})
 
@@ -2576,6 +2593,8 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 		if payload.PIN != "" || payload.Hostname != "" || payload.LANAddr != "" || payload.VirtualIP != "" {
 			resp["hint"] = map[string]any{
+				"peer_id":    payload.PeerID,
+				"token":      payload.Token,
 				"pin":        payload.PIN,
 				"hostname":   payload.Hostname,
 				"lan_addr":   payload.LANAddr,
@@ -2616,6 +2635,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 		if req.IncludePIN {
 			meta.PIN = strings.TrimSpace(snap.PIN)
+		} else {
+			meta.PeerID = snap.PeerID
+			meta.Token = d.local.Invite()
 		}
 		if snap.LANIP != "" && snap.Port > 0 {
 			meta.LANAddr = net.JoinHostPort(strings.TrimSpace(snap.LANIP), strconv.Itoa(snap.Port))

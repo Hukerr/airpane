@@ -87,6 +87,39 @@ test('same-LAN invitation connects without changing the active network', async (
   assert.equal(calls[0].request.expected_host, 'studio');
 });
 
+test('LAN PIN pairing learns the authenticated relay without retaining the PIN', async () => {
+  const { context, model, element, calls } = hub();
+  const id = 'c'.repeat(64);
+  const relayID = 'd'.repeat(64);
+  const api = context.apiPost;
+  context.apiPost = async (path, req) => {
+    const res = await api(path, req);
+    if (path.endsWith('/probe')) {
+      Object.assign(res.info, { peer_id: id, relay_address: 'relay.example:9480', relay_id: relayID });
+    }
+    return res;
+  };
+  model.cmOpen = true;
+  element('cmInput').value = '192.168.1.8 PIN:123456';
+  await context.handleConnectSubmit();
+  const saved = calls.find(c => c.route.endsWith('/save')).request;
+  assert.equal(saved.pin, 'cert:' + id);
+  assert.equal(saved.relay.address, 'relay.example:9480');
+  assert.equal(saved.relay.id, relayID);
+});
+
+test('mesh invite uses the one-time grant on the pinned LAN computer first', async () => {
+  const { context, model, element, calls } = hub();
+  const id = 'f'.repeat(64);
+  model.cmOpen = true;
+  element('cmInput').value = `airpane-mesh://v1?n=studio&s=demo&h=studio&l=192.168.1.8%3A9477&id=${id}&once=grant`;
+  await context.handleConnectSubmit();
+  assert.equal(calls[0].route, '/api/hub/probe');
+  assert.equal(calls[0].request.token, 'grant');
+  assert.equal(calls[0].request.peer_id, id);
+  assert.equal(calls[0].request.pin, '');
+});
+
 test('remote pairing is still selectable on LAN, and a different network requires an explicit switch', async () => {
   const { context, element, model } = hub();
   model.cmOpen = true;

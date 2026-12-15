@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	Version              = "0.9.0-beta"
+	Version              = "1.0.0"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
@@ -225,6 +225,8 @@ type DisplayInfo struct {
 
 // HostInfo is returned by LAN UDP discovery and the HTTP /api/info endpoint.
 type HostInfo struct {
+	RelayAddress  string            `json:"relay_address,omitempty"`
+	RelayID       string            `json:"relay_id,omitempty"`
 	Locked        bool              `json:"locked,omitempty"`
 	PeerID        string            `json:"peer_id,omitempty"`
 	Hostname      string            `json:"hostname"`

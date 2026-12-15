@@ -59,22 +59,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
           go test -run=^$ ./...
           if ($LASTEXITCODE -ne 0) { throw "test compilation failed" }
-          go test -count=1 ./internal/protocol ./internal/discovery ./internal/mesh ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub ./internal/client
+          go test -count=1 ./internal/protocol ./internal/discovery ./internal/mesh ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub ./internal/client ./internal/peer
           if ($LASTEXITCODE -ne 0) { throw "core unit tests failed" }
           go test -count=1 -run "TestStructSizes|TestClipboard|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestProxy|TestDirectLAN" ./internal/winapi
           if ($LASTEXITCODE -ne 0) { throw "winapi unit tests failed" }
-          go test -count=1 -run "TestRTPNormalizer|TestChooseH264|TestHostSecurity" ./internal/host
+          go test -count=1 -run "TestRTPNormalizer|TestChooseH264|TestHostSecurity|TestPairingPolicy|TestResolveDisplay|TestDynamicDualStackUDPMuxHot|TestInstallArchive|TestZeroCopy" ./internal/host ./internal/capture
           if ($LASTEXITCODE -ne 0) { throw "host unit tests failed" }
 
       - name: Build AirPane.exe
         shell: pwsh
-        run: .\build.ps1
+        run: .\build.ps1 -IncludeRelay
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AirPane-windows-amd64
-          path: dist/AirPane*.exe
+          path: dist/AirPane*
 
   release:
     needs: build-windows
@@ -114,3 +114,5 @@ jobs:
           files: |
             dist/AirPane-v*.exe
             dist/AirPane.exe
+            dist/AirPaneRelay-windows-amd64.exe
+            dist/AirPaneRelay-linux-amd64

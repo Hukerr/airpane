@@ -560,6 +560,8 @@ var passphraseSalt = []byte("airpane-mesh-passphrase-v1")
 // InviteMeta holds optional peer metadata embedded in a one-click shareable invite code.
 // It is never persisted into mesh.json or EasyTier arguments; older AirPane versions ignore it.
 type InviteMeta struct {
+	PeerID    string
+	Token     string
 	PIN       string
 	Hostname  string
 	LANAddr   string
@@ -568,6 +570,8 @@ type InviteMeta struct {
 
 // InvitePayload is the decoded representation of a shareable AirPane connection code.
 type InvitePayload struct {
+	PeerID        string   `json:"peer_id,omitempty"`
+	Token         string   `json:"token,omitempty"`
 	NetworkName   string   `json:"network_name"`
 	NetworkSecret string   `json:"network_secret"`
 	Peers         []string `json:"peers,omitempty"`
@@ -702,6 +706,10 @@ func BuildInviteCodeWithMeta(cfg Config, meta InviteMeta) string {
 	q := url.Values{}
 	q.Set("n", cfg.NetworkName)
 	q.Set("s", cfg.NetworkSecret)
+	if meta.PeerID != "" && meta.Token != "" {
+		q.Set("id", meta.PeerID)
+		q.Set("once", meta.Token)
+	}
 	if !isDefaultPeerList(cfg.Peers) {
 		for _, p := range cfg.Peers {
 			q.Add("p", p)
@@ -767,6 +775,8 @@ func ParseInvitePayload(raw string) (InvitePayload, error) {
 			return InvitePayload{}, vErr
 		}
 		return InvitePayload{
+			PeerID:        cleanInviteField(q.Get("id"), 64),
+			Token:         cleanInviteField(q.Get("once"), 96),
 			NetworkName:   name,
 			NetworkSecret: secret,
 			Peers:         peers,
