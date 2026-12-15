@@ -85,6 +85,9 @@ const state = {
   bridge: '',
   sessionRevision: 0,
   phase: 'connecting',
+  firstFrameMs: null,
+  streamPatch: null,
+  streamTimer: null,
   viewOnly: false,
   privacyScreen: false,
   wantPrivacyOnConnect: false,
@@ -740,6 +743,7 @@ function bindUnifiedTitlebar() {
 
 /* ================= Binary Mouse & Control Messaging ================= */
 function sendBinaryMouseAbs(nx, ny) {
+  if (state.viewOnly || state.phase !== 'connected') return;
   const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
   if (!dc || dc.readyState !== 'open') return;
   const ux = Math.max(0, Math.min(65535, Math.round(nx * 65535)));
@@ -751,6 +755,7 @@ function sendBinaryMouseAbs(nx, ny) {
 }
 
 function sendBinaryMouseRel(dx, dy) {
+  if (state.viewOnly || state.phase !== 'connected') return;
   const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
   if (!dc || dc.readyState !== 'open') return;
   const cdx = Math.max(-32768, Math.min(32767, Math.round(dx)));
@@ -794,20 +799,47 @@ function queueRelativeMouse(dx, dy) {
   state.pendingRelDY += dy;
   if (state.relFlushScheduled) return;
   state.relFlushScheduled = true;
-  requestAnimationFrame(() => {
+  setTimeout(() => {
     state.relFlushScheduled = false;
     const rx = state.pendingRelDX;
     const ry = state.pendingRelDY;
     state.pendingRelDX = 0;
     state.pendingRelDY = 0;
     if (rx !== 0 || ry !== 0) sendBinaryMouseRel(rx, ry);
-  });
+  }, 2);
+}
+
+function clearPendingInput() {
+  state.pendingAbs = null;
+  state.pendingRelDX = state.pendingRelDY = 0;
+  state.wheelAccX = state.wheelAccY = 0;
+  state.pressedButtons.clear();
+}
+
+function clearStreamPatch() {
+  clearTimeout(state.streamTimer);
+  state.streamTimer = null;
+  state.streamPatch = null;
+}
+
+function flushStreamPatch() {
+  const update = state.streamPatch;
+  clearStreamPatch();
+  if (update && state.ctrlDC?.readyState === 'open') state.ctrlDC.send(JSON.stringify(update));
 }
 
 function sendCtrl(obj) {
-  if (state.ctrlDC && state.ctrlDC.readyState === 'open') {
-    state.ctrlDC.send(JSON.stringify(obj));
+  if (state.ctrlDC?.readyState !== 'open') return;
+  if (obj.t === 'release_all_keys') clearPendingInput();
+  if (obj.t === 'set_stream' && obj.pause === undefined && obj.aud === undefined) {
+    // A quick sequence of profile/FPS/bitrate changes needs one encoder restart.
+    state.streamPatch = { ...state.streamPatch, ...obj };
+    clearTimeout(state.streamTimer);
+    state.streamTimer = setTimeout(flushStreamPatch, 140);
+    return;
   }
+  if (obj.t === 'switch_display' || obj.pause !== undefined) flushStreamPatch();
+  state.ctrlDC.send(JSON.stringify(obj));
 }
 
 function getNormCoords(clientX, clientY, clampOutside = true) {
@@ -1138,12 +1170,15 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     state.sigAbort = null;
   }
   const myGen = ++state.connGen;
+  const startedAt = Date.now();
+  state.firstFrameMs = null;
+  clearStreamPatch();
+  clearPendingInput();
   clearInterval(state.pingTimer);
   clearInterval(state.statsTimer);
   $('stageNotice').textContent = '';
   $('stageNotice').classList.add('hidden');
   state.videoPaused = false;
-  state.pressedButtons.clear();
 
   if (!isReconnect) {
     state.manualDisconnect = false;
@@ -1357,6 +1392,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     const onVideoFrame = () => {
       if (myGen !== state.connGen || pc !== state.pc || videoEl.srcObject !== videoStream) return;
       if (videoEl.videoWidth > 0 && videoEl.readyState >= 2) {
+        if (!firstFrame) state.firstFrameMs = Date.now() - startedAt;
         firstFrame = true;
         markReady();
       }
@@ -1622,6 +1658,8 @@ function scheduleReconnect() {
 }
 
 function disconnect(showLauncher = true) {
+  clearStreamPatch();
+  clearPendingInput();
   state.manualDisconnect = true;
   state.connGen++;
   if (state.sigAbort) {
@@ -1816,7 +1854,10 @@ function inspectSelectedCandidatePair(stats) {
   const proto = (rc.protocol || 'udp').toUpperCase();
   const sigRoute = classifyRemoteAddrJS(state.hostAddr);
 
-  if (isOverlayTunnelIPJS(rip)) {
+  if (rtype === 'relay' || lc?.candidateType === 'relay') {
+    state.activeRouteBypassed = false;
+    state.activeRouteLabel = `${proto} 媒体中继`;
+  } else if (isOverlayTunnelIPJS(rip)) {
     state.activeRouteBypassed = false;
     state.activeRouteLabel = `${proto} 跨网隧道`;
   } else if (isPrivateLANIPJS(rip)) {
@@ -2022,7 +2063,7 @@ function startTelemetryLoop() {
           // Session-only bidirectional ABR with baseline RTT + anti-oscillation ceiling lock.
           const nowMs = Date.now();
           if (
-            !state.videoPaused &&
+            !state.videoPaused && state.phase === 'connected' &&
             state.pc && state.pc.connectionState === 'connected' &&
             state.ctrlDC && state.ctrlDC.readyState === 'open' &&
             nowMs >= state.abrCooldownUntil
@@ -2043,7 +2084,7 @@ function startTelemetryLoop() {
               const hitMild = action.severity === 'mild' && state.abrMildStreak >= 4;
               if (hitSevere || hitMild) {
                 // If congestion recurred shortly after auto-recovery, lock ceiling to avoid FFmpeg restart flap.
-                if (state.abrLastStepUpAt && (nowMs - state.abrLastStepUpAt) <= 35000) {
+                if (state.abrLastStepUpAt && (nowMs - state.abrLastStepUpAt) <= 60000) {
                   state.abrCeilingKbps = action.bitrateKbps;
                 }
                 state.abrActive = true;
@@ -2070,12 +2111,13 @@ function startTelemetryLoop() {
               if (
                 state.abrActive &&
                 state.bitrateKbps < capKbps &&
+                cleanMbps >= state.bitrateKbps / 2000 &&
                 rttDelta < 22 &&
                 deltaLossRate < 0.008 &&
                 jitterNum < 10
               ) {
                 state.abrCleanStreak++;
-                if (state.abrCleanStreak >= 25) {
+                if (state.abrCleanStreak >= 35) {
                   const nextUp = stepUpOneRung(state.bitrateKbps, capKbps);
                   if (nextUp && nextUp > state.bitrateKbps) {
                     state.bitrateKbps = nextUp;
@@ -2171,6 +2213,7 @@ function updateHandleLabel() {
 function switchToDisplay(id) {
   const exists = (state.displays || []).some(d => d.id === id);
   if (!exists || id === state.displayId) return;
+  sendCtrl({ t: 'release_all_keys' });
   state.displayId = id;
   if (state.phase === 'connected') reportSession('connected');
   sendCtrl({ t: 'switch_display', disp: id });
@@ -2424,7 +2467,8 @@ function syncStreamSelects() {
     const gpuLine = disp ? `${disp.adapter_name || '未知显卡'} · 坐标 (${disp.x}, ${disp.y})` : '--';
     const rt = classifyRemoteAddrJS(state.hostAddr);
     diagEl.textContent = [
-      `被控端信令地址：${state.hostAddr || '--'}（${rt.label}）`,
+      `连接线路：${state.hostAddr.endsWith('.airpane.invalid:9477') ? '个人异地中继' : rt.label} · ${state.bridge ? '已加密配对' : '兼容模式'}`,
+      `本次等待首帧：${state.firstFrameMs == null ? '等待中' : state.firstFrameMs + ' ms'}`,
       `实际媒体通道：${state.activeRouteDetail || (state.activeRouteLabel || '协商中')}`,
       `动态防抖目标：视频 ${state.curVideoJbMs >= 0 ? state.curVideoJbMs : '--'} ms · 音频 ${state.curAudioJbMs >= 0 ? state.curAudioJbMs : '--'} ms`,
       `RTT 基准 / 探针：${state.baselineRttMs ? Math.round(state.baselineRttMs) + ' ms' : '--'} · ${state.fastPingSupported ? '无序 UDP 直测' : '控制通道'}${state.iceRttMs >= 0 ? `（ICE ${state.iceRttMs} ms）` : ''}`,
@@ -2694,7 +2738,7 @@ function bindStageInput() {
   }, { passive: false });
 
   window.addEventListener('keydown', (e) => {
-    if (!state.pc) return;
+    if (!state.pc || state.phase !== 'connected' || e.isComposing || e.keyCode === 229) return;
     if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
 
     if (e.code === 'Escape' && !state.gameMode && hasOpenOverlay()) {
@@ -2736,7 +2780,7 @@ function bindStageInput() {
   });
 
   window.addEventListener('blur', () => {
-    state.pressedButtons.clear();
+    clearPendingInput();
     if (state.pc) sendCtrl({ t: 'release_all_keys' });
   });
 }
@@ -3151,6 +3195,7 @@ async function init() {
   });
   $('btnSendQuickText').addEventListener('click', sendQuickText);
   $('quickTextInput').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { e.preventDefault(); sendQuickText(); }
     if (e.key === 'Escape') { e.preventDefault(); closeQuickText(); }
   });

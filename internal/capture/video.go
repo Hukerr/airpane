@@ -718,6 +718,7 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 	}()
 
 	emittedFirst := false
+	firstPacketDeadline := time.Now().Add(4 * time.Second)
 	buf := make([]byte, 2048)
 	var pkt rtp.Packet
 	nextDeadlineRefresh := time.Time{}
@@ -745,6 +746,11 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 				goto doneRead
 			default:
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					// A hung encoder can stay alive without delivering a single
+					// packet. Static office desktops may idle after the first one.
+					if !emittedFirst && time.Now().After(firstPacketDeadline) {
+						goto doneRead
+					}
 					nextDeadlineRefresh = time.Time{}
 					continue
 				}

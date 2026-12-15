@@ -9,7 +9,23 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+
+	"airpane/internal/protocol"
 )
+
+func TestResolveDisplay(t *testing.T) {
+	old := protocol.DisplayInfo{ID: 1, Name: "external"}
+	now := []protocol.DisplayInfo{
+		{ID: 1, Name: "laptop", Primary: true},
+		{ID: 2, Name: "external", Width: 2560},
+	}
+	if resolveDisplay(now, old) != now[1] {
+		t.Fatal("renumbered screen was lost")
+	}
+	if resolveDisplay(now[:1], old) != now[0] || resolveDisplay(nil, old) != old {
+		t.Fatal("unplug or temporary loss selected the wrong display")
+	}
+}
 
 func TestOverlayIPAndRemoteSignalClassification(t *testing.T) {
 	overlayIPs := []string{"10.126.126.1", "10.126.126.254", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::12"}

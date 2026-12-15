@@ -200,3 +200,41 @@ test('a successful handshake without a picture ends with a retry prompt', async 
   assert.equal(model.phase, 'failed');
   assert.equal(element('connOverlayActions').classList.contains('hidden'), false);
 });
+
+test('picture changes coalesce without delaying key release or leaking into another session', () => {
+  const { context, model, timers } = session();
+  const sent = [];
+  model.ctrlDC = { readyState: 'open', send: raw => sent.push(JSON.parse(raw)) };
+  context.sendCtrl({ t: 'set_stream', fps: 60, br: 25000 });
+  context.sendCtrl({ t: 'set_stream', br: 16000 });
+  model.pendingRelDX = 44;
+  context.sendCtrl({ t: 'release_all_keys' });
+  assert.equal(model.pendingRelDX, 0);
+  assert.equal(timers.size, 1);
+  assert.deepEqual(sent, [{ t: 'release_all_keys' }]);
+  context.flushStreamPatch();
+  assert.deepEqual(sent.at(-1), { t: 'set_stream', fps: 60, br: 16000 });
+  context.sendCtrl({ t: 'set_stream', fps: 90 });
+  context.disconnect(false);
+  assert.equal(model.streamPatch, null);
+  assert.equal(timers.size, 0);
+});
+
+test('one-time invitation keeps a public identity reference and launches the chosen action', async () => {
+  const { context, model, element, calls } = hub();
+  model.cmOpen = true;
+  const peerID = 'a'.repeat(64);
+  const backend = context.apiPost;
+  context.apiPost = async (route, req) => {
+    if (route !== '/api/hub/pair') return backend(route, req);
+    return { ok: true, probe: {
+      active_addr: '192.168.1.8:9477', hostname: 'studio', online: true, auth_ok: true,
+      info: { peer_id: peerID, hostname: 'studio', ffmpeg_found: true },
+    } };
+  };
+  element('cmInput').value = 'AP1-' + 'b'.repeat(64);
+  await context.handleConnectSubmit('files');
+  assert.equal(calls[0].request.pin, 'cert:' + peerID);
+  assert.equal(calls.at(-1).route, '/api/hub/launch-files');
+  assert.equal(calls.at(-1).request.pin, 'cert:' + peerID);
+});

@@ -399,6 +399,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	s.peerListener = peer.Listen(ln, identity.ServerTLS())
 	go func() { _ = s.httpServer.Serve(s.peerListener) }()
 	s.RefreshRelay()
+	go s.watchDisplays(runCtx)
 
 	// Warm display, LAN, and real hardware encoder probe caches once at startup
 	_, _ = s.getDisplaysCached(true)

@@ -213,6 +213,7 @@ type Session struct {
 
 	mu                 sync.Mutex
 	videoMu            sync.Mutex
+	writeMu            sync.Mutex // serialize live frames, cached replay and stream resets
 	audioMu            sync.Mutex
 	cursorOnce         sync.Once
 	ctx                context.Context
@@ -682,6 +683,8 @@ func (s *Session) startStreaming() {
 }
 
 func (s *Session) replayInitialFrame(expectedGen uint64) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	if s.closed || s.paused || s.pipeGen != expectedGen || s.frameCount != 1 || !s.initFrameDone || len(s.initFramePkts) == 0 {
 		s.mu.Unlock()
@@ -728,30 +731,40 @@ func (s *Session) handleKeyframeRequest() {
 		return
 	}
 	s.lastRestartAt = time.Now()
-	disp := s.display
-	cfg := s.cfg
+	gen := s.pipeGen
 	s.mu.Unlock()
 
-	go s.restartVideo(disp, cfg)
+	go func() {
+		s.videoMu.Lock()
+		defer s.videoMu.Unlock()
+		s.mu.Lock()
+		if s.closed || s.paused || gen != s.pipeGen {
+			s.mu.Unlock()
+			return
+		}
+		disp, cfg := s.display, s.cfg
+		s.mu.Unlock()
+		s.restartVideoLocked(disp, cfg)
+	}()
 }
 
 func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamConfig) {
-	// Refresh live monitor geometry in case DPI/resolution/monitor layout changed mid-session
-	if latest, err := s.server.getDisplaysCached(false); err == nil {
-		for _, d := range latest {
-			if d.ID == disp.ID {
-				disp = d
-				break
-			}
-		}
-	}
-
 	s.videoMu.Lock()
 	defer s.videoMu.Unlock()
+	s.restartVideoLocked(disp, cfg)
+}
 
+func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.StreamConfig) {
+	if latest, err := s.server.getDisplaysCached(false); err == nil && len(latest) > 0 {
+		disp = resolveDisplay(latest, disp)
+		cfg.DisplayID = disp.ID
+		clampStreamConfig(disp, &cfg, capture.DetectCapabilities())
+	}
+	s.writeMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		s.writeMu.Unlock()
 		return
 	}
 	if s.videoPipe != nil {
@@ -765,8 +778,11 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 	s.initFrameTruncated = false
 	s.initFrameDone = false
 	s.lastRestartAt = time.Now()
+	s.lastReplayAt = time.Time{}
+	s.lastFrameAt = time.Time{}
 	s.videoNorm.ResetStream()
 	s.videoPacer.Configure(cfg.BitrateKbps, cfg.FPS)
+	s.writeMu.Unlock()
 
 	s.display = disp
 	// Preserve live cfg.Audio so set_stream audio toggles aren't overwritten by a stale snapshot
@@ -794,6 +810,8 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 	isOffice := cfg.Profile != "game"
 
 	pipe := capture.NewVideoPipeline(disp, cfg, func(pkt *rtp.Packet) {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
 		var scheduleStaticReplay bool
 		s.mu.Lock()
 		// Drop any trailing RTP packet from a superseded/paused/closed pipeline BEFORE normalizing or writing!
@@ -843,7 +861,7 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 		}
 	}, func(encLabel, warn string) {
 		s.mu.Lock()
-		if s.pipeGen != myGen {
+		if s.closed || s.pipeGen != myGen {
 			s.mu.Unlock()
 			return
 		}
@@ -1016,8 +1034,14 @@ func (s *Session) handleDataMessage(raw []byte) {
 			if d.ID == msg.DisplayID {
 				s.mu.Lock()
 				cfg := s.cfg
+				unchanged := s.display == d && s.videoPipe != nil
 				cfg.DisplayID = d.ID
 				s.mu.Unlock()
+				if unchanged {
+					s.pushStatus()
+					return
+				}
+				s.injector.ReleaseAll()
 				clampStreamConfig(d, &cfg, capture.DetectCapabilities())
 				s.restartVideo(d, cfg)
 				break
@@ -1029,6 +1053,7 @@ func (s *Session) handleDataMessage(raw []byte) {
 		disp := s.display
 		wasPaused := s.paused
 		s.mu.Unlock()
+		before := cfg
 
 		videoChanged := false
 		if msg.FPS > 0 && msg.FPS != cfg.FPS {
@@ -1076,6 +1101,11 @@ func (s *Session) handleDataMessage(raw []byte) {
 		}
 		if videoChanged {
 			clampStreamConfig(disp, &cfg, capture.DetectCapabilities())
+			before.Audio = cfg.Audio
+			if cfg == before && (msg.Paused == nil || *msg.Paused == wasPaused) {
+				s.pushStatus()
+				return
+			}
 			s.restartVideo(disp, cfg)
 		}
 	}
