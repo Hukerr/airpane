@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	Version              = "0.8.0-beta"
+	Version              = "0.9.0-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
@@ -225,6 +225,7 @@ type DisplayInfo struct {
 
 // HostInfo is returned by LAN UDP discovery and the HTTP /api/info endpoint.
 type HostInfo struct {
+	Locked        bool              `json:"locked,omitempty"`
 	PeerID        string            `json:"peer_id,omitempty"`
 	Hostname      string            `json:"hostname"`
 	IP            string            `json:"ip"`
@@ -274,6 +275,7 @@ type SignalOfferResponse struct {
 
 // StreamStatus describes the currently active capture & encoder pipeline.
 type StreamStatus struct {
+	Locked      bool    `json:"locked"`
 	DisplayID   int     `json:"display_id"`
 	Width       int     `json:"width"`
 	Height      int     `json:"height"`

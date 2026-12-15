@@ -58,6 +58,8 @@ func main() {
 	headless := flag.Bool("headless", false, "无界面纯命令行被控常驻模式")
 	tray := flag.Bool("tray", false, "开机静默隐入系统托盘（0 WebView2 内存常驻）")
 	waitPID := flag.Int("wait-pid", 0, "内部参数：更新重启时等待旧进程退出后再接管")
+	standbyService := flag.Bool("standby-service", false, "Windows 登录前保持唤醒服务")
+	standbyConfig := flag.String("configure-standby", "", "安装或移除登录前待机服务")
 
 	// Host daemon overrides
 	port := flag.Int("port", 0, "覆盖本机被控监听端口 (默认 9477)")
@@ -83,6 +85,18 @@ func main() {
 	easyTierParent := flag.Int("easytier-parent", 0, "内部参数：主守护进程 PID")
 
 	flag.Parse()
+	if *standbyService {
+		if err := winapi.RunStandby(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *standbyConfig != "" {
+		if err := winapi.ConfigureStandby(*standbyConfig); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	// Role 0: One-shot UAC-elevated firewall helper (runs netsh.exe directly, zero PowerShell)
 	if *applyFirewallTCP != "" || *applyFirewallUDP != "" {

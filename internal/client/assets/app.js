@@ -86,6 +86,7 @@ const state = {
   sessionRevision: 0,
   phase: 'connecting',
   firstFrameMs: null,
+  hostLocked: false,
   streamPatch: null,
   streamTimer: null,
   viewOnly: false,
@@ -1132,7 +1133,7 @@ async function resolveReconnectRoute(signal) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       failed_addr: state.hostAddr,
-      rediscover: [0, 2, 5, 8].includes(state.reconnectAttempt),
+      rediscover: state.reconnectAttempt === 2 || state.reconnectAttempt % 5 === 0,
     }),
     signal,
   });
@@ -1152,7 +1153,7 @@ async function resolveReconnectRoute(signal) {
 
 function updateWindowTitle() {
   if (!window.clientSetTitle) return;
-  const pending = { connecting: '连接中', reconnecting: '正在重连', failed: '连接失败' };
+  const pending = { connecting: '连接中', reconnecting: '正在重连', failed: '连接失败', locked: '已锁屏' };
   const prefix = pending[state.phase] || (state.popout ? '独立副屏' : (state.viewOnly ? '观看模式' : '控制中'));
   const label = state.hostAlias || state.hostAddr;
   window.clientSetTitle(`AirPane · ${label} · ${prefix} #${state.displayId}`);
@@ -1172,6 +1173,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
   const myGen = ++state.connGen;
   const startedAt = Date.now();
   state.firstFrameMs = null;
+  state.hostLocked = false;
   clearStreamPatch();
   clearPendingInput();
   clearInterval(state.pingTimer);
@@ -1328,7 +1330,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
 
     let firstFrame = false;
     const markReady = () => {
-      if (myGen !== state.connGen || pc !== state.pc || !firstFrame ||
+      if (myGen !== state.connGen || pc !== state.pc || !firstFrame || state.hostLocked ||
           pc.connectionState !== 'connected' || ctrlDC.readyState !== 'open') return;
       if (state.phase === 'connected') return;
       clearTimeout(state.reconnectTimer);
@@ -1375,6 +1377,16 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     ctrlDC.onmessage = (ev) => {
       if (myGen !== state.connGen || pc !== state.pc) return;
       handleHostControl(ev.data);
+      if (state.hostLocked && state.phase !== 'locked') {
+        sendCtrl({ t: 'release_all_keys' });
+        if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
+        reportSession('locked');
+        updateWindowTitle();
+        showConnOverlay('connecting', '对方电脑已锁屏', '等待 Windows 解锁，随后自动恢复画面。');
+      } else if (!state.hostLocked && state.phase === 'locked') {
+        markReady();
+        if (!firstFrame) showConnOverlay('connecting', '已解锁', '正在等待桌面画面…');
+      }
     };
     ctrlDC.onclose = () => {
       if (myGen === state.connGen && pc === state.pc && state.hasConnectedOnce) scheduleReconnect();
@@ -1435,15 +1447,20 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
         state.iceWatchdogTimer = null;
         markReady();
         if (state.phase !== 'connected') {
-          if (!isReconnect) showConnOverlay('connecting', `正在连接 ${targetLabel}`, '正在等待对方的桌面画面…');
-          state.iceWatchdogTimer = setTimeout(() => {
+          if (!isReconnect && !state.hostLocked) showConnOverlay('connecting', `正在连接 ${targetLabel}`, '正在等待对方的桌面画面…');
+          const checkFrame = () => {
             if (myGen !== state.connGen || pc !== state.pc || state.phase === 'connected') return;
+            if (state.hostLocked || document.hidden) {
+              state.iceWatchdogTimer = setTimeout(checkFrame, 12000);
+              return;
+            }
             const warning = $('stageNotice').classList.contains('hidden') ? '' : $('stageNotice').textContent;
             const reason = firstFrame ? '控制通道没有就绪，请重试。'
               : warning || '请确认对方已进入 Windows 桌面，且已准备好 ffmpeg.exe。';
             disconnect(false);
             showConnOverlay('error', firstFrame ? '控制通道连接超时' : '已连上电脑，但没有收到画面', reason);
-          }, isRemoteLink ? 18000 : 12000);
+          };
+          state.iceWatchdogTimer = setTimeout(checkFrame, isRemoteLink ? 18000 : 12000);
         }
         startTelemetryLoop();
       } else if (pc.connectionState === 'failed') {
@@ -1460,7 +1477,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
         }
         if (!state.manualDisconnect) scheduleReconnect();
       } else if (pc.connectionState === 'disconnected') {
-        if (state.hasConnectedOnce && !state.manualDisconnect) scheduleReconnect();
+        if ((state.hasConnectedOnce || state.hostLocked) && !state.manualDisconnect) scheduleReconnect();
       }
     };
 
@@ -1639,7 +1656,8 @@ function scheduleReconnect() {
   if (state.manualDisconnect || state.reconnectTimer) return;
   if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
   updateSignalIndicator(false);
-  if (state.reconnectAttempt >= 8) {
+  const limit = state.managed ? 30 : 8;
+  if (state.reconnectAttempt >= limit) {
     disconnect(false);
     showConnOverlay('error', '暂时无法重新连接', '请确认对方电脑在线，再点击重试。');
     return;
@@ -1650,7 +1668,7 @@ function scheduleReconnect() {
   state.reconnectAttempt++;
   const delayMs = Math.min(5000, state.reconnectAttempt * 1200);
   $('reconnectBanner').classList.remove('hidden');
-  $('reconnectText').textContent = `正在重新连接 ${state.hostAlias || '对方电脑'} (${state.reconnectAttempt}/8)…`;
+  $('reconnectText').textContent = `正在重新连接 ${state.hostAlias || '对方电脑'} (${state.reconnectAttempt}/${limit})…`;
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = null;
     if (!state.manualDisconnect) connect(true);
@@ -2158,6 +2176,7 @@ function handleHostControl(raw) {
       if (msg.displays && msg.displays.length) state.displays = msg.displays;
       if (msg.caps) state.hostCaps = msg.caps;
       if (msg.status) {
+        state.hostLocked = !!msg.status.locked;
         state.displayId = msg.status.display_id;
         state.encoderText = msg.status.encoder || '--';
         state.privacyScreen = !!msg.status.privacy_screen;

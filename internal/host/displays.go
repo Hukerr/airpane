@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // Windows can renumber displays after a dock change. Keep the same display
@@ -32,6 +33,7 @@ func (s *Server) watchDisplays(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	var previous []protocol.DisplayInfo
+	var wasLocked bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -42,10 +44,13 @@ func (s *Server) watchDisplays(ctx context.Context) {
 			previous = nil
 			continue
 		}
+		locked := winapi.SessionLocked()
 		current, err := s.getDisplaysCached(true)
-		if err != nil || len(current) == 0 || slices.Equal(previous, current) {
+		changed := locked != wasLocked
+		if !changed && (err != nil || len(current) == 0 || slices.Equal(previous, current)) {
 			continue
 		}
+		wasLocked = locked
 		previous = current
 		s.mu.RLock()
 		active := make([]*Session, 0, len(s.sessions))
@@ -54,12 +59,12 @@ func (s *Server) watchDisplays(ctx context.Context) {
 		}
 		s.mu.RUnlock()
 		for _, session := range active {
-			session.refreshDisplay(current)
+			session.refreshDisplay(current, locked, changed)
 		}
 	}
 }
 
-func (s *Session) refreshDisplay(displays []protocol.DisplayInfo) {
+func (s *Session) refreshDisplay(displays []protocol.DisplayInfo, locked, changed bool) {
 	s.videoMu.Lock()
 	defer s.videoMu.Unlock()
 	s.mu.Lock()
@@ -70,9 +75,11 @@ func (s *Session) refreshDisplay(displays []protocol.DisplayInfo) {
 		return
 	}
 	next := resolveDisplay(displays, old)
-	if next != old {
+	if changed || next != old {
 		s.injector.ReleaseAll()
-		s.restartVideoLocked(next, cfg)
+		if !locked {
+			s.restartVideoLocked(next, cfg)
+		}
 	}
 	s.pushStatus()
 }

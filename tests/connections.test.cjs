@@ -238,3 +238,25 @@ test('one-time invitation keeps a public identity reference and launches the cho
   assert.equal(calls.at(-1).route, '/api/hub/launch-files');
   assert.equal(calls.at(-1).request.pin, 'cert:' + peerID);
 });
+
+test('a Windows lock defers the first-frame timeout until the host is unlocked', async () => {
+  const { context, model, element, timers } = session();
+  await context.connect();
+  model.pc.connectionState = 'connected';
+  model.pc.onconnectionstatechange();
+  model.ctrlDC.readyState = 'open';
+  model.ctrlDC.onopen();
+  const status = locked => model.ctrlDC.onmessage({
+    data: JSON.stringify({ t: 'status', status: { display_id: 1, locked } }),
+  });
+  status(true);
+  assert.equal(model.phase, 'locked');
+  model.iceWatchdogTimer();
+  assert.equal(timers.get(model.iceWatchdogTimer), 12000);
+  status(false);
+  const video = element('remoteVideo');
+  video.videoWidth = 1920;
+  video.readyState = 2;
+  video.onloadeddata();
+  assert.equal(model.phase, 'connected');
+});

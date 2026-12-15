@@ -35,6 +35,7 @@ import (
 
 // DashboardSnapshot represents the full host status displayed in AirPane's Host view.
 type DashboardSnapshot struct {
+	Standby           bool                      `json:"standby"`
 	PeerID            string                    `json:"peer_id,omitempty"`
 	Grants            []peer.Grant              `json:"grants,omitempty"`
 	Relay             peer.Relay                `json:"relay"`
@@ -807,6 +808,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
 
 	info := protocol.HostInfo{
+		Locked:        winapi.SessionLocked(),
 		PeerID:        s.IdentityID(),
 		Hostname:      hostname,
 		IP:            ip,
@@ -1011,6 +1013,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 
 	ip, mac := s.getLANInfoCached(forceRefresh)
 	return DashboardSnapshot{
+		Standby:           winapi.StandbyInstalled(),
 		PeerID:            s.IdentityID(),
 		Grants:            s.grants(),
 		Relay:             cfg.Relay.Relay,

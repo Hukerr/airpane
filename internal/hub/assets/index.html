@@ -148,6 +148,7 @@
                   <button class="menu-item" id="menuDetail">设备详情</button>
                   <button class="menu-item" id="menuEdit">编辑名称与 PIN</button>
                   <button class="menu-item" id="menuWOL">远程开机 (WOL)</button>
+                  <button class="menu-item" id="menuWindowsLogin" title="需要对方已启用 Windows 远程桌面且网络可达">打开 Windows 登录</button>
                   <div class="menu-sep"></div>
                   <button class="menu-item danger" id="menuDel">从列表移除</button>
                 </div>
@@ -287,6 +288,13 @@
                   <div class="set-desc">通过计划任务以管理员权限在托盘常驻</div>
                 </div>
                 <label class="apple-switch"><input type="checkbox" id="swElevatedTask" /><span class="slider"></span></label>
+              </div>
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-title">登录前保持唤醒</div>
+                  <div class="set-desc">安装 Windows 待机服务，下次开机生效。远程登录需事先开启 Windows 远程桌面。</div>
+                </div>
+                <label class="apple-switch"><input type="checkbox" id="swStandby" /><span class="slider"></span></label>
               </div>
               <div class="set-row">
                 <div class="set-info">

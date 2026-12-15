@@ -693,7 +693,7 @@ func (d *daemonController) handleSessionStatus(w http.ResponseWriter, r *http.Re
 		return
 	}
 	switch event.Phase {
-	case "connecting", "reconnecting", "connected", "failed":
+	case "connecting", "reconnecting", "connected", "failed", "locked":
 	default:
 		http.Error(w, "invalid session phase", http.StatusBadRequest)
 		return
@@ -2288,6 +2288,36 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	// Local Host Management endpoints
+	mux.HandleFunc("/api/hub/host/standby", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Enable *bool }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.Enable == nil {
+			http.Error(w, "invalid standby mode", http.StatusBadRequest)
+			return
+		}
+		if err := winapi.RequestStandby(*req.Enable); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("/api/hub/windows-login", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ ID, Addr string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			http.Error(w, "invalid device", http.StatusBadRequest)
+			return
+		}
+		dev, ok := d.devices.Get(req.ID)
+		addr := normalizeHostAddr(req.Addr)
+		if !ok || !deviceHasAddr(dev, addr) {
+			writeJSON(w, map[string]any{"ok": false, "error": "请先保存这台电脑"})
+			return
+		}
+		if err := winapi.OpenWindowsLogin(addr); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("/api/hub/host/config", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			PIN               string `json:"pin"`

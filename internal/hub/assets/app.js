@@ -415,6 +415,7 @@ function getOutgoingForDevice(dev) {
 }
 
 const deviceLabels = {
+  locked: '已锁屏',
   controlling: '远控中', watching: '观看中', connecting: '连接中',
   reconnecting: '正在重连', failed: '连接失败', online: '在线', offline: '离线', warn: '连接受限',
 };
@@ -429,10 +430,12 @@ function getDeviceState(dev) {
       const key = ready.every((s) => s.view_only) ? 'watching' : 'controlling';
       return { key, online: true, probe, outgoing };
     }
+    if (outgoing.some(s => s.phase === 'locked')) return { key: 'locked', online: true, probe, outgoing };
     const key = outgoing.find((s) => s.phase === 'reconnecting' || s.phase === 'connecting')?.phase || 'failed';
     return { key, online: probe ? !!probe.online : !!dev.online, probe, outgoing };
   }
   if (probe) {
+    if (probe.online && probe.info?.locked) return { key: 'locked', online: true, probe, outgoing };
     if (probe.online) return { key: 'online', online: true, probe, outgoing };
     if (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked' || probe.error_code === 'policy_blocked') {
       return { key: 'warn', online: false, probe, outgoing };
@@ -679,6 +682,7 @@ function renderDeviceStage() {
   // Overflow menu states
   $('menuFav').textContent = dev.favorite ? '取消置顶收藏' : '置顶收藏';
   $('menuWOL').disabled = !dev.mac;
+  $('menuWindowsLogin').disabled = !dev.saved || dev.addr.endsWith('.airpane.invalid:9477');
   $('menuDel').classList.toggle('hidden', !dev.saved && isOnline);
 
   // Active Controlling Strip (UU-style calm strip above preview card)
@@ -782,13 +786,16 @@ function renderDeviceStage() {
   // Contextual Strip B: Plain-language offline / pairing bar
   const diagBar = $('inlineDiagBar');
   const missingEncoder = isOnline && probe?.auth_ok && info?.ffmpeg_found === false;
-  const showDiag = missingEncoder || (!isOnline && probe && !probe.online && probe.error_hint);
+  const showDiag = stateKey === 'locked' || missingEncoder || (!isOnline && probe && !probe.online && probe.error_hint);
   diagBar.classList.toggle('hidden', !showDiag);
   if (showDiag) {
     let title = '设备当前未在线';
     let desc = '请确认对方电脑已开机并运行 AirPane';
     let showBindBtn = false;
-    if (missingEncoder) {
+    if (stateKey === 'locked') {
+      title = '对方电脑已锁屏';
+      desc = '解锁后会自动恢复画面。已开启 Windows 远程桌面时，可通过右上角菜单登录。';
+    } else if (missingEncoder) {
       title = '这台电脑暂时只能传输文件';
       desc = '请在对方电脑把 ffmpeg.exe 放在 AirPane.exe 旁边，点击「设置 → 关于 → 重新检测」后重试。';
     } else if (canResume) {
@@ -2579,6 +2586,7 @@ function renderHostViews() {
   $('swAudio').checked = !!h.audio_enabled;
   if ($('swLanAndVpnOnly')) $('swLanAndVpnOnly').checked = !!h.lan_and_vpn_only;
   $('swElevatedTask').checked = !!h.elevated_task;
+  if (!$('swStandby').disabled) $('swStandby').checked = !!h.standby;
   $('swPreventSleep').checked = !!h.prevent_sleep;
 
   $('btnTpPrivacyTest').textContent = h.privacy_screen ? '关闭隐私屏' : '测试 5 秒';
@@ -3313,6 +3321,12 @@ function bindEvents() {
     const r = await apiPost('/api/hub/wol', { mac: dev.mac });
     showToast(r.ok ? `已向 ${dev.alias} 发送远程开机指令` : ('唤醒失败：' + (r.error || '')));
   });
+  $('menuWindowsLogin').addEventListener('click', async () => {
+    const dev = getSelectedDevice();
+    if (!dev?.saved) return;
+    const res = await apiPost('/api/hub/windows-login', { id: dev.id, addr: dev.addr });
+    if (!res.ok) showToast(res.error);
+  });
   $('menuDel').addEventListener('click', async () => {
     const dev = getSelectedDevice();
     if (!dev) return;
@@ -3536,6 +3550,22 @@ function bindEvents() {
 
   ['swAllowControl', 'swAllowPreview', 'swAutoPrivacy', 'swAudio', 'swLanAndVpnOnly', 'swPreventSleep'].forEach((id) => {
     $(id)?.addEventListener('change', () => saveHostConfig('设置已生效'));
+  });
+  $('swStandby').addEventListener('change', async e => {
+    const toggle = e.target;
+    toggle.disabled = true;
+    const enable = toggle.checked;
+    try {
+      const result = await apiPost('/api/hub/host/standby', { enable });
+      if (!result.ok) throw new Error(result.error);
+      showToast(enable ? '待机服务已安装，下次开机生效' : '待机服务已移除');
+    } catch (err) {
+      toggle.checked = !enable;
+      showToast(err.message || '无法配置待机服务');
+    } finally {
+      toggle.disabled = false;
+      refreshState(true);
+    }
   });
   $('swElevatedTask').addEventListener('change', async (e) => {
     const want = e.target.checked;

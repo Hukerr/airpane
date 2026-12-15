@@ -1168,6 +1168,7 @@ func (s *Session) getStatus() protocol.StreamStatus {
 	s.mu.Unlock()
 	if s.server != nil {
 		st.PrivacyScreen = s.server.PrivacyScreenEnabled()
+		st.Locked = winapi.SessionLocked()
 	}
 	return st
 }
