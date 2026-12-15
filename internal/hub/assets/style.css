@@ -446,6 +446,22 @@ html[data-theme="light"] .dev-item.active {
   gap: 3px;
 }
 
+.local-pin {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.local-pin strong { color: var(--accent); font-weight: 600; }
+.local-pin[aria-pressed="true"] strong { letter-spacing: 2px; font-variant-numeric: tabular-nums; }
+.sb-footer .local-encoder { color: var(--amber); padding: 6px 0; }
 .nav-item {
   width: 100%;
   border: 1px solid transparent;
@@ -621,11 +637,15 @@ html[data-theme="light"] .dev-item.active {
   border-color: color-mix(in srgb, var(--green) 28%, transparent);
   color: var(--green);
 }
+.status-pill.watching,
 .status-pill.controlling {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 32%, transparent);
   color: var(--accent);
 }
+.status-pill.connecting,
+.status-pill.reconnecting,
+.status-pill.failed,
 .status-pill.warn {
   background: var(--amber-soft);
   border-color: color-mix(in srgb, var(--amber) 34%, transparent);
@@ -1866,9 +1886,13 @@ html[data-theme="light"] .dev-item.active {
 .dev-lead-dot.online {
   background: var(--green);
 }
+.dev-lead-dot.watching,
 .dev-lead-dot.controlling {
   background: var(--accent);
 }
+.dev-lead-dot.connecting,
+.dev-lead-dot.reconnecting,
+.dev-lead-dot.failed,
 .dev-lead-dot.warn {
   background: var(--amber);
 }

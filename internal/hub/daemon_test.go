@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"airpane/internal/discovery"
 	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
@@ -160,6 +161,102 @@ func TestLaunchSessionDeduplicatesActiveWindow(t *testing.T) {
 	}
 	if len(ctrl.outgoing) != 1 {
 		t.Fatalf("expected exactly 1 tracked session, got %d", len(ctrl.outgoing))
+	}
+}
+
+func TestSessionProgressAndReconnection(t *testing.T) {
+	store := &DeviceStore{path: filepath.Join(t.TempDir(), "devices.json"), devices: make(map[string]SavedDevice)}
+	ctrl := &daemonController{
+		devices:  store,
+		httpCli:  &http.Client{Timeout: time.Second},
+		outgoing: map[string]*OutgoingSession{"window": {ID: "window", Phase: "connecting"}},
+	}
+	mux := http.NewServeMux()
+	ctrl.registerAPI(mux)
+	post := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/api/hub/"+path, strings.NewReader(body))
+		r.Header.Set("X-AirPane-Session", "window")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s returned %d: %s", path, w.Code, w.Body.String())
+		}
+		return w
+	}
+	newEndpoint := func(name string) (string, *atomic.Int32) {
+		requests := new(atomic.Int32)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/ping":
+				writeJSON(w, map[string]any{"ok": true, "hostname": name, "pin_req": true})
+			case "/api/info":
+				requests.Add(1)
+				writeJSON(w, protocol.HostInfo{Hostname: name, MAC: "11:22:33:44:55:66", FFmpegFound: true})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return strings.TrimPrefix(srv.URL, "http://"), requests
+	}
+	lan, _ := newEndpoint("studio")
+	other, wrongHostAuth := newEndpoint("other")
+	remote, _ := newEndpoint("studio")
+	device := SavedDevice{
+		Addr: lan, Hostname: "studio", PIN: "123456", MAC: "11:22:33:44:55:66",
+		Endpoints: []protocol.NetworkEndpoint{
+			{Addr: lan, Kind: "lan"}, {Addr: other, Kind: "lan"}, {Addr: remote, Kind: "vpn"},
+		},
+	}
+	body, err := json.Marshal(device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post("devices/save", string(body))
+	saved, ok := store.Get(normalizeDeviceID(device))
+	if !ok || len(saved.Endpoints) != 3 {
+		t.Fatalf("first save lost backup routes: %+v", saved.Endpoints)
+	}
+	ctrl.outgoing["window"].DeviceID = saved.ID
+	post("session/status", `{"phase":"connecting","revision":1}`)
+	if store.List()[0].LastConnected != 0 {
+		t.Fatal("opening a window should not count as a successful connection")
+	}
+	// The old address still answers HTTP even though its stream failed.
+	reply := post("session/resolve", `{"failed_addr":"`+lan+`"}`)
+	var route ProbeResult
+	if err := json.NewDecoder(reply.Body).Decode(&route); err != nil {
+		t.Fatal(err)
+	}
+	if route.ActiveAddr != remote || !route.AuthOK || wrongHostAuth.Load() != 0 {
+		t.Fatalf("wanted an authenticated alternative without contacting the wrong host for auth: %+v", route)
+	}
+	post("session/status", `{"phase":"connected","revision":3,"view_only":true,"addr":"`+remote+`"}`)
+	post("session/status", `{"phase":"reconnecting","revision":2,"addr":"`+lan+`"}`)
+	session := ctrl.listOutgoing()[0]
+	if session.Phase != "connected" || !session.ViewOnly || session.Addr != remote || store.List()[0].LastConnected == 0 {
+		t.Fatalf("stale window event overwrote the active session: %+v", session)
+	}
+}
+
+func TestRediscoveryRetainsFallbackAndSkipsOtherDevices(t *testing.T) {
+	saved := SavedDevice{
+		Hostname:  "STUDIO",
+		MAC:       "11:22:33:44:55:66",
+		Endpoints: []protocol.NetworkEndpoint{{Addr: "192.168.1.7:9477"}},
+	}
+	addDiscoveredRoutes(&saved, []protocol.DiscoveryPacket{
+		{Hostname: "studio", IP: "192.168.1.15", Port: 8080, MAC: saved.MAC},
+		{Hostname: "studio", IP: "192.168.1.16", MAC: "11:22:33:44:55:77"},
+		{Hostname: "studio", IP: "192.168.1.7", MAC: saved.MAC},
+	}, []discovery.MeshPeer{
+		{Hostname: "studio", IP: "10.126.126.9"},
+		{Hostname: "different", IP: "10.126.126.10"},
+	})
+	if len(saved.Endpoints) != 3 || saved.Endpoints[0].Addr != "192.168.1.15:8080" ||
+		saved.Endpoints[1].Addr != "10.126.126.9:9477" || saved.Endpoints[2].Addr != "192.168.1.7:9477" {
+		t.Fatalf("unexpected candidates: %v", saved.Endpoints)
 	}
 }
 

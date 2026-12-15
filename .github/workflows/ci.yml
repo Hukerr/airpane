@@ -39,10 +39,14 @@ jobs:
           }
           Write-Host "Verified tag v$tagVer matches protocol.Version"
 
-      - name: Frontend JS Syntax Check
+      - name: Frontend syntax and connection flows
         shell: pwsh
         run: |
-          node --check internal/hub/assets/app.js internal/client/assets/app.js internal/filesui/assets/app.js
+          foreach ($app in @("hub", "client", "filesui")) {
+            node --check "internal/$app/assets/app.js"
+            if ($LASTEXITCODE -ne 0) { throw "$app syntax check failed" }
+          }
+          node --test tests/connections.test.cjs
 
       - name: Vet, Compile All Tests & Run Deterministic Unit Tests
         env:
@@ -55,7 +59,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
           go test -run=^$ ./...
           if ($LASTEXITCODE -ne 0) { throw "test compilation failed" }
-          go test -count=1 ./internal/protocol ./internal/discovery ./internal/mesh ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub
+          go test -count=1 ./internal/protocol ./internal/discovery ./internal/mesh ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub ./internal/client
           if ($LASTEXITCODE -ne 0) { throw "core unit tests failed" }
           go test -count=1 -run "TestStructSizes|TestClipboard|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestProxy|TestDirectLAN" ./internal/winapi
           if ($LASTEXITCODE -ne 0) { throw "winapi unit tests failed" }

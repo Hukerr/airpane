@@ -48,8 +48,9 @@ type LaunchOptions struct {
 	Popout        bool
 	Muted         bool
 	AutoConn      bool
-	DaemonAPIBase string
-	DaemonToken   string
+	DaemonAPIBase string `json:"-"`
+	DaemonToken   string `json:"-"`
+	SessionID     string `json:"-"`
 }
 
 type ConfigStore struct {

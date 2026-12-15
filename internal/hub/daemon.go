@@ -39,6 +39,9 @@ import (
 // OutgoingSession tracks a remote-desktop window spawned from this PC's Hub.
 type OutgoingSession struct {
 	ID        string `json:"id"`
+	DeviceID  string `json:"device_id,omitempty"`
+	Phase     string `json:"phase"`
+	revision  uint64
 	WindowKey string `json:"window_key"`
 	Addr      string `json:"addr"`
 	Alias     string `json:"alias"`
@@ -412,6 +415,7 @@ func (d *daemonController) listOutgoing() []OutgoingSession {
 }
 
 type launchSessionReq struct {
+	DeviceID      string `json:"device_id"`
 	Addr          string `json:"addr"`
 	PIN           string `json:"pin"`
 	Alias         string `json:"alias"`
@@ -454,7 +458,9 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 	var existing *OutgoingSession
 	var staleIDs []string
 	for id, s := range d.outgoing {
-		if s.WindowKey == winKey {
+		sameDevice := req.DeviceID != "" && req.DeviceID == s.DeviceID
+		sameWindow := req.Popout == s.Popout && (!req.Popout || dispID == s.DisplayID)
+		if s.WindowKey == winKey || (sameDevice && sameWindow) {
 			if winapi.IsProcessAlive(s.PID) {
 				cp := *s
 				existing = &cp
@@ -474,24 +480,33 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		return *existing, true, nil
 	}
 
-	// Remember device automatically on launch
+	// Follow the saved device across IP changes, including sessions launched by
+	// older windows which only pass an address.
+	deviceID := ""
 	if req.SaveDevice || req.PIN != "" {
-		d.devices.Upsert(SavedDevice{
-			Alias:         alias,
-			Hostname:      req.Hostname,
-			Addr:          addr,
-			PIN:           req.PIN,
-			MAC:           req.MAC,
-			LastSeen:      time.Now().Unix(),
-			LastConnected: time.Now().Unix(),
+		saved := d.devices.Upsert(SavedDevice{
+			Alias:    alias,
+			Hostname: req.Hostname,
+			Addr:     addr,
+			PIN:      req.PIN,
+			MAC:      req.MAC,
+			LastSeen: time.Now().Unix(),
 		})
+		deviceID = saved.ID
+	} else {
+		for _, saved := range d.devices.List() {
+			if deviceHasAddr(saved, addr) && (req.DeviceID == "" || saved.ID == req.DeviceID) {
+				deviceID = saved.ID
+				break
+			}
+		}
 	}
 
 	exe, err := os.Executable()
 	if err != nil {
 		return OutgoingSession{}, false, err
 	}
-	sessID := uuid.NewString()[:8]
+	sessID := uuid.NewString()
 	args := []string{
 		"--session",
 		"--host", addr,
@@ -499,7 +514,7 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		"--name", alias,
 	}
 	if d.hubAPIBase != "" {
-		args = append(args, "--daemon-api", d.hubAPIBase)
+		args = append(args, "--daemon-api", d.hubAPIBase, "--session-id", sessID)
 	}
 	if req.Profile != "" {
 		args = append(args, "--profile", req.Profile)
@@ -529,8 +544,10 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		d.childJob.AssignPID(pid)
 	}
 
-	sess := &OutgoingSession{
+	sess := OutgoingSession{
 		ID:        sessID,
+		DeviceID:  deviceID,
+		Phase:     "connecting",
 		WindowKey: winKey,
 		Addr:      addr,
 		Alias:     alias,
@@ -542,8 +559,9 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		StartedAt: time.Now().Unix(),
 	}
 	d.sessMu.Lock()
-	d.outgoing[sessID] = sess
+	d.outgoing[sessID] = &sess
 	d.sessCmds[sessID] = cmd
+	initial := sess
 	d.sessMu.Unlock()
 
 	go func() {
@@ -557,7 +575,7 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		winapi.RemoveDirWithRetry(tmpDir, 8, 250*time.Millisecond)
 	}()
 
-	return *sess, false, nil
+	return initial, false, nil
 }
 
 func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool, error) {
@@ -637,6 +655,119 @@ func (d *daemonController) focusSession(id string) bool {
 		return false
 	}
 	return focusPIDWithRetry(s.PID)
+}
+
+// Session windows report progress independently of the lifetime of their process.
+// A late response from an earlier step must not undo a successful reconnect.
+func (d *daemonController) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
+	var event struct {
+		Revision  uint64 `json:"revision"`
+		Phase     string `json:"phase"`
+		Addr      string `json:"addr"`
+		ViewOnly  bool   `json:"view_only"`
+		DisplayID int    `json:"display_id"`
+	}
+	if json.NewDecoder(r.Body).Decode(&event) != nil || event.Revision == 0 {
+		http.Error(w, "invalid session update", http.StatusBadRequest)
+		return
+	}
+	switch event.Phase {
+	case "connecting", "reconnecting", "connected", "failed":
+	default:
+		http.Error(w, "invalid session phase", http.StatusBadRequest)
+		return
+	}
+	var connectedID string
+	d.sessMu.Lock()
+	s := d.outgoing[r.Header.Get("X-AirPane-Session")]
+	if s != nil && event.Revision > s.revision {
+		if event.Phase == "connected" && s.Phase != "connected" {
+			connectedID = s.DeviceID
+		}
+		s.revision = event.Revision
+		s.Phase = event.Phase
+		s.ViewOnly = event.ViewOnly
+		if event.DisplayID > 0 {
+			s.DisplayID = event.DisplayID
+		}
+		if addr := normalizeHostAddr(event.Addr); addr != "" {
+			s.Addr = addr
+			s.WindowKey = sessionWindowKey(addr, s.Popout, s.DisplayID)
+		}
+	}
+	d.sessMu.Unlock()
+	if connectedID != "" {
+		d.devices.markConnected(connectedID)
+	}
+	writeJSON(w, map[string]bool{"ok": s != nil})
+}
+
+func (d *daemonController) handleSessionResolve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		FailedAddr string `json:"failed_addr"`
+		Rediscover bool   `json:"rediscover"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		http.Error(w, "invalid route request", http.StatusBadRequest)
+		return
+	}
+	d.sessMu.Lock()
+	s := d.outgoing[r.Header.Get("X-AirPane-Session")]
+	var deviceID string
+	if s != nil {
+		deviceID = s.DeviceID
+	}
+	d.sessMu.Unlock()
+	if s != nil && deviceID == "" {
+		writeJSON(w, ProbeResult{ErrorCode: "unsaved"})
+		return
+	}
+	saved, ok := d.devices.Get(deviceID)
+	if !ok {
+		writeJSON(w, ProbeResult{ErrorCode: "unknown_device", ErrorHint: "找不到已保存的电脑，请从设备列表重新连接"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	failedAddr := normalizeHostAddr(req.FailedAddr)
+	if req.Rediscover && saved.Hostname != "" && failedAddr != "" {
+		// The Hub may be closed when DHCP changes. Only try freshly discovered
+		// addresses for this computer; persist them after identity verification.
+		scanCtx, stop := context.WithTimeout(ctx, time.Second)
+		peers := make(chan []discovery.MeshPeer, 1)
+		go func() {
+			peers <- discovery.DiscoverMeshPeers(scanCtx, protocol.DefaultHTTPPort)
+		}()
+		hosts := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 600*time.Millisecond)
+		addDiscoveredRoutes(&saved, hosts, <-peers)
+		stop()
+	}
+	writeJSON(w, d.probeDeviceRoutes(ctx, saved, true, failedAddr))
+}
+
+func addDiscoveredRoutes(saved *SavedDevice, hosts []protocol.DiscoveryPacket, peers []discovery.MeshPeer) {
+	var fresh []protocol.NetworkEndpoint
+	add := func(name, ip string, port int, kind, label string) {
+		if name == "" || !strings.EqualFold(name, saved.Hostname) || net.ParseIP(ip) == nil {
+			return
+		}
+		if port <= 0 {
+			port = protocol.DefaultHTTPPort
+		}
+		addr := net.JoinHostPort(ip, strconv.Itoa(port))
+		if !deviceHasAddr(*saved, addr) {
+			fresh = append(fresh, protocol.NetworkEndpoint{Addr: addr, Kind: kind, Label: label})
+		}
+	}
+	for _, h := range hosts {
+		if !identityConflicts(saved.MAC, saved.Hostname, h.MAC, h.Hostname) {
+			add(h.Hostname, h.IP, h.Port, h.NetworkKind, h.NetworkLabel)
+		}
+	}
+	for _, p := range peers {
+		add(p.Hostname, p.IP, p.Port, p.NetworkKind, p.NetworkLabel)
+	}
+	saved.Endpoints = append(fresh, saved.Endpoints...)
 }
 
 func (d *daemonController) closeSession(id string) {
@@ -802,6 +933,14 @@ func resolveRouteMeta(addr string, endpoints []protocol.NetworkEndpoint) (kind, 
 }
 
 func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, checkAuth bool) ProbeResult {
+	res := d.inspectHost(ctx, rawAddr, pin, checkAuth, "")
+	d.rememberProbe(res)
+	return res
+}
+
+// Inspect a candidate without changing the saved route. For an invitation or
+// reconnect, reject a recycled address before sending the target's PIN.
+func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string, checkAuth bool, expectedHost string) ProbeResult {
 	addr := normalizeHostAddr(rawAddr)
 	if addr == "" {
 		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "请输入有效的 IP:端口 或 [IPv6]:端口 地址（例如 192.168.1.10:9477）"}
@@ -878,6 +1017,9 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 		}
 	}
 
+	if expectedHost != "" && !strings.EqualFold(expectedHost, pingData.Hostname) {
+		return ProbeResult{ActiveAddr: addr, ErrorCode: "host_mismatch", ErrorHint: "该地址对应另一台电脑，请重新查找设备"}
+	}
 	res := ProbeResult{
 		Online:       true,
 		RTTMs:        rttMs,
@@ -886,7 +1028,6 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 		NetworkLabel: routeLabel,
 		Hostname:     pingData.Hostname,
 		Version:      pingData.Version,
-		AuthOK:       !pingData.PINReq,
 		NeedPIN:      pingData.PINReq && pin == "",
 	}
 	if !checkAuth && pingData.PINReq {
@@ -961,6 +1102,9 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 		res.ErrorHint = "无法解析被控端硬件信息"
 		return res
 	}
+	if expectedHost != "" && !strings.EqualFold(expectedHost, info.Hostname) {
+		return ProbeResult{ActiveAddr: addr, ErrorCode: "host_mismatch", ErrorHint: "设备名称与预期不符，请重新查找设备"}
+	}
 	res.AuthOK = true
 	res.NeedPIN = false
 	res.Hostname = info.Hostname
@@ -971,7 +1115,14 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 		res.NetworkLabel = l
 	}
 	d.clearNATHint(addr)
+	return res
+}
 
+func (d *daemonController) rememberProbe(res ProbeResult) {
+	if !res.AuthOK || res.Info == nil {
+		return
+	}
+	info, addr := res.Info, res.ActiveAddr
 	// Auto-enrich any matching saved device using strict priority (MAC -> Hostname -> Addr)
 	// so a recycled DHCP IP belonging to another machine (or self) never overwrites the wrong record.
 	gpu := ""
@@ -1030,18 +1181,24 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 			LastSeen:     time.Now().Unix(),
 		})
 	}
-	return res
 }
 
 // probeSavedDevice probes a saved device across its primary Addr and all auto-learned Mesh VPN / IPv6
 // endpoints concurrently, preferring LAN when reachable and seamlessly failing over to Tailscale /
 // EasyTier / ZeroTier / WireGuard / Public IPv6 when across routers or away from home!
 func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevice, checkAuth bool) ProbeResult {
+	return d.probeDeviceRoutes(ctx, saved, checkAuth, "")
+}
+
+func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDevice, checkAuth bool, failedAddr string) ProbeResult {
 	type cand struct {
 		addr  string
 		kind  string
 		label string
-		prio  int
+	}
+	expectedHost := ""
+	if failedAddr != "" {
+		expectedHost = saved.Hostname
 	}
 	selfIPs, selfPort, selfMAC, selfHostname := d.getSelfIdentity()
 	savedIsSelf := isSameAsSelf(saved.MAC, saved.Hostname, selfMAC, selfHostname)
@@ -1049,7 +1206,7 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 
 	var cands []cand
 	seen := make(map[string]bool)
-	addCand := func(rawAddr, kind, label string, prio int) {
+	addCand := func(rawAddr, kind, label string) {
 		norm := normalizeHostAddr(rawAddr)
 		if norm == "" {
 			return
@@ -1072,19 +1229,16 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 				label = l
 			}
 		}
-		if prio <= 0 {
-			prio = endpointPriorityForKind(kind)
-		}
-		cands = append(cands, cand{addr: norm, kind: kind, label: label, prio: prio})
+		cands = append(cands, cand{addr: norm, kind: kind, label: label})
 	}
 
 	// Primary saved address first, then all learned endpoints (sorted by priority)
 	if saved.Addr != "" {
 		k, l := resolveRouteMeta(saved.Addr, saved.Endpoints)
-		addCand(saved.Addr, k, l, endpointPriorityForKind(k))
+		addCand(saved.Addr, k, l)
 	}
 	for _, ep := range saved.Endpoints {
-		addCand(ep.Addr, ep.Kind, ep.Label, ep.Priority)
+		addCand(ep.Addr, ep.Kind, ep.Label)
 	}
 	if len(cands) == 0 {
 		if len(skippedSelf) > 0 {
@@ -1097,7 +1251,7 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "设备地址为空"}
 	}
 	if len(cands) == 1 {
-		res := d.probeHost(ctx, cands[0].addr, saved.PIN, checkAuth)
+		res := d.inspectHost(ctx, cands[0].addr, saved.PIN, checkAuth, expectedHost)
 		if res.NetworkKind == "" || res.NetworkLabel == "" || (res.NetworkLabel == "虚拟组网" && cands[0].label != "") {
 			res.NetworkKind = cands[0].kind
 			res.NetworkLabel = cands[0].label
@@ -1105,26 +1259,19 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 		if res.Online && !matchesSavedIdentity(saved, res, savedIsSelf, selfIPs, selfPort, selfMAC, selfHostname) {
 			return hostMismatchResult(saved, res)
 		}
+		d.rememberProbe(res)
 		if res.Online && !savedIsSelf && len(skippedSelf) > 0 {
 			d.devices.RemoveEndpoints(saved.ID, skippedSelf)
 		}
 		return res
 	}
-	if len(cands) > 5 {
-		cands = cands[:5]
-	}
-
-	results := make([]ProbeResult, len(cands))
-	var wg sync.WaitGroup
-	for i, c := range cands {
-		i, c := i, c
-		wg.Add(1)
+	cands = cands[:min(8, len(cands))]
+	pCtx, cancel := context.WithTimeout(ctx, 2600*time.Millisecond)
+	defer cancel()
+	replies := make(chan ProbeResult, len(cands))
+	for _, c := range cands {
 		go func() {
-			defer wg.Done()
-			defer func() { _ = recover() }()
-			pCtx, cancel := context.WithTimeout(ctx, 2600*time.Millisecond)
-			res := d.probeHost(pCtx, c.addr, saved.PIN, checkAuth)
-			cancel()
+			res := d.inspectHost(pCtx, c.addr, saved.PIN, checkAuth, expectedHost)
 			// Preserve explicit saved endpoint metadata (e.g. ZeroTier/EasyTier/WireGuard RFC1918 IPs
 			// or Tailscale) whenever the host's /api/info didn't already supply a specific endpoint match.
 			hasExplicitInfoMatch := false
@@ -1142,15 +1289,17 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 					res.NetworkLabel = c.label
 				}
 			}
-			results[i] = res
+			replies <- res
 		}()
 	}
-	wg.Wait()
 
+	results := make([]ProbeResult, 0, len(cands))
 	bestIdx := -1
 	var mismatchRes ProbeResult
 	hasMismatch := false
-	for i, r := range results {
+	for i := range cands {
+		r := <-replies
+		results = append(results, r)
 		if !r.Online {
 			continue
 		}
@@ -1160,6 +1309,12 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 				hasMismatch = true
 			}
 			continue
+		}
+		// Once an authenticated LAN path wins, unreachable VPNs must not hold
+		// the user at the Connect button for their entire timeout.
+		if r.AuthOK && r.NetworkKind == "lan" && r.ActiveAddr != failedAddr {
+			bestIdx = i
+			break
 		}
 		if bestIdx == -1 {
 			bestIdx = i
@@ -1173,6 +1328,12 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 			}
 			continue
 		}
+		if (r.ActiveAddr == failedAddr) != (cur.ActiveAddr == failedAddr) {
+			if cur.ActiveAddr == failedAddr {
+				bestIdx = i
+			}
+			continue
+		}
 		curPrio := endpointPriorityForKind(cur.NetworkKind)
 		newPrio := endpointPriorityForKind(r.NetworkKind)
 		if newPrio < curPrio || (newPrio == curPrio && r.RTTMs < cur.RTTMs) {
@@ -1181,30 +1342,9 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 	}
 	if bestIdx >= 0 {
 		best := results[bestIdx]
+		d.rememberProbe(best)
 		if !savedIsSelf && len(skippedSelf) > 0 {
 			d.devices.RemoveEndpoints(saved.ID, skippedSelf)
-		}
-		if best.ActiveAddr != "" {
-			curAddr := saved.Addr
-			for _, cur := range d.devices.List() {
-				if cur.ID == saved.ID {
-					curAddr = cur.Addr
-					break
-				}
-			}
-			if !strings.EqualFold(normalizeHostAddr(curAddr), normalizeHostAddr(best.ActiveAddr)) {
-				// Remember the winning route without re-injecting stale pre-probe saved.Endpoints!
-				var bestEps []protocol.NetworkEndpoint
-				if best.Info != nil {
-					bestEps = best.Info.Endpoints
-				}
-				d.devices.Upsert(SavedDevice{
-					ID:        saved.ID,
-					Addr:      best.ActiveAddr,
-					Endpoints: bestEps,
-					LastSeen:  time.Now().Unix(),
-				})
-			}
 		}
 		return best
 	}
@@ -1216,6 +1356,11 @@ func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevi
 	}
 	if hasMismatch {
 		return hostMismatchResult(saved, mismatchRes)
+	}
+	for _, r := range results {
+		if r.ActiveAddr == cands[0].addr {
+			return r
+		}
 	}
 	return results[0]
 }
@@ -1515,6 +1660,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/discover", func(w http.ResponseWriter, r *http.Request) {
+		background := r.URL.Query().Get("background") == "1"
 		snap := d.srv.Snapshot(false)
 		selfIPs, _, _, _ := d.getSelfIdentity()
 
@@ -1557,8 +1703,19 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		// Concurrently HTTP-verify every UDP-discovered host so NAT-rewritten router IPs or firewalled
 		// hosts NEVER masquerade as "online" and NEVER overwrite saved addresses with a router WAN IP!
 		savedSnapshot := d.devices.List()
+		// A periodic scan checks reachability only. Replaying a PIN that was
+		// changed on the other PC would otherwise cause a lockout.
+		if background {
+			for i := range savedSnapshot {
+				savedSnapshot[i].PIN = ""
+			}
+		}
 		findSaved := func(h protocol.DiscoveryPacket) *SavedDevice {
-			portStr := strconv.Itoa(max(h.Port, protocol.DefaultHTTPPort))
+			port := h.Port
+			if port <= 0 {
+				port = protocol.DefaultHTTPPort
+			}
+			portStr := strconv.Itoa(port)
 			hAddr := normalizeHostAddr(net.JoinHostPort(h.IP, portStr))
 			repAddr := ""
 			if h.ReportedIP != "" {
@@ -1685,6 +1842,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if vh.probe.Online {
 					onlineSavedIDs[sv.ID] = true
 				}
+				if background {
+					continue
+				}
 				alias := sv.Alias
 				if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(sv.Addr)) {
 					alias = h.Hostname
@@ -1750,13 +1910,18 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				sv := vh.saved
 				if onlineSavedIDs[sv.ID] {
 					// Already online via LAN; simply learn the Mesh endpoint for future away-from-home failover!
-					d.devices.Upsert(SavedDevice{ID: sv.ID, Endpoints: []protocol.NetworkEndpoint{meshEP}})
+					if !background {
+						d.devices.Upsert(SavedDevice{ID: sv.ID, Endpoints: []protocol.NetworkEndpoint{meshEP}})
+					}
 					continue
 				}
 				matchedSavedIDs[sv.ID] = true
 				onlineSavedIDs[sv.ID] = true
 				probes[sv.ID] = vh.probe
 				replaceOrAppendLive(h)
+				if background {
+					continue
+				}
 				alias := sv.Alias
 				if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(sv.Addr)) {
 					alias = h.Hostname
@@ -1808,6 +1973,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				continue
 			}
 			sv := sv
+			if background {
+				sv.PIN = ""
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -1833,27 +2001,32 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/probe", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			DeviceID string `json:"device_id"`
-			Addr     string `json:"addr"`
-			PIN      string `json:"pin"`
-			Exact    bool   `json:"exact"`
+			DeviceID     string `json:"device_id"`
+			Addr         string `json:"addr"`
+			PIN          string `json:"pin"`
+			Exact        bool   `json:"exact"`
+			ExpectedHost string `json:"expected_host"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (strings.TrimSpace(req.Addr) == "" && strings.TrimSpace(req.DeviceID) == "") {
 			http.Error(w, "invalid probe request", http.StatusBadRequest)
 			return
 		}
+		if req.ExpectedHost != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 1200*time.Millisecond)
+			defer cancel()
+			writeJSON(w, d.inspectHost(ctx, req.Addr, strings.TrimSpace(req.PIN), true, req.ExpectedHost))
+			return
+		}
 		if !req.Exact && req.DeviceID != "" {
-			for _, sv := range d.devices.List() {
-				if sv.ID == req.DeviceID {
-					if strings.TrimSpace(req.PIN) != "" {
-						sv.PIN = strings.TrimSpace(req.PIN)
-					}
-					if strings.TrimSpace(req.Addr) != "" {
-						sv.Addr = normalizeHostAddr(req.Addr)
-					}
-					writeJSON(w, d.probeSavedDevice(r.Context(), sv, true))
-					return
+			if sv, ok := d.devices.Get(req.DeviceID); ok {
+				if strings.TrimSpace(req.PIN) != "" {
+					sv.PIN = strings.TrimSpace(req.PIN)
 				}
+				if strings.TrimSpace(req.Addr) != "" {
+					sv.Addr = normalizeHostAddr(req.Addr)
+				}
+				writeJSON(w, d.probeSavedDevice(r.Context(), sv, true))
+				return
 			}
 		}
 		res := d.probeHost(r.Context(), req.Addr, strings.TrimSpace(req.PIN), true)
@@ -1896,23 +2069,24 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/devices/save", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			ID           string  `json:"id"`
-			Alias        *string `json:"alias"`
-			Hostname     string  `json:"hostname"`
-			Addr         *string `json:"addr"`
-			PIN          *string `json:"pin"`
-			MAC          *string `json:"mac"`
-			Favorite     *bool   `json:"favorite"`
-			GPU          string  `json:"gpu"`
-			BackendLabel string  `json:"backend_label"`
-			DisplayCount int     `json:"display_count"`
+			ID           string                     `json:"id"`
+			Alias        *string                    `json:"alias"`
+			Hostname     string                     `json:"hostname"`
+			Addr         *string                    `json:"addr"`
+			PIN          *string                    `json:"pin"`
+			MAC          *string                    `json:"mac"`
+			Favorite     *bool                      `json:"favorite"`
+			GPU          string                     `json:"gpu"`
+			BackendLabel string                     `json:"backend_label"`
+			DisplayCount int                        `json:"display_count"`
+			Endpoints    []protocol.NetworkEndpoint `json:"endpoints"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
 		if req.ID != "" {
-			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount); ok {
+			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount, req.Endpoints); ok {
 				writeJSON(w, map[string]any{"ok": true, "device": updated, "devices": d.devices.List()})
 				return
 			}
@@ -1938,6 +2112,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		dev.GPU = req.GPU
 		dev.BackendLabel = req.BackendLabel
 		dev.DisplayCount = req.DisplayCount
+		dev.Endpoints = req.Endpoints
 		saved := d.devices.Upsert(dev)
 		writeJSON(w, map[string]any{"ok": true, "device": saved, "devices": d.devices.List()})
 	})
@@ -2002,6 +2177,8 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true, "reused": reused})
 	})
 
+	mux.HandleFunc("/api/hub/session/status", d.handleSessionStatus)
+	mux.HandleFunc("/api/hub/session/resolve", d.handleSessionResolve)
 	mux.HandleFunc("/api/hub/session/focus", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID string `json:"id"`

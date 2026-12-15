@@ -290,6 +290,23 @@ func normalizeDeviceID(d SavedDevice) string {
 	return "addr:" + strings.ToLower(strings.TrimSpace(d.Addr))
 }
 
+func (s *DeviceStore) Get(id string) (SavedDevice, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	dev, ok := s.devices[id]
+	return dev, ok
+}
+
+func (s *DeviceStore) markConnected(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dev, ok := s.devices[id]; ok {
+		dev.LastConnected = time.Now().Unix()
+		s.devices[id] = dev
+		s.saveLocked()
+	}
+}
+
 func (s *DeviceStore) List() []SavedDevice {
 	s.mu.RLock()
 	out := make([]SavedDevice, 0, len(s.devices))
@@ -441,7 +458,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 }
 
 // Patch updates explicit user-editable fields and optional freshly probed hardware metadata.
-func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int) (SavedDevice, bool) {
+func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int, endpoints []protocol.NetworkEndpoint) (SavedDevice, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.devices[id]
@@ -460,7 +477,9 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 		} else {
 			cur.Addr = strings.TrimSpace(*addr)
 		}
-		cur.Endpoints = mergeDeviceEndpoints(cur.Endpoints, nil, cur.Addr)
+	}
+	if addr != nil || len(endpoints) > 0 {
+		cur.Endpoints = mergeDeviceEndpoints(cur.Endpoints, endpoints, cur.Addr)
 	}
 	if mac != nil {
 		cur.MAC = strings.TrimSpace(*mac)

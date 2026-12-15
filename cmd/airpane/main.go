@@ -75,6 +75,7 @@ func main() {
 	muted := flag.Bool("muted", false, "初始静音启动")
 	remoteDir := flag.String("dir", "", "双栏文件传输的远端初始目录")
 	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
+	sessionID := flag.String("session-id", "", "内部参数：远控窗口会话标识")
 	applyFirewallTCP := flag.String("apply-firewall-tcp", "", "内部参数：提权配置本机 TCP 防火墙放行端口")
 	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
 	easyTierSup := flag.Bool("easytier-supervisor", false, "内部参数：提权托管内置 EasyTier 跨网组网进程")
@@ -130,6 +131,7 @@ func main() {
 			Muted:         *muted,
 			AutoConn:      *hostAddr != "",
 			DaemonAPIBase: *daemonAPI,
+			SessionID:     *sessionID,
 			DaemonToken:   hubToken,
 		}
 		if err := client.Run(opts); err != nil {

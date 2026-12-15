@@ -1,17 +1,17 @@
 # AirPane
 
 <p align="center">
-  <strong>单文件一体化局域网 &amp; 跨网超低延迟远程桌面 · 纯 Go 零依赖 · 支持虚拟组网与公网 IPv6</strong>
+  <strong>Windows 多屏远程桌面 · 局域网优先 · 支持异地连接和双栏文件传输</strong>
 </p>
 
 <p align="center">
-  <img alt="Status" src="https://img.shields.io/badge/status-v0.5.12--beta-0A84FF?style=flat-square" />
+  <img alt="Status" src="https://img.shields.io/badge/status-v0.5.13--beta-0A84FF?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" />
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26%20(Pure%20Go%20%2F%20CGO__ENABLED%3D0)-00ADD8?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-30D158?style=flat-square" />
 </p>
 
-> **开发状态说明（v0.5.12-beta）**：AirPane 已演进为 **单一融合应用 `AirPane.exe`**，支持 **同局域网超低延迟直连** 及 **一键免注册跨网/异地组网**（内置按需下载的开源 [EasyTier](https://github.com/EasyTier/EasyTier) 独立引擎，同时兼容外部 Tailscale / ZeroTier / WireGuard 与公网 IPv6 双栈），集设备工作台、24/7 轻量化被控常驻、被控端硬件级免采集隐私屏、多屏直达与双栏全速文件传输于一体。
+> **v0.5.13-beta** 在每台电脑上使用同一个 `AirPane.exe`。需要共享桌面的电脑还要准备 `ffmpeg.exe`。同一局域网会自动发现设备，异地连接可使用内置组网、已有 VPN 或可达的 IPv6 地址。
 
 ---
 
@@ -32,9 +32,9 @@
    - 左栏 **本机** ↔ 右栏 **远端被控**（Apple Finder 风格双栏布局），支持此电脑磁盘/桌面/下载/文档快跳、新建文件夹、实时筛选、多选文件与**整个文件夹递归传输**。
    - 传输完全由 Go 后端直接磁盘 ↔ HTTP 512KB 流式读写，不经过浏览器内存，**多 GB 大文件也能跑满 2.5G 局域网带宽，零中转、零会员限速**。
 5. **一键免注册跨网 / 异地直连（内置 EasyTier 按需组网 + 兼容 Tailscale / ZeroTier / IPv6）**
-   - **内置「跨网组网」一键打通**：无需单独装软件、无需注册账号。在侧边栏 **「跨网组网」** 点一下即可按需从官方 GitHub 下载 [EasyTier](https://github.com/EasyTier/EasyTier)（带 SHA-256 校验，亦支持本地离线导入 `.zip` 包），生成 **「组网口令」** 复制到另一台电脑粘贴即可自动直连（同家里跨副路由器或异地均适用，不增大 `AirPane.exe` 本体）。
+   - **内置组网**。在「连接新电脑」中复制异地连接码，在另一台电脑粘贴并选择「开通异地连接」。首次使用会准备独立组网组件，也支持在高级网络选项中导入离线包。当前每台电脑同时使用一组内置网络，切换网络会影响原网络的可达性。
    - **外部虚拟组网与双栈兼容**：同样自动识别独立安装的 Tailscale / EasyTier / ZeroTier / WireGuard / OpenVPN 隧道与宽带公网 IPv6，自动发现同组网 Windows 设备。
-   - **多路径自动切换**：连过一次的设备会自动记住其局域网 + 组网 + IPv6 地址；在家自动走局域网满速，出门或跨路由器自动无缝切到虚拟组网/IPv6，无需手动改 IP。
+   - **多路径重连**。设备首次验证后会保存对方提供的连接地址。从主界面打开的远控窗口断线后会重新检测已知地址，优先尝试其他可用路径。
    - **跨网省流与安全加固**：跨网连接自动切入「跨网省流」模式（H.265 优先、8 Mbps 低带宽自适应、30ms 防抖缓冲）；内置 IPv6 `/64` 防爆破限速、公网空 PIN 强拦截以及一键「仅限局域网与虚拟组网接入」开关。
 6. **超低延迟端到端串流架构**
    - **全显卡真实硬件自检 + 物理限幅**：启动并发实测 `NVIDIA NVENC → Intel QuickSync → AMD AMF → MediaFoundation → libx264`，按屏幕物理刷新率与编码器能力动态限幅，杜绝超限灰屏。
@@ -47,9 +47,9 @@
 
 1. **下载运行**：在 [Releases](https://github.com/Hukerr/airpane/releases) 下载单文件 **`AirPane.exe`**，在局域网内的两台或多台 Windows 10/11 电脑上直接双击运行。
    - *作为被控端使用时，请确保本机已安装 [FFmpeg](https://ffmpeg.org/)（`ffmpeg.exe` 位于系统 `PATH`、`C:\ffmpeg\bin\` 或与 `AirPane.exe` 同目录）。*
-2. **被控端一键就绪**：在左侧切到 **「本机被控状态」**，点击 **「一键配置防火墙」**，按需开启 **「高权限开机常驻守护」** 或 **「被远控时自动开启隐私屏」**，记下 6 位 PIN 码即可关窗回托盘。
-3. **控制端一键直连**：另一台电脑打开 `AirPane.exe`，左侧 **「我的设备」** 会自动发现同局域网在线电脑——选中设备、首次输入 PIN 码记住后，即可一键 **进入桌面 / 双栏文件传输 / 观看模式 / 隐私屏远控 / 多屏直达**。
-4. **一键安家**：在 **「设置与安装」** 中点击 **「一键安装并创建桌面 / 开始菜单快捷方式」**，即可像标准桌面应用一样随时从桌面或开始菜单启动。
+2. **准备被控电脑**。点左下角「本机 PIN」查看验证码。如果提示缺少桌面组件，把 `ffmpeg.exe` 放在 `AirPane.exe` 旁边，点「设置 → 关于 → 重新检测」。
+3. **在另一台电脑上连接**。同一局域网内，从「我的设备」选中电脑，点击「进入桌面」「观看模式」「隐私屏」或「文件传输」，按提示输入 PIN。如果列表中找不到对方，也可以在「连接新电脑」输入对方左上角显示的地址。
+4. **准备异地使用**。在被控电脑选择「连接新电脑 → 复制异地连接码」，另一台电脑粘贴后点「开通异地连接」。在家仅需临时访问时，使用「连接桌面」即可优先尝试局域网。带 PIN 的连接码只应在自己的设备之间传递。
 
 ---
 

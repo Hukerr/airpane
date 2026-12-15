@@ -13,6 +13,8 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +62,12 @@ func Run(opts LaunchOptions) error {
 	defer uiLn.Close()
 
 	uiMux := http.NewServeMux()
+	managed := opts.SessionID != "" && opts.DaemonAPIBase != "" && opts.DaemonToken != ""
+	if managed {
+		if err := registerSessionProxy(uiMux, uiLn.Addr().String(), opts); err != nil {
+			return err
+		}
+	}
 	uiMux.Handle("/", http.FileServer(http.FS(subFS)))
 	uiSrv := &http.Server{Handler: uiMux}
 	go func() { _ = uiSrv.Serve(uiLn) }()
@@ -224,11 +232,12 @@ func Run(opts LaunchOptions) error {
 
 	_ = w.Bind("clientGetBootstrap", func() map[string]any {
 		return map[string]any{
-			"version":   protocol.Version,
-			"config":    cfgStore.Get(),
-			"options":   opts,
-			"prefs":     protocol.LoadUIPrefs(),
-			"maximized": winapi.IsWindowMaximized(hwnd),
+			"version":    protocol.Version,
+			"config":     cfgStore.Get(),
+			"options":    opts,
+			"managed":    managed,
+			"prefs":      protocol.LoadUIPrefs(),
+			"maximized":  winapi.IsWindowMaximized(hwnd),
 			"fullscreen": fsCtrl.IsFullscreen(),
 		}
 	})
@@ -468,6 +477,34 @@ func Run(opts LaunchOptions) error {
 
 func normalizeClientAddr(raw string) string {
 	return protocol.NormalizeHostAddr(raw)
+}
+
+// Let the session window resolve its own device without exposing daemon
+// credentials to the page or blocking the Win32 UI thread on network probes.
+func registerSessionProxy(mux *http.ServeMux, expectedHost string, opts LaunchOptions) error {
+	target, err := url.Parse(opts.DaemonAPIBase)
+	if err != nil || target.Scheme != "http" || target.Hostname() != "127.0.0.1" {
+		return fmt.Errorf("本地会话管理地址无效")
+	}
+	proxy := &httputil.ReverseProxy{
+		Transport: winapi.NewDirectLANTransport(),
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(target)
+			r.Out.URL.Path = "/api/hub/session/" + r.In.PathValue("action")
+			r.Out.URL.RawPath = ""
+			r.Out.Header.Set("X-AirPane-Hub-Token", opts.DaemonToken)
+			r.Out.Header.Set("X-AirPane-Session", opts.SessionID)
+		},
+	}
+	mux.HandleFunc("POST /api/session/{action}", func(w http.ResponseWriter, r *http.Request) {
+		action := r.PathValue("action")
+		if (action != "status" && action != "resolve") || r.Host != expectedHost || r.Header.Get("Origin") != "http://"+expectedHost {
+			http.Error(w, "invalid session request", http.StatusForbidden)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})
+	return nil
 }
 
 func postDaemonJSON(cli *http.Client, endpoint, token string, body map[string]any) error {

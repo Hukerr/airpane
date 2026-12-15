@@ -81,6 +81,9 @@ const state = {
   pinEditedInOverlay: false,
   autoConnect: false,
   fromHub: false,
+  managed: false,
+  sessionRevision: 0,
+  phase: 'connecting',
   viewOnly: false,
   privacyScreen: false,
   wantPrivacyOnConnect: false,
@@ -1015,6 +1018,10 @@ function scanLAN() {
 }
 
 function showConnOverlay(mode, title, desc, opts = {}) {
+  if (mode === 'error') {
+    reportSession('failed');
+    updateWindowTitle();
+  }
   const ov = $('connOverlay');
   if (!ov) return;
   ov.classList.remove('hidden');
@@ -1073,14 +1080,52 @@ function friendlyConnectError(err) {
 }
 
 /* ================= WebRTC Connection Lifecycle ================= */
+function reportSession(phase) {
+  state.phase = phase;
+  if (!state.managed) return;
+  fetch('/api/session/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      phase, addr: state.hostAddr, display_id: state.displayId, view_only: state.viewOnly,
+      revision: ++state.sessionRevision,
+    }),
+  }).catch(() => {});
+}
+
+async function resolveReconnectRoute(signal) {
+  const response = await fetch('/api/session/resolve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      failed_addr: state.hostAddr,
+      rediscover: [0, 2, 5, 8].includes(state.reconnectAttempt),
+    }),
+    signal,
+  });
+  if (!response.ok) throw new Error('暂时无法查询设备地址');
+  const probe = await response.json();
+  if (probe.error_code === 'unsaved') return { active_addr: state.hostAddr };
+  if (probe.need_pin && probe.error_code !== 'rate_limited') {
+    const error = new Error(probe.error_hint || '请重新验证 PIN 码');
+    error.needPin = true;
+    throw error;
+  }
+  if (!probe.online || !probe.auth_ok || !probe.active_addr) {
+    throw new Error(probe.error_hint || '暂时找不到这台电脑');
+  }
+  return probe;
+}
+
 function updateWindowTitle() {
   if (!window.clientSetTitle) return;
-  const prefix = state.popout ? '独立副屏' : (state.viewOnly ? '观看模式' : '控制中');
+  const pending = { connecting: '连接中', reconnecting: '正在重连', failed: '连接失败' };
+  const prefix = pending[state.phase] || (state.popout ? '独立副屏' : (state.viewOnly ? '观看模式' : '控制中'));
   const label = state.hostAlias || state.hostAddr;
   window.clientSetTitle(`AirPane · ${label} · ${prefix} #${state.displayId}`);
 }
 
-async function connect(isReconnect = false) {
+async function connect(isReconnect = false, resolveRoute = isReconnect) {
   const errBox = $('connectError');
   errBox.classList.add('hidden');
   clearTimeout(state.reconnectTimer);
@@ -1092,6 +1137,10 @@ async function connect(isReconnect = false) {
     state.sigAbort = null;
   }
   const myGen = ++state.connGen;
+  clearInterval(state.pingTimer);
+  clearInterval(state.statsTimer);
+  $('stageNotice').textContent = '';
+  $('stageNotice').classList.add('hidden');
   state.videoPaused = false;
   state.pressedButtons.clear();
 
@@ -1132,6 +1181,7 @@ async function connect(isReconnect = false) {
   }
 
   const targetLabel = state.hostAlias || state.hostAddr;
+  reportSession(isReconnect ? 'reconnecting' : 'connecting');
   if (state.fromHub && !isReconnect) {
     $('connectView').classList.add('hidden');
     $('stageView').classList.remove('hidden');
@@ -1148,6 +1198,26 @@ async function connect(isReconnect = false) {
     if (state.pc) {
       try { state.pc.close(); } catch (_) {}
       state.pc = null;
+    }
+    if (resolveRoute && state.managed) {
+      const routeAbort = new AbortController();
+      state.sigAbort = routeAbort;
+      const timer = setTimeout(() => routeAbort.abort(), 4500);
+      try {
+        const route = await resolveReconnectRoute(routeAbort.signal);
+        if (myGen !== state.connGen) return;
+        state.hostAddr = normalizeHostAddrJS(route.active_addr);
+        $('inputHost').value = state.hostAddr;
+        if (route.network_kind && route.network_kind !== 'lan' && state.profile === 'office') {
+          state.profile = 'remote';
+          state.bitrateKbps = Math.min(state.bitrateKbps, 8000);
+          state.maxHeight = state.maxHeight ? Math.min(state.maxHeight, 1080) : 1080;
+          setUserStreamTarget(state.profile, state.bitrateKbps);
+        }
+      } finally {
+        clearTimeout(timer);
+        if (state.sigAbort === routeAbort) state.sigAbort = null;
+      }
     }
 
     const connRoute = classifyRemoteAddrJS(state.hostAddr);
@@ -1212,24 +1282,31 @@ async function connect(isReconnect = false) {
       updateSignalIndicator(pc.connectionState === 'connected');
     };
 
-    ctrlDC.onopen = () => {
-      if (myGen !== state.connGen || pc !== state.pc) return;
+    let firstFrame = false;
+    const markReady = () => {
+      if (myGen !== state.connGen || pc !== state.pc || !firstFrame ||
+          pc.connectionState !== 'connected' || ctrlDC.readyState !== 'open') return;
+      if (state.phase === 'connected') return;
       clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
       state.reconnectAttempt = 0;
       state.hasConnectedOnce = true;
       if (!state.connectedAt) state.connectedAt = Date.now();
+      reportSession('connected');
+      updateWindowTitle();
+      if (window.clientSetActiveHost) window.clientSetActiveHost(hostBaseURL(), state.pin);
+      hideConnOverlay();
       updateSignalIndicator(true);
       updateStatsHUD();
       $('reconnectBanner').classList.add('hidden');
+    };
+    ctrlDC.onopen = () => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
       if (state.wantPrivacyOnConnect && !state.viewOnly) {
         state.wantPrivacyOnConnect = false;
         sendCtrl({ t: 'privacy_screen', priv: true });
       }
-      // Hide connection overlay shortly after control channel opens (or immediately when video paints)
-      setTimeout(() => {
-        if (myGen === state.connGen && pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
-      }, 650);
+      markReady();
       clearInterval(state.pingTimer);
       state.inflightPingAt = 0;
       let pingTick = 0;
@@ -1255,6 +1332,9 @@ async function connect(isReconnect = false) {
       if (myGen !== state.connGen || pc !== state.pc) return;
       handleHostControl(ev.data);
     };
+    ctrlDC.onclose = () => {
+      if (myGen === state.connGen && pc === state.pc && state.hasConnectedOnce) scheduleReconnect();
+    };
 
     // Separate video & audio streams completely eliminate Chromium A/V lip-sync delay!
     const videoStream = new MediaStream();
@@ -1265,14 +1345,17 @@ async function connect(isReconnect = false) {
     videoEl.muted = true;
     videoEl.disablePictureInPicture = true;
     if ('disableRemotePlayback' in videoEl) videoEl.disableRemotePlayback = true;
-    videoEl.onresize = () => {
-      if (myGen !== state.connGen) return;
-      if (videoEl.videoWidth > 0) hideConnOverlay();
+    const onVideoFrame = () => {
+      if (myGen !== state.connGen || pc !== state.pc || videoEl.srcObject !== videoStream) return;
+      if (videoEl.videoWidth > 0 && videoEl.readyState >= 2) {
+        firstFrame = true;
+        markReady();
+      }
       updateStatsHUD();
     };
-    videoEl.onloadeddata = () => {
-      if (myGen === state.connGen) hideConnOverlay();
-    };
+    videoEl.onloadeddata = onVideoFrame;
+    videoEl.onplaying = onVideoFrame;
+    videoEl.onresize = onVideoFrame;
     audioEl.srcObject = audioStream;
     audioEl.muted = state.muted;
 
@@ -1305,28 +1388,28 @@ async function connect(isReconnect = false) {
         state.reconnectTimer = null;
         clearTimeout(state.iceWatchdogTimer);
         state.iceWatchdogTimer = null;
-        state.reconnectAttempt = 0;
-        state.hasConnectedOnce = true;
-        $('reconnectBanner').classList.add('hidden');
-        if (state.fromHub && videoEl.videoWidth === 0) {
-          showConnOverlay('connecting', `已连上 ${targetLabel}`, '正在接收首帧超清画面...');
-          setTimeout(() => {
-            if (myGen === state.connGen && pc === state.pc && pc.connectionState === 'connected') hideConnOverlay();
-          }, 900);
-        } else {
-          hideConnOverlay();
+        markReady();
+        if (state.phase !== 'connected') {
+          if (!isReconnect) showConnOverlay('connecting', `正在连接 ${targetLabel}`, '正在等待对方的桌面画面…');
+          state.iceWatchdogTimer = setTimeout(() => {
+            if (myGen !== state.connGen || pc !== state.pc || state.phase === 'connected') return;
+            const warning = $('stageNotice').classList.contains('hidden') ? '' : $('stageNotice').textContent;
+            const reason = firstFrame ? '控制通道没有就绪，请重试。'
+              : warning || '请确认对方已进入 Windows 桌面，且已准备好 ffmpeg.exe。';
+            disconnect(false);
+            showConnOverlay('error', firstFrame ? '控制通道连接超时' : '已连上电脑，但没有收到画面', reason);
+          }, isRemoteLink ? 18000 : 12000);
         }
         startTelemetryLoop();
       } else if (pc.connectionState === 'failed') {
         if (!state.hasConnectedOnce && !isReconnect) {
-          // Initial ICE handshake failed (almost always Windows Firewall blocking UDP on Private/Public profile!)
           clearTimeout(state.iceWatchdogTimer);
           state.iceWatchdogTimer = null;
           disconnect(false);
           showConnOverlay(
             'error',
-            '直连视频通道建立失败',
-            '已连通被控端信令，但 WebRTC UDP 通道被拦截。请在被控端「本机被控」点击「一键配置防火墙」放行所有网络后重试。'
+            '视频通道建立失败',
+            '已找到对方电脑。请检查两端网络，或在对方的「设置 → 常规 → 高级网络选项」检查防火墙后重试。'
           );
           return;
         }
@@ -1437,8 +1520,6 @@ async function connect(isReconnect = false) {
       setUserStreamTarget(state.profile, state.bitrateKbps);
     }
 
-    if (window.clientSetActiveHost) window.clientSetActiveHost(hostBaseURL(), state.pin);
-
     $('connectView').classList.add('hidden');
     $('stageView').classList.remove('hidden');
     updateTitlebarSessionState(true);
@@ -1508,14 +1589,20 @@ async function connect(isReconnect = false) {
 
 function scheduleReconnect() {
   if (state.manualDisconnect || state.reconnectTimer) return;
+  if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
+  updateSignalIndicator(false);
   if (state.reconnectAttempt >= 8) {
-    $('reconnectText').textContent = '自动重连失败，请检查被控端或网络状态';
+    disconnect(false);
+    showConnOverlay('error', '暂时无法重新连接', '请确认对方电脑在线，再点击重试。');
     return;
   }
+  reportSession('reconnecting');
+  updateWindowTitle();
+  hideConnOverlay();
   state.reconnectAttempt++;
   const delayMs = Math.min(5000, state.reconnectAttempt * 1200);
   $('reconnectBanner').classList.remove('hidden');
-  $('reconnectText').textContent = `网络波动，正在自动重连 (${state.reconnectAttempt}/8)...`;
+  $('reconnectText').textContent = `正在重新连接 ${state.hostAlias || '对方电脑'} (${state.reconnectAttempt}/8)…`;
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = null;
     if (!state.manualDisconnect) connect(true);
@@ -1811,7 +1898,9 @@ function startTelemetryLoop() {
   state.statsTimer = setInterval(async () => {
     if (!state.pc || document.hidden) return;
     try {
-      const stats = await state.pc.getStats();
+      const pc = state.pc;
+      const stats = await pc.getStats();
+      if (pc !== state.pc) return;
       inspectSelectedCandidatePair(stats);
       stats.forEach(rep => {
         if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
@@ -2071,6 +2160,7 @@ function switchToDisplay(id) {
   const exists = (state.displays || []).some(d => d.id === id);
   if (!exists || id === state.displayId) return;
   state.displayId = id;
+  if (state.phase === 'connected') reportSession('connected');
   sendCtrl({ t: 'switch_display', disp: id });
   renderMonitorBar();
   if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
@@ -3022,6 +3112,7 @@ async function init() {
   });
   $('btnViewOnly').addEventListener('click', () => {
     state.viewOnly = !state.viewOnly;
+    if (state.phase === 'connected') reportSession('connected');
     if (state.viewOnly) {
       setGameMode(false);
       closeQuickText();
@@ -3075,13 +3166,14 @@ async function init() {
   });
   const retryFromOverlay = () => {
     const pinRow = $('connPinRow');
-    if (pinRow && !pinRow.classList.contains('hidden')) {
+    const editingPin = pinRow && !pinRow.classList.contains('hidden');
+    if (editingPin) {
       const nextPin = $('connPinInput').value.trim();
       $('inputPin').value = nextPin;
       state.pin = nextPin;
       state.pinEditedInOverlay = true;
     }
-    connect(false);
+    connect(false, !editingPin);
   };
   $('btnConnRetry')?.addEventListener('click', retryFromOverlay);
   $('connPinInput')?.addEventListener('keydown', (e) => {
@@ -3209,6 +3301,7 @@ async function init() {
   try {
     const boot = await window.clientGetBootstrap();
     if (boot) {
+      state.managed = !!boot.managed;
       if (boot.version && $('verPill')) $('verPill').textContent = `v${boot.version}`;
       applyWindowState(!!boot.maximized, !!boot.fullscreen);
     }

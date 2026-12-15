@@ -52,6 +52,10 @@
       </div>
 
       <div class="sb-footer">
+        <button id="btnLocalPin" class="local-pin" type="button" aria-pressed="false">
+          <span>本机 PIN</span><strong id="localPinValue">点击查看</strong>
+        </button>
+        <button id="btnLocalEncoder" type="button" class="link-btn local-encoder hidden">本机缺少桌面组件 · 查看</button>
         <button class="nav-item" id="navSettings" data-view="settings">
           <span class="nav-ic">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -108,7 +112,7 @@
             </svg>
           </div>
           <h2>暂无可用设备</h2>
-          <p>同一局域网打开 AirPane 会自动出现；异地电脑点下方按钮，粘贴连接码或输同一暗号即可互通。</p>
+          <p>同一局域网的电脑打开 AirPane 后会自动出现。异地连接请粘贴对方的连接码。</p>
           <div class="empty-btns">
             <button id="btnEmptyConnect" class="btn btn-primary">连接新电脑</button>
           </div>
@@ -155,10 +159,10 @@
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2.5" y="4" width="19" height="13" rx="2.4" /><path d="M8.5 20.5h7M12 17v3.5" />
               </svg>
-              <strong class="ctrl-strip-title">远控中</strong>
-              <span id="controllingStripText" class="ctrl-strip-text">本机正在控制此电脑</span>
+              <strong id="sessionPhase" class="ctrl-strip-title">连接中</strong>
+              <span id="controllingStripText" class="ctrl-strip-text"></span>
             </div>
-            <button id="btnHeroDisconnect" class="btn btn-secondary xs">断开所有远控</button>
+            <button id="btnHeroDisconnect" class="btn btn-secondary xs">关闭远控窗口</button>
           </div>
 
           <!-- Clean Preview Card + Slim 3-Action Dock -->
@@ -572,6 +576,7 @@
                   <div class="set-title">硬件与编码器</div>
                   <div class="set-desc" id="tpHardwareLine">检测中...</div>
                 </div>
+                <button id="btnRecheckEncoder" class="btn btn-secondary xs" type="button">重新检测</button>
               </div>
               <div class="set-row">
                 <div class="set-info">
@@ -625,6 +630,7 @@
         </div>
 
         <div class="cm-act-row">
+          <button id="btnCmBind" type="button" class="btn btn-secondary hidden">开通异地连接</button>
           <button id="btnCmFiles" type="button" class="btn btn-secondary hidden">文件传输</button>
           <button id="btnCmConnect" type="button" class="btn btn-primary cm-flex-btn">立即连接</button>
         </div>
@@ -637,8 +643,8 @@
             <div class="cm-share-meta mono" id="cmHostMeta">--</div>
           </div>
           <div class="cm-share-btns">
-            <button id="btnCmCopyCode" type="button" class="btn btn-primary sm cm-flex-btn">复制本机连接码</button>
-            <button id="btnCmCopyLan" type="button" class="btn btn-secondary sm" title="仅同局域网可用">复制地址 + PIN</button>
+            <button id="btnCmCopyLan" type="button" class="btn btn-secondary sm cm-flex-btn" title="同一局域网内直接使用">复制局域网地址和 PIN</button>
+            <button id="btnCmCopyCode" type="button" class="btn btn-primary sm cm-flex-btn">复制异地连接码</button>
           </div>
           <label class="cm-check">
             <input type="checkbox" id="chkCmIncludePin" checked />

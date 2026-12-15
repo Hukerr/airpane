@@ -6,6 +6,11 @@ const app = {
   view: 'device', // 'device' | 'settings'
   settingsTab: 'general', // 'general' | 'security' | 'about'
   discoverGen: 0,
+  discoverPromise: null,
+  probeInFlight: new Map(),
+  pinDeviceId: '',
+  pinHideTimer: null,
+  pendingAction: null,
   dismissedLiveIds: new Set(),
   hostSnap: null,
   meshState: null,
@@ -390,15 +395,29 @@ function getOutgoingForDevice(dev) {
     const n = normAddr(ep.addr);
     if (n) targets.add(n);
   });
-  return (app.outgoing || []).filter((s) => targets.has(normAddr(s.addr)));
+  return (app.outgoing || []).filter((s) =>
+    dev.saved && s.device_id ? s.device_id === dev.id : targets.has(normAddr(s.addr))
+  );
 }
 
-// Single source of truth for device reachability shared by Sidebar and Main Stage (never contradicts!)
+const deviceLabels = {
+  controlling: '远控中', watching: '观看中', connecting: '连接中',
+  reconnecting: '正在重连', failed: '连接失败', online: '在线', offline: '离线', warn: '连接受限',
+};
+
 function getDeviceState(dev) {
   if (!dev) return { key: 'offline', online: false, probe: null, outgoing: [] };
   const outgoing = getOutgoingForDevice(dev);
   const probe = app.probeCache.get(dev.id) || null;
-  if (outgoing.length > 0) return { key: 'controlling', online: true, probe, outgoing };
+  if (outgoing.length > 0) {
+    const ready = outgoing.filter((s) => s.phase === 'connected');
+    if (ready.length) {
+      const key = ready.every((s) => s.view_only) ? 'watching' : 'controlling';
+      return { key, online: true, probe, outgoing };
+    }
+    const key = outgoing.find((s) => s.phase === 'reconnecting' || s.phase === 'connecting')?.phase || 'failed';
+    return { key, online: probe ? !!probe.online : !!dev.online, probe, outgoing };
+  }
   if (probe) {
     if (probe.online) return { key: 'online', online: true, probe, outgoing };
     if (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked' || probe.error_code === 'policy_blocked') {
@@ -457,7 +476,7 @@ function switchView(v, tab) {
   $('viewSettings')?.classList.toggle('hidden', v !== 'settings');
 
   $('navSettings')?.classList.toggle('active', v === 'settings');
-  renderSidebarDevices(true);
+  renderSidebarDevices();
   if (v === 'device') renderDeviceStage();
   if (v === 'settings') switchSettingsTab(tab || app.settingsTab);
 }
@@ -468,11 +487,16 @@ function renderSidebarDevices(force = false) {
     const st = getDeviceState(d);
     return [
       d.id, d.alias, st.key, d.favorite, d.displayCount,
-      app.view === 'device' && d.id === app.selectedId,
       st.outgoing.length,
     ];
   }));
-  if (!force && sig === app.lastSidebarSig) return;
+  if (!force && sig === app.lastSidebarSig) {
+    // Keep the first click's target alive until the browser sends dblclick.
+    list.querySelectorAll('.dev-item').forEach((button) => {
+      button.classList.toggle('active', app.view === 'device' && button.dataset.id === app.selectedId);
+    });
+    return;
+  }
   app.lastSidebarSig = sig;
 
   if ($('sbDevCount')) $('sbDevCount').textContent = String(app.mergedDevices.length);
@@ -489,7 +513,7 @@ function renderSidebarDevices(force = false) {
     const dotCls = st.key === 'offline' ? '' : st.key;
     const isOff = st.key === 'offline' || st.key === 'warn';
     const rttTip = probe && probe.online && typeof probe.rtt_ms === 'number' ? ` · ${probe.rtt_ms}ms` : '';
-    const tip = `${d.alias}${st.online ? '（在线' + rttTip + '）' : '（离线）'} · 双击直接进入`;
+    const tip = `${d.alias}（${deviceLabels[st.key]}${rttTip}） · 双击进入桌面`;
     const star = d.favorite ? '★ ' : '';
     const badge = st.online
       ? `<span class="dev-disp-badge" title="${d.displayCount || 1} 个屏幕">${d.displayCount || 1}</span>`
@@ -537,27 +561,14 @@ function renderSidebarDevices(force = false) {
   });
 }
 
-function isCrossNetDevice(dev) {
-  if (!dev) return false;
-  if (dev.networkKind && dev.networkKind !== 'lan') return true;
-  const addrs = [dev.addr, ...((dev.endpoints || []).map((ep) => ep && ep.addr))].filter(Boolean);
-  return addrs.some((a) => {
-    const n = normAddr(a);
-    return n.startsWith('10.126.126.') || classifyAddrJS(n).remote;
-  });
-}
-
 function canAutoResumeMesh(dev, probe) {
   const st = app.meshState;
-  if (!st || st.running) return false;
+  if (!dev || !st || st.running) return false;
   const cfg = st.config || {};
   if (!cfg.network_name || !cfg.network_secret) return false;
-  if (st.stage === 'needs_auth' || cfg.enabled) return true;
-  if (isCrossNetDevice(dev)) return true;
-  if (probe && (probe.error_code === 'nat_isolated' || probe.error_code === 'timeout' || probe.error_code === 'unreachable')) {
-    return true;
-  }
-  return false;
+  if (dev.networkKind === 'easytier' || normAddr(dev.addr).startsWith('10.126.126.')) return true;
+  if (dev.endpoints?.some(ep => ep.kind === 'easytier' || normAddr(ep.addr).startsWith('10.126.126.'))) return true;
+  return !!(probe && probe.error_code === 'nat_isolated' && cfg.enabled);
 }
 
 function renderMeshReconnectBanner() {
@@ -613,6 +624,11 @@ function openDetailModal(dev) {
 function renderDeviceStage() {
   renderMeshReconnectBanner();
   const dev = getSelectedDevice();
+  if (app.pinDeviceId !== (dev?.id || '')) {
+    app.pinDeviceId = dev?.id || '';
+    app.pendingAction = null;
+    $('inlinePinInput').value = '';
+  }
   if (!dev) {
     $('deviceEmptyState').classList.remove('hidden');
     $('deviceDetailWrap').classList.add('hidden');
@@ -637,9 +653,7 @@ function renderDeviceStage() {
     pill.className = 'status-pill ' + pillCls;
   }
   if ($('devStatusText')) {
-    $('devStatusText').textContent = stateKey === 'controlling'
-      ? '远控中'
-      : (stateKey === 'online' ? '在线' : '离线');
+    $('devStatusText').textContent = deviceLabels[stateKey];
   }
 
   // Overflow menu states
@@ -652,16 +666,17 @@ function renderDeviceStage() {
   if (ctrlStrip) {
     ctrlStrip.classList.toggle('hidden', outgoing.length === 0);
     if (outgoing.length > 0 && $('controllingStripText')) {
+      $('sessionPhase').textContent = deviceLabels[stateKey];
       $('controllingStripText').textContent = outgoing.length > 1
-        ? `本机正在控制此电脑（${outgoing.length} 个窗口）`
-        : '本机正在控制此电脑';
+        ? `已打开 ${outgoing.length} 个窗口`
+        : (stateKey === 'failed' ? '打开窗口查看原因或重试' : `显示器 ${outgoing[0].display_id || 1}`);
     }
   }
 
   // Clean Display Frame (zero floating IP/tech chips!)
   const heroCard = $('heroCard');
   if (heroCard) {
-    heroCard.classList.toggle('is-controlling', stateKey === 'controlling');
+    heroCard.classList.toggle('is-controlling', stateKey === 'controlling' || stateKey === 'watching');
     heroCard.classList.toggle('is-online', stateKey === 'online');
     heroCard.classList.toggle('is-warn', stateKey === 'warn' && !(meshRunning && isNAT));
     heroCard.classList.toggle('is-offline', stateKey === 'offline' || (stateKey === 'warn' && meshRunning && isNAT));
@@ -686,7 +701,7 @@ function renderDeviceStage() {
   } else if (outgoing.length > 0) {
     $('heroCtaLabel').textContent = '显示远控窗口';
     if (stateHint) {
-      stateHint.textContent = '已建立远程连接';
+      stateHint.textContent = deviceLabels[stateKey];
       stateHint.classList.remove('hidden');
     }
     if (ctaArrow) ctaArrow.classList.add('hidden');
@@ -710,7 +725,7 @@ function renderDeviceStage() {
     heroCard?.classList.remove('has-thumb');
     if (stateHint) stateHint.classList.add('hidden');
     if (ctaArrow) ctaArrow.classList.remove('hidden');
-    $('heroCtaLabel').textContent = dev.mac ? '远程开机' : '重新检测';
+    $('heroCtaLabel').textContent = '重新连接';
   } else {
     if (stateHint) stateHint.classList.add('hidden');
     if (ctaArrow) ctaArrow.classList.remove('hidden');
@@ -722,7 +737,7 @@ function renderDeviceStage() {
   }
 
   // Contextual Strip A: Inline PIN Bar (only when online & PIN needed)
-  const needPin = isOnline && !!(probe && probe.need_pin);
+  const needPin = isOnline && !!probe?.need_pin && (!dev.pin || !!probe.error_code || !!app.pendingAction);
   if (needPin || !isOnline || !(probe && probe.auth_ok)) {
     img.classList.add('hidden');
     img.removeAttribute('src');
@@ -731,6 +746,13 @@ function renderDeviceStage() {
   const pinBar = $('inlinePinBar');
   pinBar.classList.toggle('hidden', !needPin);
   if (needPin) {
+    const action = app.pendingAction;
+    let label = '验证并连接';
+    if (action?.type === 'files') label = '验证并传输文件';
+    else if (action?.viewOnly) label = '验证并观看';
+    else if (action?.privacyScreen) label = '验证并开启隐私屏';
+    else if (action?.displayId > 1) label = `验证并进入屏幕 ${action.displayId}`;
+    $('btnInlinePinVerify').textContent = label;
     $('inlinePinTitle').textContent = (probe && probe.need_pin && dev.pin) ? 'PIN 码不正确' : '输入连接 PIN 码';
     $('inlinePinDesc').textContent = (probe && probe.need_pin && dev.pin)
       ? '请核对对方「设置 → 安全」中的 6 位 PIN 码'
@@ -739,13 +761,17 @@ function renderDeviceStage() {
 
   // Contextual Strip B: Plain-language offline / pairing bar
   const diagBar = $('inlineDiagBar');
-  const showDiag = !isOnline && probe && !probe.online && probe.error_hint;
+  const missingEncoder = isOnline && probe?.auth_ok && info?.ffmpeg_found === false;
+  const showDiag = missingEncoder || (!isOnline && probe && !probe.online && probe.error_hint);
   diagBar.classList.toggle('hidden', !showDiag);
   if (showDiag) {
     let title = '设备当前未在线';
     let desc = '请确认对方电脑已开机并运行 AirPane';
     let showBindBtn = false;
-    if (canResume) {
+    if (missingEncoder) {
+      title = '这台电脑暂时只能传输文件';
+      desc = '请在对方电脑把 ffmpeg.exe 放在 AirPane.exe 旁边，点击「设置 → 关于 → 重新检测」后重试。';
+    } else if (canResume) {
       title = '跨网通道待恢复';
       desc = '直接点上方「连回并进入桌面」，会自动拉起连接并打开远控窗口';
       showBindBtn = false;
@@ -827,6 +853,7 @@ function loadHeroThumbnail(dev, force = false) {
     $('heroCard')?.classList.add('has-thumb');
   };
   loader.onerror = () => {
+    if (app.selectedId !== dev.id) return;
     img.classList.add('hidden');
     img.removeAttribute('src');
     $('heroCard')?.classList.remove('has-thumb');
@@ -837,6 +864,17 @@ function loadHeroThumbnail(dev, force = false) {
 async function probeSelectedDevice(forceThumb = false) {
   const dev = getSelectedDevice();
   if (!dev) return null;
+  if (app.probeInFlight.has(dev.id)) return app.probeInFlight.get(dev.id);
+  const task = probeDevice(dev, forceThumb);
+  app.probeInFlight.set(dev.id, task);
+  try {
+    return await task;
+  } finally {
+    app.probeInFlight.delete(dev.id);
+  }
+}
+
+async function probeDevice(dev, forceThumb) {
   const gen = app.discoverGen;
   try {
     const res = await apiPost('/api/hub/probe', {
@@ -851,6 +889,7 @@ async function probeSelectedDevice(forceThumb = false) {
       dev.addr = res.active_addr;
       rebuildMergedDevices(null);
     }
+    if (app.selectedId !== dev.id) return res;
     const targetDev = getSelectedDevice() || dev;
     if (res.auth_ok && res.info && res.info.allow_preview) {
       loadHeroThumbnail(targetDev, forceThumb);
@@ -876,7 +915,19 @@ async function probeSelectedDevice(forceThumb = false) {
 async function triggerDeviceAction(action) {
   const dev = getSelectedDevice();
   if (!dev) return;
+  const lockKey = `${action.type}:${dev.id}:${action.popout ? action.displayId : 'main'}`;
+  if (app.launchingKeys.has(lockKey)) return;
+  app.launchingKeys.add(lockKey);
+  try {
+    await runDeviceAction(dev, action);
+  } catch (_) {
+    showToast('连接请求失败，请刷新设备后重试');
+  } finally {
+    app.launchingKeys.delete(lockKey);
+  }
+}
 
+async function runDeviceAction(dev, action) {
   // If already controlling this device -> focus existing window (falling through if process just exited!)
   if (action.type === 'session' && !action.popout) {
     const outs = getOutgoingForDevice(dev);
@@ -892,44 +943,25 @@ async function triggerDeviceAction(action) {
     }
   }
 
-  const lockKey = `${action.type}:${normAddr(dev.addr)}:${action.popout ? action.displayId : 'main'}`;
-  if (app.launchingKeys.has(lockKey)) return;
-  app.launchingKeys.add(lockKey);
-  setTimeout(() => app.launchingKeys.delete(lockKey), 750);
-
-  // Pre-flight probe if offline, never probed yet, or cached probe is stale (>15s)
+  if (app.selectedId !== dev.id) return;
   let probe = app.probeCache.get(dev.id);
   const probeStale = !probe || !probe._ts || (Date.now() - probe._ts) > PROBE_TTL_MS;
-  const isPoweredOnButBlocked = !!(probe && (probe.error_code === 'nat_isolated' || probe.error_code === 'firewall_blocked' || probe.error_code === 'refused'));
-  if (!probe || !probe.online || probeStale) {
-    if (!dev.online && (!probe || !probe.online) && canAutoResumeMesh(dev, probe)) {
+  if (!probe?.online || probeStale || (dev.pin && !probe.auth_ok && !probe.error_code)) {
+    if (!probe?.online) showToast(`正在查找 ${dev.alias}...`);
+    probe = await probeSelectedDevice(false);
+    if (app.selectedId !== dev.id) return;
+    if (!probe?.online && !action.resumed && canAutoResumeMesh(dev, probe)) {
       await resumeMeshAndLaunch(dev, action);
       return;
     }
-    if (!dev.online && (!probe || !probe.online) && !isPoweredOnButBlocked && dev.mac && action.fromHero) {
-      const r = await apiPost('/api/hub/wol', { mac: dev.mac });
-      showToast(r.ok ? `已向 ${dev.alias} 发送局域网唤醒包` : ('唤醒失败：' + (r.error || '')));
+    if (!probe?.online) {
+      showToast(probe?.error_hint || '暂时连不上这台电脑，请确认对方已打开 AirPane');
       return;
-    }
-    if (isPoweredOnButBlocked && action.fromHero) {
-      showToast(`正在重新扫描并检测 ${dev.alias}...`);
-      await runDiscover();
-      probe = app.probeCache.get(dev.id);
-      if (!probe || !probe.online) {
-        showToast((probe && probe.error_hint) || '目标电脑当前无法连接');
-        return;
-      }
-    } else {
-      if (!probe || !probe.online) showToast(`正在检测 ${dev.alias} 连通性...`);
-      probe = await probeSelectedDevice(false);
-      if (!probe || !probe.online) {
-        showToast((probe && probe.error_hint) || '目标电脑当前无法连接');
-        return;
-      }
     }
   }
 
   if (probe.need_pin) {
+    app.pendingAction = action;
     renderDeviceStage();
     const inp = $('inlinePinInput');
     if (inp) {
@@ -938,6 +970,11 @@ async function triggerDeviceAction(action) {
     }
     return;
   }
+  if (!probe.auth_ok) {
+    showToast(probe.error_hint || '暂时无法验证对方电脑，请重试');
+    return;
+  }
+  app.pendingAction = null;
 
   if (action.type === 'files') {
     const targetAddr = (probe && probe.online && probe.active_addr) || dev.addr;
@@ -950,6 +987,11 @@ async function triggerDeviceAction(action) {
   }
 
   if (action.type === 'session') {
+    if (probe.info?.ffmpeg_found === false) {
+      renderDeviceStage();
+      showToast('对方电脑缺少 ffmpeg.exe，暂时无法显示桌面');
+      return;
+    }
     const targetAddr = (probe && probe.online && probe.active_addr) || dev.addr;
     const rt = getRouteInfo(dev, probe);
     let launchProf = action.profile || app.defaultProfile;
@@ -957,6 +999,7 @@ async function triggerDeviceAction(action) {
       launchProf = 'remote';
     }
     const r = await apiPost('/api/hub/launch-session', {
+      device_id: dev.saved ? dev.id : '',
       addr: targetAddr,
       pin: dev.pin,
       alias: dev.alias,
@@ -991,6 +1034,8 @@ async function verifyInlinePinAndConnect() {
     return;
   }
   const btn = $('btnInlinePinVerify');
+  if (btn.disabled) return;
+  const action = app.pendingAction || { type: 'session', displayId: 1, profile: app.defaultProfile };
   btn.disabled = true;
   btn.textContent = '验证中...';
   try {
@@ -999,12 +1044,13 @@ async function verifyInlinePinAndConnect() {
       addr: dev.addr,
       pin,
     });
+    if (app.selectedId !== dev.id) return;
     if (!probe.online) {
       showToast(probe.error_hint || '设备无法连接');
       return;
     }
     if (probe.need_pin || !probe.auth_ok) {
-      showToast('PIN 码不正确，请重新核对');
+      showToast(probe.error_hint || 'PIN 码不正确，请重新核对');
       $('inlinePinInput').select();
       return;
     }
@@ -1015,6 +1061,7 @@ async function verifyInlinePinAndConnect() {
       alias: preserveAlias ? dev.alias : ((probe.info && probe.info.hostname) || dev.alias),
       hostname: (probe.info && probe.info.hostname) || dev.hostname,
       addr: verifiedAddr,
+      endpoints: probe.info?.endpoints,
       pin,
       mac: (probe.info && probe.info.mac) || dev.mac,
       favorite: dev.favorite,
@@ -1023,6 +1070,9 @@ async function verifyInlinePinAndConnect() {
       display_count: (probe.info && probe.info.displays && probe.info.displays.length) || dev.displayCount,
     });
     if (res.devices) app.savedDevices = res.devices;
+    if (app.selectedId !== dev.id) return;
+    app.discoverGen++;
+    app.pendingAction = null;
     const newId = (res.device && res.device.id) || dev.id;
     app.selectedId = newId;
     probe._ts = Date.now();
@@ -1033,11 +1083,12 @@ async function verifyInlinePinAndConnect() {
     renderDeviceStage();
     const updated = getSelectedDevice();
     if (updated && probe.info && probe.info.allow_preview) loadHeroThumbnail(updated, true);
-    showToast('PIN 验证通过，正在进入桌面...');
-    triggerDeviceAction({ type: 'session', displayId: 1, profile: app.defaultProfile });
+    await triggerDeviceAction(action);
+  } catch (_) {
+    showToast('验证请求失败，请重新连接');
   } finally {
     btn.disabled = false;
-    btn.textContent = '验证并连接';
+    renderDeviceStage();
   }
 }
 
@@ -1158,8 +1209,8 @@ function findMatchingMergedDevice(ref) {
   });
   return app.mergedDevices.find((d) => {
     if (idLow && String(d.id || '').toLowerCase() === idLow) return true;
-    if (macLow && String(d.mac || '').toLowerCase() === macLow) return true;
-    if (hostLow && String(d.hostname || '').toLowerCase() === hostLow) return true;
+    if (macLow && d.mac) return d.mac.toLowerCase() === macLow;
+    if (hostLow && d.hostname) return d.hostname.toLowerCase() === hostLow;
     if (refAddrs.size > 0) {
       const dAddrs = [d.addr, ...((d.endpoints || []).map((ep) => ep && ep.addr))].map(normAddr).filter(Boolean);
       if (dAddrs.some((a) => refAddrs.has(a))) return true;
@@ -1248,7 +1299,7 @@ async function resumeMeshAndLaunch(dev, action) {
           clearResume();
           renderSidebarDevices(true);
           renderDeviceStage();
-          await triggerDeviceAction(action);
+          await runDeviceAction(latest, { ...action, resumed: true });
           return;
         }
       }
@@ -1389,7 +1440,11 @@ function classifyConnectInput(raw) {
       const hostname = (u.searchParams.get('h') || '').trim();
       const lanAddr = (u.searchParams.get('l') || '').trim();
       const virtualIp = (u.searchParams.get('v') || '').trim();
-      return { kind: 'mesh', raw: meshURI, hasPin: !!pin, pin, hostname, lanAddr, virtualIp };
+      const cfg = app.meshState?.config;
+      const switchesNetwork = !!(cfg?.enabled && cfg.network_name &&
+        (cfg.network_name !== n || cfg.network_secret !== s));
+      const canTryLAN = !!(hostname && pin && normAddr(lanAddr) && classifyAddrJS(lanAddr).kind === 'lan');
+      return { kind: 'mesh', raw: meshURI, hasPin: !!pin, pin, hostname, lanAddr, virtualIp, switchesNetwork, canTryLAN };
     } catch (_) {
       return { kind: 'mesh_bad', message: '连接码格式有误，请重新复制' };
     }
@@ -1428,6 +1483,7 @@ function classifyConnectInput(raw) {
     const addr = normAddr(mIP[1]);
     if (addr) {
       let pin = (mIP[2] || '').trim();
+      if (!pin && normText.startsWith(mIP[1])) pin = normText.slice(mIP[1].length).match(/^\s+(\d{6})$/)?.[1] || '';
       if (!pin) {
         const pm = normText.match(/\bPIN\s*[:=]\s*([A-Za-z0-9_-]{3,16})/i);
         if (pm) pin = pm[1].trim();
@@ -1490,6 +1546,7 @@ function openConnectModal(tab = 'code') {
 
 function closeConnectModal() {
   app.cmOpen = false;
+  $('cmPinInput').value = '';
   $('connectModal')?.classList.add('hidden');
 }
 
@@ -1511,6 +1568,8 @@ function updateConnectInputPreview() {
   if (!inp || !hint) return;
 
   const parsed = classifyConnectInput(inp.value);
+  $('btnCmBind').classList.toggle('hidden', !parsed.canTryLAN);
+  $('btnCmBind').disabled = app.cmBusy;
   if (parsed.kind === 'empty') {
     hint.classList.add('hidden');
     pinRow?.classList.add('hidden');
@@ -1527,13 +1586,14 @@ function updateConnectInputPreview() {
     if (btnConn && !app.cmBusy) btnConn.textContent = '启用暗号并连接';
   } else if (parsed.kind === 'mesh') {
     const who = parsed.hostname ? ` · ${parsed.hostname}` : '';
-    hint.textContent = parsed.hasPin
-      ? `已识别：跨网连接码${who}（含 PIN，绑定后自动进桌面）`
-      : `已识别：跨网连接码${who}（绑定后自动出现在设备列表）`;
-    hint.className = 'cm-detect-hint ok';
+    let message = parsed.hasPin ? `异地连接码${who}（含 PIN）` : `异地连接码${who}（连接时需输入 PIN）`;
+    if (parsed.canTryLAN) message = `优先在局域网连接${who}。需要以后在外面访问，请点「开通异地连接」。`;
+    if (parsed.switchesNetwork) message += ' 切换异地网络后，原网络的电脑可能暂时离线。';
+    hint.textContent = message;
+    hint.className = 'cm-detect-hint ' + (parsed.switchesNetwork ? 'accent' : 'ok');
     pinRow?.classList.add('hidden');
     btnFiles?.classList.add('hidden');
-    if (btnConn && !app.cmBusy) btnConn.textContent = parsed.hasPin ? '绑定并进入桌面' : '立即绑定';
+    if (btnConn && !app.cmBusy) btnConn.textContent = parsed.canTryLAN ? '连接桌面' : '开通异地连接';
   } else if (parsed.kind === 'mesh_bad') {
     hint.textContent = parsed.message;
     hint.className = 'cm-detect-hint';
@@ -1735,13 +1795,12 @@ function startPendingPairWatcher(hint) {
     startedAt: Date.now(),
     prevHosts,
     busy: false,
-    lanTried: false,
   };
   tryCompletePendingPair();
   app.pendingPairTimer = setInterval(tryCompletePendingPair, 1600);
 }
 
-async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias) {
+async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias, mode = 'session') {
   const info = (probe && probe.info) || {};
   const alias = fallbackAlias || info.hostname || targetAddr;
   const gpu = (info.displays && info.displays[0] && info.displays[0].adapter_name) || '';
@@ -1755,6 +1814,7 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias) {
     alias: (existing && existing.saved && existing.alias) ? existing.alias : alias,
     hostname: info.hostname || fallbackAlias || '',
     addr: (probe && probe.active_addr) || targetAddr,
+    endpoints: info.endpoints,
     pin,
     mac: info.mac || (existing && existing.mac) || '',
     favorite: existing ? !!existing.favorite : false,
@@ -1762,6 +1822,11 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias) {
     backend_label: (info.caps && info.caps.backend_label) || '',
     display_count: (info.displays && info.displays.length) || 1,
   });
+  if (!saveRes.ok || !saveRes.device?.id) {
+    setCmMessage('err', '保存设备失败，请重试');
+    return;
+  }
+  app.discoverGen++;
   if (saveRes.devices) app.savedDevices = saveRes.devices;
   const savedId = (saveRes.device && saveRes.device.id) || (existing && existing.id) || '';
   if (savedId) {
@@ -1776,11 +1841,10 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias) {
   if (modalWasOpen) {
     closeConnectModal();
     switchView('device');
-    showToast(`已自动绑定 ${alias}，正在进入桌面...`);
-    await triggerDeviceAction({ type: 'session', displayId: 1, profile: app.defaultProfile, fromHero: true });
+    await triggerDeviceAction({ type: mode, displayId: 1, profile: app.defaultProfile, fromHero: true });
   } else {
     renderDeviceStage();
-    showToast(`已自动绑定 ${alias}（免输 PIN），点击即可进入桌面`);
+    showToast(`已添加 ${alias}，点击即可进入桌面`);
   }
 }
 
@@ -1800,19 +1864,9 @@ async function tryCompletePendingPair() {
 
   hint.busy = true;
   try {
-    // Fast-path: if the invite code includes a LAN address and PIN, probe it once immediately
-    // so same-LAN devices connect in <1s without waiting for EasyTier DHCP.
-    if (!hint.lanTried && hint.lanAddr && hint.pin) {
-      hint.lanTried = true;
-      const lp = await apiPost('/api/hub/probe', { addr: normAddr(hint.lanAddr), pin: hint.pin, exact: true });
-      if (lp && lp.online && lp.auth_ok) {
-        await finalizePairedDevice(normAddr(hint.lanAddr), hint.pin, lp, hint.hostname);
-        return;
-      }
-    }
-
     if (downloading) return;
     await refreshMeshStatus(true);
+    if (app.pendingPairHint !== hint) return;
     const curSt = app.meshState;
     if (!curSt || !curSt.running) {
       if (curSt && curSt.stage === 'error') stopPendingPairWatcher();
@@ -1820,6 +1874,7 @@ async function tryCompletePendingPair() {
     }
 
     await runDiscover(false);
+    if (app.pendingPairHint !== hint) return;
     const peers = Array.isArray(curSt.peers) ? curSt.peers : [];
 
     // Locate target by hostname, virtual IP, LAN addr, or newly connected peer
@@ -1831,9 +1886,12 @@ async function tryCompletePendingPair() {
     let peerAddr = '';
     if (hint.hostname) {
       const pm = peers.find((p) => String(p.hostname || '').toLowerCase() === hint.hostname.toLowerCase());
-      if (pm && pm.ipv4) peerAddr = `${pm.ipv4}:9477`;
+      if (pm && pm.ipv4) {
+        const port = normAddr(hint.virtualIp || hint.lanAddr).split(':').pop() || '9477';
+        peerAddr = formatHostPort(pm.ipv4, port);
+      }
     }
-    if (!candidate && !peerAddr && peers.length > 0) {
+    if (!hint.hostname && !candidate && !peerAddr && peers.length > 0) {
       const freshPeer = peers.find((p) => !hint.prevHosts.has(String(p.hostname || p.ipv4 || '').toLowerCase())) || (peers.length === 1 ? peers[0] : null);
       if (freshPeer && freshPeer.ipv4) {
         peerAddr = `${freshPeer.ipv4}:9477`;
@@ -1841,11 +1899,14 @@ async function tryCompletePendingPair() {
       }
     }
 
-    const probeAddr = (candidate && candidate.addr) || peerAddr;
+    const probeAddr = peerAddr || candidate?.addr || hint.virtualIp;
     if (!probeAddr) return;
 
     if (hint.pin) {
-      const pr = await apiPost('/api/hub/probe', { addr: normAddr(probeAddr), pin: hint.pin, exact: false });
+      const pr = await apiPost('/api/hub/probe', {
+        addr: normAddr(probeAddr), pin: hint.pin, expected_host: hint.hostname, exact: true,
+      });
+      if (app.pendingPairHint !== hint) return;
       if (pr && pr.online && pr.auth_ok) {
         await finalizePairedDevice(normAddr(probeAddr), hint.pin, pr, hint.hostname || (candidate && candidate.alias) || '');
         return;
@@ -1882,6 +1943,8 @@ async function tryCompletePendingPair() {
         showToast(`已发现跨网设备 ${candidate.alias}`);
       }
     }
+  } catch (_) {
+    if (app.pendingPairHint === hint && app.cmOpen) setCmMessage('err', '搜索中断，正在重试…');
   } finally {
     hint.busy = false;
   }
@@ -1923,12 +1986,12 @@ async function handleCopyShareCode() {
     showToast(srvTag ? '已复制连接码（含专属服务器）' : '已复制本机连接码');
   } finally {
     app.cmBusy = false;
-    if (btn) btn.textContent = '复制本机连接码';
+    if (btn) btn.textContent = '复制异地连接码';
     renderConnectModal();
   }
 }
 
-async function handleConnectSubmit(mode = 'session') {
+async function handleConnectSubmit(mode = 'session', bindRemote = false) {
   if (app.cmBusy) return;
   const raw = ($('cmInput')?.value || '').trim();
   const parsed = classifyConnectInput(raw);
@@ -1943,6 +2006,7 @@ async function handleConnectSubmit(mode = 'session') {
   }
 
   app.cmBusy = true;
+  stopPendingPairWatcher();
   const btn = $('btnCmConnect');
   const origTxt = btn ? btn.textContent : '立即连接';
   if (btn) btn.textContent = parsed.kind === 'phrase_server' ? '启用中...' : (parsed.kind === 'mesh' ? '绑定中...' : '连接中...');
@@ -1977,6 +2041,33 @@ async function handleConnectSubmit(mode = 'session') {
     }
 
     if (parsed.kind === 'mesh') {
+      // A LAN connection should work even if the optional network component
+      // is unavailable or this PC already belongs to a different network.
+      const lanAddr = normAddr(parsed.lanAddr);
+      if (parsed.canTryLAN && !bindRemote) {
+        setCmMessage('accent', `正在局域网查找 ${parsed.hostname}…`);
+        const probe = await apiPost('/api/hub/probe', {
+          addr: lanAddr, pin: parsed.pin, expected_host: parsed.hostname, exact: true,
+        });
+        if (!app.cmOpen) return;
+        if (probe.online && probe.auth_ok) {
+          $('cmInput').value = '';
+          $('cmPinInput').value = '';
+          await finalizePairedDevice(lanAddr, parsed.pin, probe, parsed.hostname, mode);
+          return;
+        }
+        if (probe.online && probe.need_pin) {
+          $('cmInput').value = lanAddr;
+          $('cmPinInput').value = '';
+          setCmMessage('err', probe.error_hint || '已在局域网找到对方，请输入新的 PIN');
+          $('cmPinInput').focus();
+          return;
+        }
+        if (parsed.switchesNetwork) {
+          setCmMessage('err', '局域网暂时连不上。点「开通异地连接」可切换到对方的网络。');
+          return;
+        }
+      }
       const st0 = app.meshState;
       if (st0 && st0.installed && !st0.running && !st0.elevated_daemon) {
         showToast('请在弹出的系统权限窗口点「是」...');
@@ -2028,67 +2119,22 @@ async function handleConnectSubmit(mode = 'session') {
       return;
     }
     if (probe.need_pin || !probe.auth_ok) {
+      if (parsed.pin) {
+        $('cmInput').value = addr;
+        $('cmPinInput').value = '';
+      }
       $('cmPinRow')?.classList.remove('hidden');
       setCmMessage('err', pin ? (probe.error_hint || 'PIN 码不正确，请核对后重试') : '请输入对方 6 位连接 PIN 码');
       setTimeout(() => $('cmPinInput')?.focus(), 30);
       return;
     }
 
-    const info = probe.info || {};
-    const alias = info.hostname || addr;
-    const gpu = (info.displays && info.displays[0] && info.displays[0].adapter_name) || '';
-    const saveRes = await apiPost('/api/hub/devices/save', {
-      alias,
-      hostname: info.hostname || '',
-      addr,
-      pin,
-      mac: info.mac || '',
-      gpu,
-      backend_label: (info.caps && info.caps.backend_label) || '',
-      display_count: (info.displays && info.displays.length) || 1,
-    });
-    if (saveRes.devices) app.savedDevices = saveRes.devices;
-    const savedId = saveRes.device && saveRes.device.id;
-    if (savedId) {
-      app.selectedId = savedId;
-      probe._ts = Date.now();
-      app.probeCache.set(savedId, probe);
-    }
-    rebuildMergedDevices(null);
     $('cmInput').value = '';
     if ($('cmPinInput')) $('cmPinInput').value = '';
     setCmMessage('', '');
-    closeConnectModal();
-    switchView('device');
-
-    if (mode === 'files') {
-      const r = await apiPost('/api/hub/launch-files', { addr, pin, alias, dir: 'desktop' });
-      if (!r.ok) showToast('打开文件传输失败：' + (r.error || ''));
-      else showToast(r.reused ? '已切回文件传输窗口' : `已打开 ${alias} 文件传输`);
-      return;
-    }
-
-    const rt = classifyAddrJS(addr);
-    let prof = app.defaultProfile || 'office';
-    if (rt.remote && prof === 'office') prof = 'remote';
-    const r = await apiPost('/api/hub/launch-session', {
-      addr,
-      pin,
-      alias,
-      hostname: info.hostname || '',
-      mac: info.mac || '',
-      display_id: 1,
-      profile: prof,
-      save_device: true,
-    });
-    if (!r.ok) {
-      showToast('启动远控窗口失败：' + (r.error || ''));
-    } else {
-      app.outgoing = r.outgoing || app.outgoing;
-      renderSidebarDevices(true);
-      renderDeviceStage();
-      showToast(r.reused ? '已切回控制窗口' : `正在连接 ${alias}`);
-    }
+    await finalizePairedDevice(addr, pin, probe, '', mode);
+  } catch (_) {
+    setCmMessage('err', '连接请求失败，请检查本机 AirPane 是否正在运行，然后重试');
   } finally {
     app.cmBusy = false;
     if (btn) btn.textContent = origTxt;
@@ -2410,11 +2456,21 @@ async function handleResetDefaultRelay() {
 }
 
 // Render This PC & Settings views
+function revealLocalPin(visible) {
+  clearTimeout(app.pinHideTimer);
+  $('btnLocalPin').setAttribute('aria-pressed', String(visible));
+  $('localPinValue').textContent = visible ? (app.hostSnap?.pin || '未设置') : '点击查看';
+  app.pinHideTimer = visible ? setTimeout(() => revealLocalPin(false), 30000) : null;
+}
+
 function renderHostViews() {
   const h = app.hostSnap;
   if (!h) return;
 
-  if ($('sbLocalIp')) $('sbLocalIp').textContent = h.hostname || '本机就绪';
+  $('sbLocalIp').textContent = h.lan_ip ? formatHostPort(h.lan_ip, h.port) : h.hostname;
+  $('sbBrandBox').title = `${h.hostname} · 点击复制本机地址`;
+  if (app.pinHideTimer) $('localPinValue').textContent = h.pin || '未设置';
+  $('btnLocalEncoder').classList.toggle('hidden', !!h.ffmpeg_path);
   const inCount = (h.sessions || []).length;
   const dot = $('sbThisPCDot');
   if (dot) {
@@ -2473,8 +2529,8 @@ function renderHostViews() {
   if (caps.has_hevc) hwParts.push('H.265');
   hwParts.push(`${(h.displays || []).length} 块屏幕`);
   hwParts.push(`守护内存 ${(h.host_mem_mb || 0).toFixed(1)} MB`);
-  if (!h.ffmpeg_path) hwParts.push('未检测到 ffmpeg.exe');
-  $('tpHardwareLine').textContent = hwParts.join(' · ');
+  $('tpHardwareLine').textContent = h.ffmpeg_path ? hwParts.join(' · ')
+    : '要让其他电脑看见本机桌面，请将 ffmpeg.exe 放在 AirPane.exe 旁边，然后点击「重新检测」。';
 
   const inst = h.app_install || {};
   const fully = inst.installed_in_local_appdata && inst.has_desktop_shortcut && inst.has_start_menu_shortcut;
@@ -2935,8 +2991,10 @@ async function startAutoUpdate() {
 }
 
 async function refreshState(force = false) {
+  const gen = app.discoverGen;
   try {
     const data = await apiGet('/api/hub/state' + (force ? '?refresh=1' : ''));
+    if (gen !== app.discoverGen) return;
     app.hostSnap = data.host;
     if (data.mesh) updateMeshState(data.mesh);
     app.savedDevices = data.devices || [];
@@ -2955,27 +3013,49 @@ async function refreshState(force = false) {
   } catch (_) {}
 }
 
-async function runDiscover(clearDismissed = false) {
+async function runDiscover(clearDismissed = false, background = false) {
   if (clearDismissed && app.dismissedLiveIds) app.dismissedLiveIds.clear();
-  const gen = app.discoverGen;
-  const ic = $('scanIcon');
-  ic.classList.add('spinning');
+  if (app.discoverPromise) {
+    if (!clearDismissed) return app.discoverPromise;
+    await app.discoverPromise;
+    if (app.discoverPromise) return app.discoverPromise;
+  }
+  app.discoverPromise = scanDevices(background);
   try {
-    const res = await apiPost('/api/hub/discover', {});
+    await app.discoverPromise;
+  } finally {
+    app.discoverPromise = null;
+  }
+}
+
+async function scanDevices(background) {
+  const gen = app.discoverGen;
+  const startedAt = Date.now();
+  const ic = $('scanIcon');
+  if (!background) ic.classList.add('spinning');
+  try {
+    const res = await apiPost('/api/hub/discover' + (background ? '?background=1' : ''), {});
     if (gen !== app.discoverGen) return;
     app.savedDevices = res.saved || app.savedDevices;
     app.outgoing = res.outgoing || app.outgoing;
     if (res.probes) {
       const now = Date.now();
       Object.entries(res.probes).forEach(([id, pr]) => {
+        const old = app.probeCache.get(id);
+        if (old?._ts > startedAt) return;
+        // Background checks omit the PIN. Keep a verified preview and its
+        // original expiry time until the route or identity actually changes.
+        if (background && pr.online && pr.need_pin && old?.online &&
+            old.active_addr === pr.active_addr && old.hostname === pr.hostname) return;
         pr._ts = now;
         app.probeCache.set(id, pr);
       });
     }
     rebuildMergedDevices(res.live || []);
-    renderSidebarDevices(true);
+    renderSidebarDevices();
     if (app.view === 'device') {
       renderDeviceStage();
+      if (background) return;
       const sel = getSelectedDevice();
       const fresh = sel && res.probes && res.probes[sel.id];
       if (!fresh) {
@@ -2984,12 +3064,32 @@ async function runDiscover(clearDismissed = false) {
         loadHeroThumbnail(sel, false);
       }
     }
-  } catch (_) {} finally {
+  } catch (_) {
+    if (!background) showToast('刷新失败，请稍后重试');
+  } finally {
     ic.classList.remove('spinning');
   }
 }
 
 function bindEvents() {
+  $('btnLocalPin').addEventListener('click', () => revealLocalPin(!app.pinHideTimer));
+  $('btnLocalEncoder').addEventListener('click', () => switchView('settings', 'about'));
+  $('btnRecheckEncoder').addEventListener('click', async () => {
+    const button = $('btnRecheckEncoder');
+    button.disabled = true;
+    button.textContent = '检测中…';
+    try {
+      const result = await apiPost('/api/hub/host/caps-reprobe', {});
+      app.hostSnap = result.host;
+      renderHostViews();
+      showToast(result.host.ffmpeg_path ? '已检测到桌面组件' : '未找到 ffmpeg.exe，请检查存放位置');
+    } catch (_) {
+      showToast('检测失败，请稍后重试');
+    } finally {
+      button.disabled = false;
+      button.textContent = '重新检测';
+    }
+  });
   $('btnRescan').addEventListener('click', () => runDiscover(true));
   $('btnAddDevice').addEventListener('click', () => openConnectModal('code'));
   $('btnSidebarConnect')?.addEventListener('click', () => openConnectModal('code'));
@@ -3110,8 +3210,10 @@ function bindEvents() {
   $('btnHeroDisconnect')?.addEventListener('click', async () => {
     const dev = getSelectedDevice();
     if (!dev) return;
-    const r = await apiPost('/api/hub/session/close', { addr: dev.addr });
-    app.outgoing = r.outgoing || [];
+    for (const session of getOutgoingForDevice(dev)) {
+      const r = await apiPost('/api/hub/session/close', { id: session.id });
+      app.outgoing = r.outgoing || [];
+    }
     renderSidebarDevices(true);
     renderDeviceStage();
     showToast('已断开远程控制');
@@ -3155,6 +3257,7 @@ function bindEvents() {
     });
   });
   $('cmInput')?.addEventListener('input', () => {
+    $('cmPinInput').value = '';
     if (app.cmMsg && app.cmMsg.type === 'err') setCmMessage('', '');
     updateConnectInputPreview();
   });
@@ -3172,6 +3275,7 @@ function bindEvents() {
       return;
     }
     $('cmInput').value = txt;
+    $('cmPinInput').value = '';
     setCmMessage('', '');
     updateConnectInputPreview();
     $('cmInput')?.focus();
@@ -3179,12 +3283,13 @@ function bindEvents() {
     if (parsed.kind === 'phrase_server') {
       showToast(`已识别暗号与专属服务器 ${parsed.server}，点「启用暗号并连接」即可`);
     } else if (parsed.kind === 'mesh') {
-      showToast(parsed.hasPin ? '已粘贴连接码（含 PIN），点「绑定并进入桌面」即可' : '已粘贴连接码，点「立即绑定」即可');
+      showToast(parsed.canTryLAN ? '已粘贴连接码，可以直接连接桌面' : '已粘贴连接码，点「开通异地连接」即可');
     } else if (parsed.kind === 'direct') {
       showToast(parsed.pin ? '已识别地址与 PIN，点「连接桌面」即可' : '已粘贴地址，请输入 PIN 后连接');
     }
   });
   $('btnCmConnect')?.addEventListener('click', () => handleConnectSubmit('session'));
+  $('btnCmBind').addEventListener('click', () => handleConnectSubmit('session', true));
   $('btnCmFiles')?.addEventListener('click', () => handleConnectSubmit('files'));
   $('btnCmCopyCode')?.addEventListener('click', handleCopyShareCode);
   $('btnCmCopyLan')?.addEventListener('click', () => {
@@ -3470,11 +3575,19 @@ async function boot() {
 
   await loadPrefs();
   bindEvents();
-  await refreshState(false);
-  await syncUpdateStatusOnBoot();
-  await runDiscover();
+  await Promise.all([refreshState(false), runDiscover(), syncUpdateStatusOnBoot()]);
   setTimeout(() => checkForUpdates(true), 1800);
   setInterval(() => refreshState(false), 3000);
+  const refreshDevices = () => {
+    if (document.hidden || app.view !== 'device' || app.cmOpen || app.autoResumeState || app.pendingPairHint) return;
+    runDiscover(false, true);
+  };
+  setInterval(refreshDevices, 12000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) revealLocalPin(false);
+    else refreshDevices();
+  });
+  window.addEventListener('online', refreshDevices);
 }
 
 boot();
