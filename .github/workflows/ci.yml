@@ -89,30 +89,35 @@ jobs:
           name: AirPane-windows-amd64
           path: dist
 
-      - name: Check Existing Release Asset
-        id: check_release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $versioned = "AirPane-$tag.exe"
-          $existing = gh release view $tag --json assets --jq '.assets[].name' 2>$null
-          if ($LASTEXITCODE -eq 0 -and (($existing -contains $versioned) -or ($existing -contains "AirPane.exe"))) {
-            Write-Host "Release $tag already has release binaries uploaded; skipping overwrite to preserve SHA-256."
-            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $files = @(
+            "dist/AirPane-$tag.exe"
+            "dist/AirPane.exe"
+            "dist/AirPaneRelay-windows-amd64.exe"
+            "dist/AirPaneRelay-linux-amd64"
+          )
+          foreach ($file in $files) {
+            if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -le 0) { throw "Empty asset $file" }
           }
-
-      - name: Publish GitHub Release
-        if: steps.check_release.outputs.skip != 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-          files: |
-            dist/AirPane-v*.exe
-            dist/AirPane.exe
-            dist/AirPaneRelay-windows-amd64.exe
-            dist/AirPaneRelay-linux-amd64
+          $uri = "$env:GITHUB_API_URL/repos/$repo/releases/tags/$([uri]::EscapeDataString($tag))"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $release = Invoke-RestMethod -Uri $uri -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable httpStatus
+          if ($httpStatus -eq 404) {
+            $options = @("--verify-tag", "--generate-notes", "--title", "AirPane $tag")
+            if ($tag.Contains("-")) { $options += "--prerelease" }
+            gh release create $tag --repo $repo @options @files
+          } elseif ($httpStatus -eq 200) {
+            # Preserve published SHA-256 digests when retrying an interrupted upload.
+            $missing = @($files | Where-Object { $release.assets.name -notcontains [IO.Path]::GetFileName($_) })
+            if ($missing.Count -gt 0) {
+              gh release upload $tag --repo $repo @missing
+            }
+          } else {
+            throw "Could not check release $tag (HTTP $httpStatus)"
+          }
