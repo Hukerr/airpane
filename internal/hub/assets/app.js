@@ -10,6 +10,7 @@ const app = {
   probeInFlight: new Map(),
   pinDeviceId: '',
   pinHideTimer: null,
+  encoderBusy: false,
   pendingAction: null,
   dismissedLiveIds: new Set(),
   hostSnap: null,
@@ -483,7 +484,12 @@ function switchView(v, tab) {
 
 function renderSidebarDevices(force = false) {
   const list = $('deviceList');
-  const sig = JSON.stringify(app.mergedDevices.map((d) => {
+  const term = $('deviceSearch').value.trim().toLowerCase();
+  const devices = app.mergedDevices.filter((d) => !term ||
+    [d.alias, d.hostname, d.addr, ...(d.endpoints || []).map(ep => ep.addr)]
+      .some(value => String(value || '').toLowerCase().includes(term)));
+  $('sbDevCount').textContent = String(app.mergedDevices.length);
+  const sig = JSON.stringify(devices.map((d) => {
     const st = getDeviceState(d);
     return [
       d.id, d.alias, st.key, d.favorite, d.displayCount,
@@ -499,14 +505,12 @@ function renderSidebarDevices(force = false) {
   }
   app.lastSidebarSig = sig;
 
-  if ($('sbDevCount')) $('sbDevCount').textContent = String(app.mergedDevices.length);
-
-  if (!app.mergedDevices.length) {
-    list.innerHTML = `<div class="sb-empty">暂无设备</div>`;
+  if (!devices.length) {
+    list.innerHTML = `<div class="sb-empty">${term ? '没有匹配的电脑' : '暂无设备'}</div>`;
     return;
   }
 
-  list.innerHTML = app.mergedDevices.map((d) => {
+  list.innerHTML = devices.map((d) => {
     const active = app.view === 'device' && d.id === app.selectedId;
     const st = getDeviceState(d);
     const probe = st.probe;
@@ -602,8 +606,8 @@ function openDetailModal(dev) {
   }
   const epAddrs = (dev.endpoints || []).map((e) => e.addr).filter(Boolean);
   const rows = [
-    ['状态', st.key === 'controlling' ? '远控中' : (st.online ? '在线' : '离线'), false],
-    ['连接方式', st.online ? (route.remote ? '跨网直连' : '局域网直连') : '--', false],
+    ['状态', deviceLabels[st.key], false],
+    ['连接方式', st.online ? route.label : '--', false],
     ['当前地址', dev.addr || '--', true],
     ['延迟', (probe && st.online && typeof probe.rtt_ms === 'number') ? `${probe.rtt_ms} ms` : '--', true],
     ['硬件编码', backend, false],
@@ -647,6 +651,7 @@ function renderDeviceStage() {
 
   // Minimal Header: ● 在线  DESKTOP  ⋮
   $('devTitle').textContent = dev.alias;
+  $('deviceRoute').textContent = isOnline ? getRouteInfo(dev, probe).label : '';
   const pill = $('devStatusPill');
   if (pill) {
     const pillCls = (stateKey === 'warn' && meshRunning && isNAT) ? 'offline' : stateKey;
@@ -2471,6 +2476,7 @@ function renderHostViews() {
   $('sbBrandBox').title = `${h.hostname} · 点击复制本机地址`;
   if (app.pinHideTimer) $('localPinValue').textContent = h.pin || '未设置';
   $('btnLocalEncoder').classList.toggle('hidden', !!h.ffmpeg_path);
+  $('btnInstallEncoder').classList.toggle('hidden', !!h.ffmpeg_path);
   const inCount = (h.sessions || []).length;
   const dot = $('sbThisPCDot');
   if (dot) {
@@ -2530,7 +2536,7 @@ function renderHostViews() {
   hwParts.push(`${(h.displays || []).length} 块屏幕`);
   hwParts.push(`守护内存 ${(h.host_mem_mb || 0).toFixed(1)} MB`);
   $('tpHardwareLine').textContent = h.ffmpeg_path ? hwParts.join(' · ')
-    : '要让其他电脑看见本机桌面，请将 ffmpeg.exe 放在 AirPane.exe 旁边，然后点击「重新检测」。';
+    : '共享本机桌面需要 FFmpeg。可下载 Gyan Windows 版（约 113 MB），也可将 ffmpeg.exe 放在程序旁边后重新检测。';
 
   const inst = h.app_install || {};
   const fully = inst.installed_in_local_appdata && inst.has_desktop_shortcut && inst.has_start_menu_shortcut;
@@ -3072,8 +3078,40 @@ async function scanDevices(background) {
 }
 
 function bindEvents() {
+  $('deviceSearch').addEventListener('input', () => renderSidebarDevices(true));
+  $('deviceSearch').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    const first = $('deviceList').querySelector('.dev-item');
+    if (first) first.click();
+  });
   $('btnLocalPin').addEventListener('click', () => revealLocalPin(!app.pinHideTimer));
-  $('btnLocalEncoder').addEventListener('click', () => switchView('settings', 'about'));
+  $('btnLocalEncoder').addEventListener('click', () => {
+    switchView('settings', 'about');
+    $('btnInstallEncoder').scrollIntoView({ block: 'center' });
+  });
+  $('btnInstallEncoder').addEventListener('click', async () => {
+    if (app.encoderBusy) return;
+    app.encoderBusy = true;
+    const button = $('btnInstallEncoder');
+    button.disabled = $('btnRecheckEncoder').disabled = true;
+    button.textContent = '下载并校验中…';
+    try {
+      const result = await apiPost('/api/hub/host/install-encoder', {});
+      if (!result.ok) {
+        showToast(result.error || '下载失败，请重试');
+        return;
+      }
+      app.hostSnap = result.host;
+      renderHostViews();
+      showToast('本机桌面组件已就绪');
+    } catch (_) {
+      showToast('下载中断，请重试');
+    } finally {
+      app.encoderBusy = false;
+      button.disabled = $('btnRecheckEncoder').disabled = false;
+      button.textContent = '下载安装';
+    }
+  });
   $('btnRecheckEncoder').addEventListener('click', async () => {
     const button = $('btnRecheckEncoder');
     button.disabled = true;

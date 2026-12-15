@@ -38,6 +38,7 @@
           </div>
         </div>
 
+        <input type="search" class="device-search" id="deviceSearch" placeholder="搜索电脑或地址" aria-label="搜索电脑或地址" autocomplete="off" />
         <div id="deviceList" class="device-list">
           <div class="sb-empty">正在查找设备...</div>
         </div>
@@ -55,7 +56,7 @@
         <button id="btnLocalPin" class="local-pin" type="button" aria-pressed="false">
           <span>本机 PIN</span><strong id="localPinValue">点击查看</strong>
         </button>
-        <button id="btnLocalEncoder" type="button" class="link-btn local-encoder hidden">本机缺少桌面组件 · 查看</button>
+        <button id="btnLocalEncoder" type="button" class="link-btn local-encoder hidden">安装桌面组件</button>
         <button class="nav-item" id="navSettings" data-view="settings">
           <span class="nav-ic">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -127,6 +128,7 @@
                 <span id="devStatusText">离线</span>
               </span>
               <h1 id="devTitle">DESKTOP</h1>
+              <span class="route-label" id="deviceRoute"></span>
             </div>
 
             <div class="dev-head-actions">
@@ -281,8 +283,8 @@
             <div class="inset-group">
               <div class="set-row">
                 <div class="set-info">
-                  <div class="set-title">开机自动启动</div>
-                  <div class="set-desc">高权限静默常驻，远控管理员窗口不卡死，跨网免弹窗自动连回</div>
+                  <div class="set-title">登录 Windows 后自动启动</div>
+                  <div class="set-desc">通过计划任务以管理员权限在托盘常驻</div>
                 </div>
                 <label class="apple-switch"><input type="checkbox" id="swElevatedTask" /><span class="slider"></span></label>
               </div>
@@ -576,7 +578,10 @@
                   <div class="set-title">硬件与编码器</div>
                   <div class="set-desc" id="tpHardwareLine">检测中...</div>
                 </div>
-                <button id="btnRecheckEncoder" class="btn btn-secondary xs" type="button">重新检测</button>
+                <div class="set-ctrl">
+                  <button id="btnInstallEncoder" class="btn btn-primary xs hidden" type="button">下载安装</button>
+                  <button id="btnRecheckEncoder" class="btn btn-secondary xs" type="button">重新检测</button>
+                </div>
               </div>
               <div class="set-row">
                 <div class="set-info">
@@ -619,7 +624,7 @@
       <div id="cmPaneCode" class="cm-pane">
         <div class="cm-label">连另一台电脑</div>
         <div class="cm-input-row">
-          <input id="cmInput" class="cm-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴连接码、IP 地址，或 暗号@服务器IP" />
+          <input id="cmInput" class="cm-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴连接码或输入电脑地址" />
           <button id="btnCmPaste" type="button" class="btn btn-secondary sm">粘贴</button>
         </div>
         <div id="cmDetectHint" class="cm-detect-hint hidden"></div>
@@ -705,7 +710,7 @@
           </div>
         </div>
         <div id="cmElevNudge" class="cm-elev-nudge hidden">
-          <span>开启开机自启后，重启可免弹窗自动在线</span>
+          <span>登录 Windows 后自动连回</span>
           <button id="btnCmEnableElev" type="button" class="link-btn">一键开启</button>
         </div>
       </div>

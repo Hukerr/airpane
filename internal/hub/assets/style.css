@@ -286,6 +286,22 @@ html, body {
   padding: 6px 10px 12px;
   min-height: 0;
 }
+.device-search {
+  display: block;
+  width: calc(100% - 8px);
+  margin: 4px 4px 8px;
+  padding: 7px 10px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font: inherit;
+  font-size: 12px;
+}
+.device-search:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.device-search::placeholder, .route-label { color: var(--text-3); }
+.route-label { font-size: 12px; white-space: nowrap; }
+.device-search:placeholder-shown:not(:focus) { background: transparent; }
 .sb-scroll::-webkit-scrollbar, .stage::-webkit-scrollbar { width: 5px; }
 .sb-scroll::-webkit-scrollbar-thumb, .stage::-webkit-scrollbar-thumb {
   background: var(--border-strong);

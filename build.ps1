@@ -12,17 +12,16 @@ $version = $Matches[1]
 $versionedExe = "dist\AirPane-v$version.exe"
 
 New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-Remove-Item -Force -ErrorAction SilentlyContinue "dist\AirPane*.exe"
 
 Write-Host "[1/1] Building dist/AirPane.exe & $versionedExe (v$version) ..." -ForegroundColor Cyan
-go build -trimpath -ldflags="-H=windowsgui" -o "dist\AirPane.exe" .\cmd\airpane
+go build -trimpath -ldflags="-H=windowsgui" -o $versionedExe .\cmd\airpane
 if ($LASTEXITCODE -ne 0) {
     throw "go build failed with exit code $LASTEXITCODE"
 }
-if (-not (Test-Path "dist\AirPane.exe")) {
+if (-not (Test-Path -LiteralPath $versionedExe)) {
     throw "dist\AirPane.exe was not produced"
 }
-Copy-Item -Force "dist\AirPane.exe" $versionedExe
+Copy-Item -Force -LiteralPath $versionedExe -Destination "dist\AirPane.exe"
 
 Write-Host "`nBuild succeeded:" -ForegroundColor Green
 Get-ChildItem dist\AirPane*.exe | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}, LastWriteTime | Format-Table -AutoSize

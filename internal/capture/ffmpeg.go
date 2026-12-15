@@ -168,6 +168,7 @@ func FindFFmpeg() string {
 		return p
 	}
 	for _, cand := range []string{
+		managedEncoderPath(),
 		`C:\ffmpeg\bin\ffmpeg.exe`,
 		`C:\Program Files\ffmpeg\bin\ffmpeg.exe`,
 		`C:\Tools\ffmpeg\bin\ffmpeg.exe`,

@@ -2330,6 +2330,14 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true, "status": st})
 	})
 
+	mux.HandleFunc("/api/hub/host/install-encoder", func(w http.ResponseWriter, r *http.Request) {
+		if err := capture.InstallEncoder(r.Context()); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		capture.ReprobeCapabilities()
+		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(false)})
+	})
 	mux.HandleFunc("/api/hub/host/caps-reprobe", func(w http.ResponseWriter, r *http.Request) {
 		_ = capture.ReprobeCapabilities()
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(true)})
