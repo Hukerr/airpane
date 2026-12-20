@@ -3,7 +3,6 @@
 package host
 
 import (
-	"sync"
 	"time"
 )
 
@@ -18,8 +17,11 @@ import (
 //   - Per-frame budget is enforced against ACTUAL wall-clock elapsed time since the first
 //     packet of the frame (<= 6 ms and <= 40% of one frame interval), so OS timer overshoot
 //     or preemption can never push a frame past its latency budget.
+//
+// Once published on Session, rtpBurstPacer is owned by Session.writeMu. The constructor
+// initializes it before publication, and all subsequent Configure, Reset, ComputeWait and
+// Pace calls are serialized by that session lock, so the hot path needs no second mutex.
 type rtpBurstPacer struct {
-	mu           sync.Mutex
 	bitrateKbps  int
 	fps          int
 	curTS        uint32
@@ -49,8 +51,6 @@ func newRTPBurstPacer(bitrateKbps, fps int) *rtpBurstPacer {
 }
 
 func (p *rtpBurstPacer) Configure(bitrateKbps, fps int) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if bitrateKbps <= 0 {
 		bitrateKbps = 25000
 	}
@@ -65,14 +65,12 @@ func (p *rtpBurstPacer) Configure(bitrateKbps, fps int) {
 }
 
 func (p *rtpBurstPacer) Reset() {
-	p.mu.Lock()
 	p.hasTS = false
 	p.pktsInFrame = 0
 	p.pendingBytes = 0
-	p.mu.Unlock()
 }
 
-func (p *rtpBurstPacer) frameBudgetLocked() time.Duration {
+func (p *rtpBurstPacer) frameBudget() time.Duration {
 	frameCap := pacerMaxFrameWait
 	if p.fps > 0 {
 		budget := (time.Second / time.Duration(p.fps)) * 2 / 5 // <= 40% of one frame interval
@@ -93,9 +91,6 @@ func (p *rtpBurstPacer) ComputeWait(ts uint32, pktBytes int) time.Duration {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	if !p.hasTS || ts != p.curTS {
 		p.hasTS = true
@@ -133,7 +128,7 @@ func (p *rtpBurstPacer) ComputeWait(ts uint32, pktBytes int) time.Duration {
 	}
 
 	elapsed := max(0, nowFn().Sub(p.frameStart))
-	remaining := p.frameBudgetLocked() - elapsed
+	remaining := p.frameBudget() - elapsed
 	if remaining < pacerMinSleep {
 		return 0
 	}

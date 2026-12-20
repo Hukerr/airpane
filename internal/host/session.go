@@ -75,12 +75,20 @@ func (n *rtpNormalizer) Normalize(in *rtp.Packet) *rtp.Packet {
 // allocations. Safe whenever the caller owns p exclusively and downstream WriteRTP consumes
 // p synchronously (verified for pion/webrtc TrackLocalStaticRTP + NACK ResponderInterceptor).
 func (n *rtpNormalizer) NormalizeInPlace(p *rtp.Packet) {
-	now := time.Now()
-
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.normalizeInPlace(p)
+	n.mu.Unlock()
+}
 
+// NormalizeInPlaceOwned is the zero-lock video hot path. The caller must serialize
+// it with the normalizer's ResetStream and NormalizeReplayFrame operations.
+func (n *rtpNormalizer) NormalizeInPlaceOwned(p *rtp.Packet) {
+	n.normalizeInPlace(p)
+}
+
+func (n *rtpNormalizer) normalizeInPlace(p *rtp.Packet) {
 	if !n.started {
+		now := time.Now()
 		n.started = true
 		n.outSeq = 1000
 		n.outBaseTS = p.Timestamp
@@ -99,6 +107,7 @@ func (n *rtpNormalizer) NormalizeInPlace(p *rtp.Packet) {
 	maxStep := n.clockRate * 30        // cap long-pause timestamp step to 30s
 
 	if !n.srcHasStream || p.SSRC != n.srcSSRC {
+		now := time.Now()
 		elapsed := uint32(max(0, now.Sub(n.lastEmitAt).Seconds()) * float64(n.clockRate))
 		if elapsed < minStep {
 			elapsed = minStep
@@ -120,15 +129,16 @@ func (n *rtpNormalizer) NormalizeInPlace(p *rtp.Packet) {
 	}
 
 	if p.Timestamp == n.prevSrcTS {
-		// Same video frame / same audio timestamp: preserve exact unified frame timestamp
+		// All packets in one frame share the timestamp. The first packet already recorded
+		// the wall clock sample, so avoid another time.Now() for every RTP fragment.
 		n.outSeq++
 		p.SequenceNumber = n.outSeq
 		p.Timestamp = n.curFrameOutTS
-		n.lastEmitAt = now
 		return
 	}
 
 	// New frame from the same upstream FFmpeg process
+	now := time.Now()
 	relTS := p.Timestamp - n.srcBaseTS
 	outTS := n.outBaseTS + relTS
 	if int32(outTS-n.lastOutTS) <= 0 {
@@ -194,22 +204,22 @@ type SessionSnapshot struct {
 
 // Session manages a single WebRTC peer connection (one client window) on the host.
 type Session struct {
-	peerID string
+	peerID      string
 	ID          string
 	RemoteAddr  string
 	ConnectedAt time.Time
 
-	server             *Server
-	pc                 *webrtc.PeerConnection
-	videoTrk           *webrtc.TrackLocalStaticRTP
-	audioTrk           *webrtc.TrackLocalStaticRTP
-	videoNorm          *rtpNormalizer
-	audioNorm          *rtpNormalizer
-	videoPacer         *rtpBurstPacer
-	releaseHiResTimer  func()
-	playoutDelayExtID  uint8
-	playoutDelayExts   []rtp.Extension // pre-built immutable 1-element slice for 0-alloc RTP hot path
-	injector           *winapi.InputInjector
+	server            *Server
+	pc                *webrtc.PeerConnection
+	videoTrk          *webrtc.TrackLocalStaticRTP
+	audioTrk          *webrtc.TrackLocalStaticRTP
+	videoNorm         *rtpNormalizer
+	audioNorm         *rtpNormalizer
+	videoPacer        *rtpBurstPacer
+	releaseHiResTimer func()
+	playoutDelayExtID uint8
+	playoutDelayExts  []rtp.Extension // pre-built immutable 1-element slice for 0-alloc RTP hot path
+	injector          *winapi.InputInjector
 
 	mu                 sync.Mutex
 	videoMu            sync.Mutex
@@ -501,22 +511,22 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &Session{
-		ID:          uuid.NewString()[:8],
-		RemoteAddr:  remoteAddr,
-		ConnectedAt: time.Now(),
-		server:      srv,
-		pc:          pc,
-		videoTrk:    videoTrack,
-		audioTrk:    audioTrack,
+		ID:                uuid.NewString()[:8],
+		RemoteAddr:        remoteAddr,
+		ConnectedAt:       time.Now(),
+		server:            srv,
+		pc:                pc,
+		videoTrk:          videoTrack,
+		audioTrk:          audioTrack,
 		videoNorm:         newRTPNormalizer(90000),
 		audioNorm:         newRTPNormalizer(48000),
 		videoPacer:        newRTPBurstPacer(cfg.BitrateKbps, cfg.FPS),
 		releaseHiResTimer: winapi.AcquireHighResTimer(),
 		injector:          winapi.NewInputInjector(),
-		ctx:         ctx,
-		cancel:      cancel,
-		cfg:         cfg,
-		display:     selected,
+		ctx:               ctx,
+		cancel:            cancel,
+		cfg:               cfg,
+		display:           selected,
 		status: protocol.StreamStatus{
 			DisplayID:   selected.ID,
 			Width:       selected.Width,
@@ -705,10 +715,10 @@ func (s *Session) replayInitialFrame(expectedGen uint64) {
 }
 
 // handleKeyframeRequest responds to RTCP PLI / FIR from the client browser:
-// - If desktop is still static on initial frame #1, replays the cached IDR instantaneously (0ms!).
-// - In Office mode (dup_frames=0, 5s GOP) where a static screen will never emit another natural IDR,
-//   or if Game mode has stalled >1.5s, rate-limited restarts the pipeline to force a fresh live IDR.
-// - During smooth live Game mode (1s natural GOP), avoids interrupting 60/120fps gameplay pacing.
+//   - If desktop is still static on initial frame #1, replays the cached IDR instantaneously (0ms!).
+//   - In Office mode (dup_frames=0, 5s GOP) where a static screen will never emit another natural IDR,
+//     or if Game mode has stalled >1.5s, rate-limited restarts the pipeline to force a fresh live IDR.
+//   - During smooth live Game mode (1s natural GOP), avoids interrupting 60/120fps gameplay pacing.
 func (s *Session) handleKeyframeRequest() {
 	s.mu.Lock()
 	if s.closed || s.paused || s.videoPipe == nil {
@@ -848,7 +858,7 @@ func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.Str
 		}
 		s.mu.Unlock()
 
-		s.videoNorm.NormalizeInPlace(pkt)
+		s.videoNorm.NormalizeInPlaceOwned(pkt)
 		s.writeVideoRTP(pkt)
 
 		if scheduleStaticReplay {

@@ -721,7 +721,7 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 	firstPacketDeadline := time.Now().Add(4 * time.Second)
 	buf := make([]byte, 2048)
 	var pkt rtp.Packet
-	nextDeadlineRefresh := time.Time{}
+	_ = udpConn.SetReadDeadline(time.Now().Add(280 * time.Millisecond))
 
 	for {
 		select {
@@ -730,12 +730,6 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 		case <-runCtx.Done():
 			goto doneRead
 		default:
-		}
-		// Refresh read deadline at most every ~100ms (instead of every single RTP packet) to cut
-		// netpoller timer-heap churn from ~5,000/s down to ~10/s while keeping reads bounded.
-		if now := time.Now(); now.After(nextDeadlineRefresh) {
-			_ = udpConn.SetReadDeadline(now.Add(280 * time.Millisecond))
-			nextDeadlineRefresh = now.Add(100 * time.Millisecond)
 		}
 		n, err := udpConn.Read(buf)
 		if err != nil {
@@ -746,12 +740,13 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 				goto doneRead
 			default:
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					// A hung encoder can stay alive without delivering a single
-					// packet. Static office desktops may idle after the first one.
+					// A hung encoder can stay alive without delivering a single RTP packet.
+					// Refresh the deadline only after an actual timeout, instead of touching
+					// the netpoller timer heap for every packet in a live stream.
 					if !emittedFirst && time.Now().After(firstPacketDeadline) {
 						goto doneRead
 					}
-					nextDeadlineRefresh = time.Time{}
+					_ = udpConn.SetReadDeadline(time.Now().Add(280 * time.Millisecond))
 					continue
 				}
 				goto doneRead
@@ -764,6 +759,10 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 		}
 		if !emittedFirst {
 			emittedFirst = true
+			// Once the encoder has produced a packet, let the read block indefinitely.
+			// Process exit and context cancellation still wake it through procDone and
+			// the teardown watcher, while the pre-first-packet watchdog stays bounded.
+			_ = udpConn.SetReadDeadline(time.Time{})
 			if p.OnState != nil {
 				p.OnState(cand.label, "")
 			}

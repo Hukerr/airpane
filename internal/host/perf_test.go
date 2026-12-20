@@ -199,6 +199,19 @@ func BenchmarkRTPNormalizerInPlace(b *testing.B) {
 	}
 }
 
+func BenchmarkRTPNormalizerInPlaceOwned(b *testing.B) {
+	norm := newRTPNormalizer(90000)
+	pkt := &rtp.Packet{
+		Header:  rtp.Header{Version: 2, PayloadType: 98, SSRC: 1, Timestamp: 9000},
+		Payload: make([]byte, 1200),
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		pkt.Timestamp = uint32(9000 + (i/8)*1500)
+		norm.NormalizeInPlaceOwned(pkt)
+	}
+}
+
 func BenchmarkRTPNormalizerClone(b *testing.B) {
 	norm := newRTPNormalizer(90000)
 	pkt := &rtp.Packet{
@@ -209,6 +222,14 @@ func BenchmarkRTPNormalizerClone(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		pkt.Timestamp = uint32(9000 + (i/8)*1500)
 		_ = norm.Normalize(pkt)
+	}
+}
+
+func BenchmarkRTPBurstPacerPacket(b *testing.B) {
+	p := newRTPBurstPacer(25000, 60)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		p.Pace(uint32(i/8), 1200)
 	}
 }
 
