@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -189,12 +190,24 @@ func writeClipboardText(text string, sessionOnly bool) error {
 
 // EncodeImageToDIB converts a Go image.Image into a standard Windows bottom-up 32bpp BGRA CF_DIB buffer.
 func EncodeImageToDIB(img image.Image) []byte {
+	out := make([]byte, dibSize(img))
+	encodeDIB(out, img)
+	return out
+}
+
+func dibSize(img image.Image) int {
 	b := img.Bounds()
-	w := b.Dx()
-	h := b.Dy()
+	return 40 + b.Dx()*b.Dy()*4
+}
+
+// The clipboard owns its HGLOBAL after SetClipboardData. Fill that buffer
+// directly, without keeping a second full DIB on the Go heap.
+func encodeDIB(out []byte, img image.Image) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
 	const headerSize = 40
 	pixelBytes := w * h * 4
-	out := make([]byte, headerSize+pixelBytes)
+	clear(out[:headerSize])
 
 	binary.LittleEndian.PutUint32(out[0:4], headerSize)
 	binary.LittleEndian.PutUint32(out[4:8], uint32(int32(w)))
@@ -204,24 +217,45 @@ func EncodeImageToDIB(img image.Image) []byte {
 	binary.LittleEndian.PutUint32(out[16:20], biRGB)           // uncompressed
 	binary.LittleEndian.PutUint32(out[20:24], uint32(pixelBytes))
 
-	off := headerSize
-	for y := h - 1; y >= 0; y-- {
-		sy := b.Min.Y + y
-		for x := 0; x < w; x++ {
-			r, g, bl, a := img.At(b.Min.X+x, sy).RGBA()
-			out[off+0] = uint8(bl >> 8)
-			out[off+1] = uint8(g >> 8)
-			out[off+2] = uint8(r >> 8)
-			out[off+3] = uint8(a >> 8)
-			off += 4
+	for y := 0; y < h; y++ {
+		off := headerSize + (h-1-y)*w*4
+		row := out[off : off+w*4]
+		switch src := img.(type) {
+		case *image.RGBA:
+			encodeBGRARow(row, src.Pix[y*src.Stride:y*src.Stride+w*4], false)
+		case *image.NRGBA:
+			encodeBGRARow(row, src.Pix[y*src.Stride:y*src.Stride+w*4], true)
+		default:
+			for x := 0; x < w; x++ {
+				r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				i := x * 4
+				row[i], row[i+1], row[i+2], row[i+3] = byte(bl>>8), byte(g>>8), byte(r>>8), byte(a>>8)
+			}
 		}
 	}
-	return out
+}
+
+func encodeBGRARow(dst, src []byte, straightAlpha bool) {
+	for i := 0; i+4 <= len(src); i += 4 {
+		r, g, b, a := src[i], src[i+1], src[i+2], src[i+3]
+		if straightAlpha && a != 255 {
+			// Preserve the exact premultiplication and rounding of Image.At().RGBA().
+			rr, gg, bb, _ := (color.NRGBA{R: r, G: g, B: b, A: a}).RGBA()
+			r, g, b = byte(rr>>8), byte(gg>>8), byte(bb>>8)
+		}
+		dst[i], dst[i+1], dst[i+2], dst[i+3] = b, g, r, a
+	}
 }
 
 // DecodeDIBToImage parses a Windows CF_DIB buffer (24bpp or 32bpp, BI_RGB or BI_BITFIELDS,
 // bottom-up or top-down, BITMAPINFOHEADER/V4/V5) into an *image.NRGBA.
 func DecodeDIBToImage(dib []byte) (*image.NRGBA, error) {
+	return decodeDIB(dib, false)
+}
+
+// The clipboard watcher owns a private copy of the DIB. Reuse its pixel
+// storage for a normal 32-bit screenshot after releasing the clipboard.
+func decodeDIB(dib []byte, owned bool) (*image.NRGBA, error) {
 	if len(dib) < 40 {
 		return nil, errors.New("dib too short")
 	}
@@ -294,6 +328,24 @@ func DecodeDIBToImage(dib []byte) (*image.NRGBA, error) {
 	rShift, gShift, bShift := maskShift(rMask), maskShift(gMask), maskShift(bMask)
 	isDefaultBGRA := rMask == 0x00FF0000 && gMask == 0x0000FF00 && bMask == 0x000000FF
 
+	if owned && bpp == 32 && isDefaultBGRA {
+		pix := dib[pixelOff : pixelOff+stride*h : pixelOff+stride*h]
+		if !topDown {
+			// Swap complete rows before converting BGRA to RGBA. A single
+			// scanline is enough even for odd heights or a one-row DIB.
+			tmp := make([]byte, stride)
+			for y := 0; y < h/2; y++ {
+				lo, hi := pix[y*stride:(y+1)*stride], pix[(h-y-1)*stride:(h-y)*stride]
+				copy(tmp, lo)
+				copy(lo, hi)
+				copy(hi, tmp)
+			}
+		}
+		for i := 0; i < len(pix); i += 4 {
+			pix[i], pix[i+2], pix[i+3] = pix[i+2], pix[i], 255
+		}
+		return &image.NRGBA{Pix: pix, Stride: stride, Rect: image.Rect(0, 0, w, h)}, nil
+	}
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
 	for row := 0; row < h; row++ {
 		dstY := row
@@ -303,9 +355,10 @@ func DecodeDIBToImage(dib []byte) (*image.NRGBA, error) {
 		rowStart := pixelOff + row*stride
 		if bpp == 32 {
 			if isDefaultBGRA {
-				for x := 0; x < w; x++ {
-					p := rowStart + x*4
-					img.SetNRGBA(x, dstY, color.NRGBA{R: dib[p+2], G: dib[p+1], B: dib[p+0], A: 255})
+				dst := img.Pix[dstY*img.Stride : dstY*img.Stride+w*4]
+				src := dib[rowStart : rowStart+w*4]
+				for i := 0; i < len(src); i += 4 {
+					dst[i], dst[i+1], dst[i+2], dst[i+3] = src[i+2], src[i+1], src[i], 255
 				}
 			} else {
 				for x := 0; x < w; x++ {
@@ -336,33 +389,54 @@ func hashImagePixels(img image.Image) [32]byte {
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(b.Dx()))
 	binary.LittleEndian.PutUint32(hdr[4:8], uint32(b.Dy()))
 	_, _ = h.Write(hdr[:])
-	if nrgba, ok := img.(*image.NRGBA); ok {
-		w, ht := b.Dx(), b.Dy()
-		row := make([]byte, w*4)
-		for y := 0; y < ht; y++ {
-			srcRow := nrgba.Pix[y*nrgba.Stride : y*nrgba.Stride+w*4]
-			for x := 0; x < w*4; x += 4 {
-				row[x+0] = srcRow[x+0]
-				row[x+1] = srcRow[x+1]
-				row[x+2] = srcRow[x+2]
-				row[x+3] = 255 // match DecodeDIBToImage alpha normalization so transparent PNGs never echo-loop
+	var pix []byte
+	var stride int
+	straightAlpha := false
+	switch src := img.(type) {
+	case *image.NRGBA:
+		pix, stride = src.Pix, src.Stride
+		straightAlpha = true
+	case *image.RGBA:
+		pix, stride = src.Pix, src.Stride
+	}
+	// Hash raw rows for opaque screenshots. A single scratch row handles
+	// transparency, non-zero bounds, padded strides and uncommon image types.
+	width := b.Dx() * 4
+	var scratch []byte
+	for y := 0; y < b.Dy(); y++ {
+		var row []byte
+		if pix != nil {
+			row = pix[y*stride : y*stride+width]
+			for i := 3; i < width; i += 4 {
+				if row[i] == 255 {
+					continue
+				}
+				if scratch == nil {
+					scratch = make([]byte, width)
+				}
+				copy(scratch, row)
+				for j := i; j < width; j += 4 {
+					if straightAlpha && row[j] != 255 {
+						r, g, bl, _ := (color.NRGBA{R: row[j-3], G: row[j-2], B: row[j-1], A: row[j]}).RGBA()
+						scratch[j-3], scratch[j-2], scratch[j-1] = byte(r>>8), byte(g>>8), byte(bl>>8)
+					}
+					scratch[j] = 255
+				}
+				row = scratch
+				break
 			}
-			_, _ = h.Write(row)
-		}
-	} else {
-		row := make([]byte, b.Dx()*4)
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			off := 0
-			for x := b.Min.X; x < b.Max.X; x++ {
-				r, g, bl, _ := img.At(x, y).RGBA()
-				row[off+0] = uint8(r >> 8)
-				row[off+1] = uint8(g >> 8)
-				row[off+2] = uint8(bl >> 8)
-				row[off+3] = 255
-				off += 4
+		} else {
+			if scratch == nil {
+				scratch = make([]byte, width)
 			}
-			_, _ = h.Write(row)
+			for x := 0; x < b.Dx(); x++ {
+				r, g, bl, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+				i := x * 4
+				scratch[i], scratch[i+1], scratch[i+2], scratch[i+3] = byte(r>>8), byte(g>>8), byte(bl>>8), 255
+			}
+			row = scratch
 		}
+		_, _ = h.Write(row)
 	}
 	var sum [32]byte
 	h.Sum(sum[:0])
@@ -398,9 +472,21 @@ func copyClipboardDIBBytes() []byte {
 	return dibCopy
 }
 
-// readClipboardImageDecoded copies CF_DIB on a locked OS thread and immediately releases the global
-// Windows clipboard (< 0.5ms lock!) before running CPU decoding and PNG compression.
-func readClipboardImageDecoded() ([]byte, [32]byte, bool) {
+// Limit the output while encoding. Large incompressible screenshots
+// can exceed the transport budget well before the last scanline.
+const MaxClipboardPNG = 16 << 20
+
+type boundedPNG struct{ bytes.Buffer }
+
+func (b *boundedPNG) Write(data []byte) (int, error) {
+	if len(data) > MaxClipboardPNG-b.Len() {
+		return 0, errors.New("剪贴板图片过大")
+	}
+	return b.Buffer.Write(data)
+}
+
+// Release the global clipboard before decoding and compressing the copy.
+func readClipboardImageDecoded(previous [32]byte) ([]byte, [32]byte, bool) {
 	avail, _, _ := procIsClipboardFormatAvailable.Call(cfDIB)
 	if avail == 0 {
 		return nil, [32]byte{}, false
@@ -409,12 +495,15 @@ func readClipboardImageDecoded() ([]byte, [32]byte, bool) {
 	if len(dibCopy) == 0 {
 		return nil, [32]byte{}, false
 	}
-	img, err := DecodeDIBToImage(dibCopy)
+	img, err := decodeDIB(dibCopy, true)
 	if err != nil {
 		return nil, [32]byte{}, false
 	}
 	pixelHash := hashImagePixels(img)
-	var out bytes.Buffer
+	if pixelHash == previous {
+		return nil, pixelHash, false
+	}
+	var out boundedPNG
 	enc := png.Encoder{CompressionLevel: png.BestSpeed} // fast compression on LAN!
 	if err := enc.Encode(&out, img); err != nil {
 		return nil, [32]byte{}, false
@@ -424,13 +513,31 @@ func readClipboardImageDecoded() ([]byte, [32]byte, bool) {
 
 // ReadClipboardImagePNG reads a screenshot/image from the Windows clipboard and encodes it as PNG.
 func ReadClipboardImagePNG() ([]byte, bool) {
-	data, _, ok := readClipboardImageDecoded()
+	data, _, ok := readClipboardImageDecoded([32]byte{})
 	return data, ok
+}
+
+// Check dimensions before allocating pixel storage. Replay only the PNG
+// header to the decoder, leaving compressed image data in the source stream.
+func decodeClipboardPNG(src io.Reader) (image.Image, error) {
+	var prefix bytes.Buffer
+	cfg, err := png.DecodeConfig(io.TeeReader(io.LimitReader(src, 1<<20), &prefix))
+	if err != nil {
+		return nil, err
+	}
+	bytesPerPixel := 4
+	if cfg.ColorModel == color.RGBA64Model || cfg.ColorModel == color.NRGBA64Model {
+		bytesPerPixel = 8
+	}
+	if cfg.Width > 8192 || cfg.Height > 8192 || cfg.Width*cfg.Height > (64<<20)/bytesPerPixel {
+		return nil, errors.New("剪贴板图片尺寸超出限制")
+	}
+	return png.Decode(io.MultiReader(&prefix, src))
 }
 
 // WriteClipboardImagePNG decodes a PNG byte slice and writes it as CF_DIB onto the Windows clipboard.
 func WriteClipboardImagePNG(pngBytes []byte) error {
-	img, err := png.Decode(bytes.NewReader(pngBytes))
+	img, err := decodeClipboardPNG(bytes.NewReader(pngBytes))
 	if err != nil {
 		return err
 	}
@@ -438,9 +545,8 @@ func WriteClipboardImagePNG(pngBytes []byte) error {
 }
 
 func writeDecodedImageToClipboard(img image.Image) error {
-	dib := EncodeImageToDIB(img)
-
-	hMem, _, err := procGlobalAlloc.Call(gmemMoveable, uintptr(len(dib)))
+	size := dibSize(img)
+	hMem, _, err := procGlobalAlloc.Call(gmemMoveable, uintptr(size))
 	if hMem == 0 {
 		return err
 	}
@@ -449,7 +555,7 @@ func writeDecodedImageToClipboard(img image.Image) error {
 		procGlobalFree.Call(hMem)
 		return err
 	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(dib)), dib)
+	encodeDIB(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), size), img)
 	procGlobalUnlock.Call(hMem)
 
 	runtime.LockOSThread()
@@ -474,6 +580,7 @@ func writeDecodedImageToClipboard(img image.Image) error {
 // suppressing echoes when ApplyRemoteText / ApplyRemoteImage is called.
 type ClipboardSync struct {
 	writeMu      sync.Mutex
+	imageMu      sync.Mutex // at most one full-resolution decode per window, independent of text input
 	applying     atomic.Bool
 	mu           sync.Mutex
 	lastTextHash [32]byte
@@ -530,8 +637,10 @@ func (c *ClipboardSync) applyText(text string, sessionOnly bool) error {
 	return nil
 }
 
-func (c *ClipboardSync) ApplyRemoteImage(pngBytes []byte) error {
-	img, err := png.Decode(bytes.NewReader(pngBytes))
+func (c *ClipboardSync) ApplyRemoteImage(src io.Reader) error {
+	c.imageMu.Lock()
+	defer c.imageMu.Unlock()
+	img, err := decodeClipboardPNG(src)
 	if err != nil {
 		return err
 	}
@@ -616,7 +725,10 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 
 			// Check image screenshot (CF_DIB)
 			if onImage != nil {
-				if pngData, pixelHash, ok := readClipboardImageDecoded(); ok && len(pngData) > 0 && len(pngData) <= 16*1024*1024 && clipboardUnchanged(uint32(seq)) {
+				c.mu.Lock()
+				previous := c.lastImgHash
+				c.mu.Unlock()
+				if pngData, pixelHash, ok := readClipboardImageDecoded(previous); ok && len(pngData) > 0 && len(pngData) <= MaxClipboardPNG && clipboardUnchanged(uint32(seq)) {
 					c.mu.Lock()
 					dup := pixelHash == c.lastImgHash
 					if !dup {

@@ -5,6 +5,7 @@ package host
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -16,7 +17,7 @@ type testClipboard struct{ writes chan string }
 
 func (*testClipboard) Watch(context.Context, func() bool, func(string), func([]byte)) {}
 func (*testClipboard) ApplyRemote(string) error                                       { return errors.New("unexpected legacy write") }
-func (*testClipboard) ApplyRemoteImage([]byte) error                                  { return errors.New("unexpected image") }
+func (*testClipboard) ApplyRemoteImage(io.Reader) error                               { return errors.New("unexpected image") }
 func (c *testClipboard) CopyForSession(text string) error {
 	select {
 	case c.writes <- text:

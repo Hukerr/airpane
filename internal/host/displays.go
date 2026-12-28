@@ -29,6 +29,22 @@ func resolveDisplay(displays []protocol.DisplayInfo, old protocol.DisplayInfo) p
 	return selected
 }
 
+// A minimized viewer can still be receiving audio. Only a running
+// video pipeline needs periodic DXGI enumeration and display updates.
+func (s *Server) hasActiveVideo() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, session := range s.sessions {
+		session.mu.Lock()
+		active := !session.closed && !session.paused && session.videoPipe != nil
+		session.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) watchDisplays(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -40,7 +56,7 @@ func (s *Server) watchDisplays(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		if !s.hasActiveSessions() {
+		if !s.hasActiveVideo() {
 			previous = nil
 			continue
 		}

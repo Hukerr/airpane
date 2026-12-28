@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
-	"path/filepath"
 
 	webview2 "github.com/jchv/go-webview2"
 
@@ -23,12 +21,8 @@ import (
 var hubAssets embed.FS
 
 // RunHubWindow opens the LAN device dashboard.
-// Closing the window exits this process completely so 100% of WebView2 RAM is returned to Windows.
+// Closing this window releases only its view. Other windows can keep using the runtime.
 func RunHubWindow(daemonAPIBase, hubToken string) error {
-	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--no-proxy-server --disable-background-networking --disable-sync --disable-extensions --disable-component-update "+
-			"--no-first-run --no-default-browser-check --disable-features=Translate,OptimizationHints,MediaRouter")
-
 	targetURL, err := url.Parse(daemonAPIBase)
 	if err != nil {
 		return err
@@ -74,7 +68,8 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
-	dataPath := filepath.Join(os.TempDir(), "AirPane", "wv2-hub")
+	dataPath, cleanupWebView := winapi.ConfigureWebView()
+	defer cleanupWebView()
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
 		AutoFocus: true,
@@ -93,6 +88,10 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 
 	hwnd := uintptr(w.Window())
 	winapi.SetWindowAppIcon(hwnd)
+	_ = w.Bind("hubIsMinimized", func() bool { return winapi.IsMinimized(hwnd) })
+	winapi.ObserveMinimized(hwnd, func(minimized bool) {
+		w.Dispatch(func() { w.Eval(fmt.Sprintf("window.__onMinimized?.(%t)", minimized)) })
+	})
 	winapi.SetWindowDarkTitleBar(hwnd, true)
 
 	defW, defH, minW, minH, maxW, maxH := winapi.ComputeWindowBounds(hwnd, 1100, 740, 800, 540, 1440, 960)

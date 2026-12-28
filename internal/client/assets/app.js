@@ -128,8 +128,13 @@ const state = {
   lastFps: 0,
   lastMbps: 0,
   lastLossPct: 0,
+  minimized: false,
+  videoStream: null,
+  screenshotToken: '',
+  capturing: false,
   videoPaused: false,
   pauseTimer: null,
+  frameResumeDeadline: 0,
   manualDisconnect: false,
   reconnectTimer: null,
   reconnectAttempt: 0,
@@ -1164,11 +1169,8 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
   state.clipboardAck = null;
   clearStreamPatch();
   clearPendingInput();
-  clearInterval(state.pingTimer);
-  clearInterval(state.statsTimer);
   $('stageNotice').textContent = '';
   $('stageNotice').classList.add('hidden');
-  state.videoPaused = false;
 
   if (!isReconnect) {
     state.manualDisconnect = false;
@@ -1222,10 +1224,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
   $('btnConnect').textContent = isReconnect ? '重连中...' : '正在建立直连...';
 
   try {
-    if (state.pc) {
-      try { state.pc.close(); } catch (_) {}
-      state.pc = null;
-    }
+    releasePeer();
     if (state.standalone && !isReconnect) {
       const res = await fetch('/api/direct', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1336,6 +1335,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     };
     ctrlDC.onopen = () => {
       if (myGen !== state.connGen || pc !== state.pc) return;
+      syncSessionVisibility();
       if (state.wantPrivacyOnConnect && !state.viewOnly) {
         state.wantPrivacyOnConnect = false;
         sendCtrl({ t: 'privacy_screen', priv: true });
@@ -1345,7 +1345,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
       state.inflightPingAt = 0;
       let pingTick = 0;
       const sendPing = () => {
-        if (document.hidden) return;
+        if (sessionHidden()) return;
         pingTick++;
         const nowWall = Date.now();
         if (state.inflightPingAt && state.fastPingSupported) {
@@ -1382,6 +1382,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
 
     // Separate video & audio streams completely eliminate Chromium A/V lip-sync delay!
     const videoStream = new MediaStream();
+    state.videoStream = videoStream;
     const audioStream = new MediaStream();
     const videoEl = $('remoteVideo');
     const audioEl = $('remoteAudio');
@@ -1415,7 +1416,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
           const initVideoMs = state.profile === 'remote' ? 10 : 0;
           applyReceiverJitterTarget(ev.receiver, initVideoMs, 'video');
         }
-        videoEl.play().catch(() => {});
+        if (!state.videoPaused) videoEl.play().catch(() => {});
       } else if (ev.track.kind === 'audio') {
         audioStream.addTrack(ev.track);
         if (ev.receiver) {
@@ -1437,10 +1438,16 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
         markReady();
         if (state.phase !== 'connected') {
           if (!isReconnect && !state.hostLocked) showConnOverlay('connecting', `正在连接 ${targetLabel}`, '正在等待对方的桌面画面…');
+          state.frameResumeDeadline = 0;
           const checkFrame = () => {
             if (myGen !== state.connGen || pc !== state.pc || state.phase === 'connected') return;
-            if (state.hostLocked || document.hidden) {
+            if (state.hostLocked || sessionHidden()) {
               state.iceWatchdogTimer = setTimeout(checkFrame, 12000);
+              return;
+            }
+            const remaining = state.frameResumeDeadline - Date.now();
+            if (remaining > 0) {
+              state.iceWatchdogTimer = setTimeout(checkFrame, remaining);
               return;
             }
             const warning = $('stageNotice').classList.contains('hidden') ? '' : $('stageNotice').textContent;
@@ -1592,8 +1599,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
             '握手成功，但未能建立视频连接。请在对方的 AirPane 中打开「软件设置 → 常规 → 检查网络」，并确认 Wi-Fi 允许设备互访。'
           );
         } else if (!state.manualDisconnect) {
-          try { pc.close(); } catch (_) {}
-          if (state.pc === pc) state.pc = null;
+          releasePeer();
           scheduleReconnect();
         }
       }, 10000);
@@ -1617,6 +1623,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
   } catch (e) {
     if (myGen !== state.connGen) return;
     if (isReconnect && !state.manualDisconnect && !e?.needPin && !e?.revoked) {
+      releasePeer();
       scheduleReconnect();
       return;
     }
@@ -1667,6 +1674,38 @@ function scheduleReconnect() {
   }, delayMs);
 }
 
+// Release the old tracks and their JS closures before any reconnect can
+// create another decoder. Never stop a track on a temporary minimize.
+function releasePeer() {
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
+  clearInterval(state.pingTimer);
+  clearInterval(state.statsTimer);
+  clearTimeout(state.pauseTimer);
+  state.pauseTimer = null;
+  const pc = state.pc;
+  state.pc = null;
+  for (const dc of [state.fastDC, state.ctrlDC]) {
+    if (dc) dc.onopen = dc.onmessage = dc.onclose = null;
+  }
+  state.fastDC = state.ctrlDC = null;
+  state.videoReceiver = state.audioReceiver = null;
+  state.videoPaused = false;
+  const video = $('remoteVideo');
+  video.onloadeddata = video.onplaying = video.onresize = null;
+  for (const el of [video, $('remoteAudio')]) {
+    const stream = el === video ? state.videoStream : el.srcObject;
+    el.pause?.();
+    el.srcObject = null;
+    for (const track of stream?.getTracks?.() || []) track.stop();
+  }
+  state.videoStream = null;
+  if (pc) {
+    pc.ontrack = pc.onconnectionstatechange = pc.onicegatheringstatechange = null;
+    try { pc.close(); } catch (_) {}
+  }
+}
+
 function disconnect(showLauncher = true) {
   closeVoice();
   clearStreamPatch();
@@ -1683,10 +1722,7 @@ function disconnect(showLauncher = true) {
   state.reconnectTimer = null;
   clearTimeout(state.iceWatchdogTimer);
   state.iceWatchdogTimer = null;
-  clearTimeout(state.pauseTimer);
   clearTimeout(state.hudHideTimer);
-  clearInterval(state.pingTimer);
-  clearInterval(state.statsTimer);
   state.inflightPingAt = 0;
   state.abrHighStreak = 0;
   state.abrMildStreak = 0;
@@ -1699,8 +1735,6 @@ function disconnect(showLauncher = true) {
   state.abrActive = false;
   state.abrCeilingKbps = 0;
   state.abrLastStepUpAt = 0;
-  state.videoReceiver = null;
-  state.audioReceiver = null;
   state.curVideoJbMs = -1;
   state.curAudioJbMs = -1;
   state.fastPingSupported = false;
@@ -1714,7 +1748,6 @@ function disconnect(showLauncher = true) {
   state.lastFps = 0;
   state.lastMbps = 0;
   state.lastLossPct = 0;
-  state.videoPaused = false;
   updateSignalIndicator(false);
   if ($('tbDuration')) $('tbDuration').textContent = '00:00:00';
   if ($('tbRtt')) $('tbRtt').textContent = '-- ms';
@@ -1725,14 +1758,7 @@ function disconnect(showLauncher = true) {
   if (window.clientSetHookEnabled) window.clientSetHookEnabled(false);
   if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
   sendCtrl({ t: 'release_all_keys' });
-  if (state.pc) {
-    try { state.pc.close(); } catch (_) {}
-    state.pc = null;
-  }
-  state.fastDC = null;
-  state.ctrlDC = null;
-  $('remoteVideo').srcObject = null;
-  $('remoteAudio').srcObject = null;
+  releasePeer();
   $('reconnectBanner').classList.add('hidden');
   closePopovers();
   if (showLauncher) {
@@ -1743,30 +1769,62 @@ function disconnect(showLauncher = true) {
   }
 }
 
-// Auto-sleep host encoder when client window is minimized -> 0% GPU/Wi-Fi!
-document.addEventListener('visibilitychange', () => {
-  if (!state.pc) return;
-  clearTimeout(state.pauseTimer);
-  if (document.hidden) {
-    state.pauseTimer = setTimeout(() => {
-      if (document.hidden && state.pc && !state.videoPaused && state.ctrlDC && state.ctrlDC.readyState === 'open') {
-        state.videoPaused = true;
+function sessionHidden() {
+  return state.minimized || document.hidden;
+}
+
+// A native minimize need not produce a DOM visibilitychange. Also check
+// when control opens, including a reconnect completed in the background.
+function syncSessionVisibility() {
+  const pc = state.pc;
+  if (!pc) return;
+  if (sessionHidden()) {
+    if (state.videoPaused || state.pauseTimer || state.ctrlDC?.readyState !== 'open') return;
+    const timer = setTimeout(() => {
+      if (timer !== state.pauseTimer || pc !== state.pc) return;
+      state.pauseTimer = null;
+      if (!sessionHidden() || state.ctrlDC?.readyState !== 'open') return;
+      try {
         sendCtrl({ t: 'set_stream', pause: true });
+      } catch (_) {
+        // A closing channel will be replaced by the reconnect handler.
+        return;
       }
+      state.videoPaused = true;
+      // Detach the video sink so the compositor can discard its last
+      // surfaces. Keep WebRTC, audio and the original track alive.
+      const video = $('remoteVideo');
+      video.pause?.();
+      video.srcObject = null;
     }, 1200);
-  } else {
-    state.inflightPingAt = 0;
-    state.missedFastPings = 0;
-    state.abrHighStreak = 0;
-    state.abrMildStreak = 0;
-    state.abrCleanStreak = 0;
-    state.abrCooldownUntil = Date.now() + 8000;
-    if (state.videoPaused) {
-      state.videoPaused = false;
-      sendCtrl({ t: 'set_stream', pause: false });
-    }
+    state.pauseTimer = timer;
+    return;
   }
-});
+
+  if (!state.pauseTimer && !state.videoPaused) return;
+  clearTimeout(state.pauseTimer);
+  state.pauseTimer = null;
+  state.inflightPingAt = 0;
+  state.missedFastPings = 0;
+  state.abrHighStreak = state.abrMildStreak = state.abrCleanStreak = 0;
+  state.abrCooldownUntil = Date.now() + 8000;
+  state.prevStatsTs = 0;
+  if (!state.videoPaused) return;
+  // A remote host may need to restart its encoder after resuming. Never
+  // count time spent minimized against a pending first-frame timeout.
+  state.frameResumeDeadline = Date.now() + 12000;
+  state.videoPaused = false;
+  const video = $('remoteVideo');
+  video.srcObject = state.videoStream;
+  video.play?.().catch(() => {});
+  sendCtrl({ t: 'set_stream', pause: false });
+}
+
+window.__onMinimized = minimized => {
+  state.minimized = minimized;
+  syncSessionVisibility();
+};
+document.addEventListener('visibilitychange', syncSessionVisibility);
 
 /* ================= Dynamic Jitter Buffer, Active Route & Bidirectional ABR ================= */
 const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 20000, 25000, 30000, 40000, 50000, 60000, 80000, 100000];
@@ -1979,11 +2037,11 @@ function startTelemetryLoop() {
   state.abrCooldownUntil = Date.now() + 5000;
 
   state.statsTimer = setInterval(async () => {
-    if (!state.pc || document.hidden) return;
+    if (!state.pc || sessionHidden()) return;
     try {
       const pc = state.pc;
       const stats = await pc.getStats();
-      if (pc !== state.pc) return;
+      if (pc !== state.pc || sessionHidden()) return;
       inspectSelectedCandidatePair(stats);
       stats.forEach(rep => {
         if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
@@ -2021,11 +2079,8 @@ function startTelemetryLoop() {
           state.prevJBEmitted = rep.jitterBufferEmittedCount || 0;
 
           const v = $('remoteVideo');
-          const res = v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '--';
           const fps = rep.framesPerSecond ? Math.round(rep.framesPerSecond) : 0;
           const jitterNum = rep.jitter ? rep.jitter * 1000 : 0;
-          const jitterMs = jitterNum.toFixed(1);
-          const lost = pktsLost;
           const cleanMbps = Math.max(0, mbps);
           const inflightAge = state.inflightPingAt ? Math.max(0, Date.now() - state.inflightPingAt) : 0;
           // On unreliable unordered fastDC, a single dropped probe under 2-3% loss is NOT a 1000ms stall;
@@ -2033,7 +2088,7 @@ function startTelemetryLoop() {
           const stalledAge = (!state.fastPingSupported || state.missedFastPings >= 2) ? inflightAge : 0;
           const effectiveRttMs = Math.max(state.rttMs, stalledAge);
 
-          // Maintain rolling clean baseline RTT so cross-province fiber links are never misclassified as congested.
+          // Track baseline RTT using clean samples from the current LAN.
           if (state.rttMs > 0 && displayLossPct < 1.0) {
             if (!state.baselineRttMs || state.rttMs < state.baselineRttMs) {
               state.baselineRttMs = state.rttMs;
@@ -2051,36 +2106,38 @@ function startTelemetryLoop() {
           updateDynamicJitterBuffer(jitterNum, displayLossPct, state.rttMs, false);
 
           const durTxt = state.connectedAt ? formatDuration(Date.now() - state.connectedAt) : '00:00:00';
-          const routeTxt = state.activeRouteLabel || 'UDP 局域网';
-
-          $('stEnc').textContent = state.encoderText;
-          $('stRes').textContent = res;
-          $('stFps').textContent = `${fps} FPS`;
-          $('stMbps').textContent = `${cleanMbps.toFixed(2)} Mbps`;
-          $('stRtt').textContent = `${state.rttMs} ms`;
-          $('stJitterBuf').textContent = `${jbMs.toFixed(1)} ms`;
-          $('stDec').textContent = `${decMs.toFixed(1)} ms`;
-          $('stLoss').textContent = `${jitterMs}ms / ${lost}`;
-          $('stHostMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(1)} MB` : '--';
-
-          // Minimal corner monospace overlay (UU-style)
-          if ($('stmDur')) $('stmDur').textContent = durTxt;
-          if ($('stmRoute')) $('stmRoute').textContent = routeTxt;
-          if ($('stmFps')) $('stmFps').textContent = `${fps} fps`;
-          if ($('stmMbps')) $('stmMbps').textContent = `${cleanMbps.toFixed(1)} Mbps`;
-          if ($('stmRtt')) $('stmRtt').textContent = `${state.rttMs} ms`;
-          if ($('stmJb')) $('stmJb').textContent = `${jbMs.toFixed(1)} ms 缓冲`;
-          if ($('stmDec')) $('stmDec').textContent = `${decMs.toFixed(1)} ms 解码`;
-          if ($('stmLoss')) $('stmLoss').textContent = `${displayLossPct.toFixed(1)}% 丢包`;
-          if ($('stmRes')) $('stmRes').textContent = formatResShort(v.videoWidth, v.videoHeight);
-          if ($('stmEnc')) $('stmEnc').textContent = state.encoderText;
-          if ($('stmMem')) $('stmMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(0)} MB` : '--';
-
-          // Compact Pill metrics
-          $('stPillFps').textContent = `${fps} FPS`;
-          $('stPillRtt').textContent = `${state.rttMs} ms`;
-          $('stPillMbps').textContent = `${cleanMbps.toFixed(1)}M`;
-          $('stPillJb').textContent = `缓冲 ${jbMs.toFixed(1)}ms`;
+          // Collect link health for ABR regardless of overlay visibility.
+          // Render only the selected layout, avoiding hidden DOM writes.
+          if (state.showStats && uiPrefs.statsStyle === 'card') {
+            const res = v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '--';
+            $('stEnc').textContent = state.encoderText;
+            $('stRes').textContent = res;
+            $('stFps').textContent = `${fps} FPS`;
+            $('stMbps').textContent = `${cleanMbps.toFixed(2)} Mbps`;
+            $('stRtt').textContent = `${state.rttMs} ms`;
+            $('stJitterBuf').textContent = `${jbMs.toFixed(1)} ms`;
+            $('stDec').textContent = `${decMs.toFixed(1)} ms`;
+            $('stLoss').textContent = `${jitterNum.toFixed(1)}ms / ${pktsLost}`;
+            $('stHostMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(1)} MB` : '--';
+          } else if (state.showStats && uiPrefs.statsStyle === 'pill') {
+            $('stPillFps').textContent = `${fps} FPS`;
+            $('stPillRtt').textContent = `${state.rttMs} ms`;
+            $('stPillMbps').textContent = `${cleanMbps.toFixed(1)}M`;
+            $('stPillJb').textContent = `缓冲 ${jbMs.toFixed(1)}ms`;
+          } else if (state.showStats) {
+            const routeTxt = state.activeRouteLabel || 'UDP 局域网';
+            if ($('stmDur')) $('stmDur').textContent = durTxt;
+            if ($('stmRoute')) $('stmRoute').textContent = routeTxt;
+            if ($('stmFps')) $('stmFps').textContent = `${fps} fps`;
+            if ($('stmMbps')) $('stmMbps').textContent = `${cleanMbps.toFixed(1)} Mbps`;
+            if ($('stmRtt')) $('stmRtt').textContent = `${state.rttMs} ms`;
+            if ($('stmJb')) $('stmJb').textContent = `${jbMs.toFixed(1)} ms 缓冲`;
+            if ($('stmDec')) $('stmDec').textContent = `${decMs.toFixed(1)} ms 解码`;
+            if ($('stmLoss')) $('stmLoss').textContent = `${displayLossPct.toFixed(1)}% 丢包`;
+            if ($('stmRes')) $('stmRes').textContent = formatResShort(v.videoWidth, v.videoHeight);
+            if ($('stmEnc')) $('stmEnc').textContent = state.encoderText;
+            if ($('stmMem')) $('stmMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(0)} MB` : '--';
+          }
 
           // Unified titlebar status & fullscreen collapsed pull pill
           if ($('tbDuration')) $('tbDuration').textContent = durTxt;
@@ -2592,20 +2649,38 @@ function sendQuickText() {
 }
 
 async function captureScreenshotToClipboard() {
+  if (state.capturing) return;
   const v = $('remoteVideo');
-  if (!v.videoWidth || !v.videoHeight) {
+  const width = v.videoWidth, height = v.videoHeight;
+  if (!width || !height || !state.screenshotToken) {
     showToast('当前尚无画面可截图');
     return;
   }
-  const c = document.createElement('canvas');
-  c.width = v.videoWidth;
-  c.height = v.videoHeight;
-  const ctx = c.getContext('2d');
-  ctx.drawImage(v, 0, 0, c.width, c.height);
-  const dataURL = c.toDataURL('image/png');
-  if (window.clientWriteClipboardImageBase64) {
-    showToast('正在保存原图到控制端剪贴板...');
-    window.clientWriteClipboardImageBase64(dataURL, `已截取 ${c.width}×${c.height} 原图到控制端剪贴板（可直接 Ctrl+V）`);
+  const gen = state.connGen;
+  const canvas = document.createElement('canvas');
+  state.capturing = true;
+  try {
+    showToast('正在保存原图到控制端剪贴板…');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d', { alpha: false }).drawImage(v, 0, 0, width, height);
+    // toBlob snapshots the canvas before returning. Release the rendering
+    // surface while Chromium compresses the PNG off the input path.
+    const pending = new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    canvas.width = canvas.height = 0;
+    const blob = await pending;
+    if (gen !== state.connGen) return;
+    if (!blob) throw new Error('截图失败，请重试');
+    const res = await fetch('/api/screenshot', {
+      method: 'POST', headers: { 'X-AirPane-Screenshot': state.screenshotToken, 'Content-Type': 'image/png' },
+      body: blob, mode: 'same-origin', redirect: 'error',
+    });
+    if (!res.ok) throw new Error((await res.text()).trim() || '保存截图失败');
+    if (gen === state.connGen) showToast(`已截取 ${width}×${height} 原图到控制端剪贴板（可直接 Ctrl+V）`);
+  } catch (e) {
+    if (gen === state.connGen) showToast(e.message || '截图失败，请重试');
+  } finally {
+    state.capturing = false;
   }
 }
 
@@ -3588,8 +3663,10 @@ async function init() {
     const boot = await window.clientGetBootstrap();
     if (boot) {
       state.managed = !!boot.managed;
+      state.screenshotToken = boot.screenshot_token || '';
       state.viewerHz = boot.refresh_rate || 0;
       if (boot.version && $('verPill')) $('verPill').textContent = `v${boot.version}`;
+      if (typeof boot.minimized === 'boolean') window.__onMinimized(boot.minimized);
       applyWindowState(!!boot.maximized, !!boot.fullscreen);
     }
     if (boot && boot.prefs) {

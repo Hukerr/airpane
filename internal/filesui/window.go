@@ -9,8 +9,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -36,10 +34,6 @@ type Options struct {
 
 // Run opens the native WebView2 dual-pane LAN file manager window.
 func Run(opts Options) error {
-	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--no-proxy-server --disable-background-networking --disable-sync --disable-extensions --disable-component-update "+
-			"--no-first-run --no-default-browser-check --disable-features=Translate,OptimizationHints,MediaRouter")
-
 	subFS, err := fs.Sub(uiAssets, "assets")
 	if err != nil {
 		return err
@@ -72,9 +66,8 @@ func Run(opts Options) error {
 		}
 	}
 
-	dataPath := filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-files-%d", os.Getpid()))
-	defer winapi.RemoveDirWithRetry(dataPath, 8, 200*time.Millisecond)
-	// Release singleton mutex BEFORE RemoveDirWithRetry (LIFO defer) so re-opening within 1.6s NEVER fails!
+	dataPath, cleanupWebView := winapi.ConfigureWebView()
+	defer cleanupWebView()
 	if filesGuard != nil {
 		defer filesGuard.Release()
 	}

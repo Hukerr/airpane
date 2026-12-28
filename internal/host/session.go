@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,7 +84,7 @@ func (n *rtpNormalizer) NormalizeInPlace(p *rtp.Packet) {
 }
 
 // NormalizeInPlaceOwned is the zero-lock video hot path. The caller must serialize
-// it with the normalizer's ResetStream and NormalizeReplayFrame operations.
+// it with the normalizer's ResetStream and ReplayFrame operations.
 func (n *rtpNormalizer) NormalizeInPlaceOwned(p *rtp.Packet) {
 	n.normalizeInPlace(p)
 }
@@ -159,17 +160,16 @@ func (n *rtpNormalizer) normalizeInPlace(p *rtp.Packet) {
 	p.Timestamp = outTS
 }
 
-// NormalizeReplayFrame clones a complete cached keyframe (single frame's RTP packets)
-// with a unified fresh forward RTP timestamp and strictly monotonic SequenceNumbers.
-func (n *rtpNormalizer) NormalizeReplayFrame(pkts []*rtp.Packet) []*rtp.Packet {
+// ReplayFrame assigns fresh RTP headers and streams the immutable cached
+// payloads to a synchronous writer. The writer must consume p before returning.
+// Session.writeMu serializes the whole frame with live video and restarts.
+func (n *rtpNormalizer) ReplayFrame(pkts []*rtp.Packet, write func(p *rtp.Packet)) {
 	if len(pkts) == 0 {
-		return nil
+		return
 	}
 	now := time.Now()
-	out := make([]*rtp.Packet, len(pkts))
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
 
 	step := uint32(max(0, now.Sub(n.lastEmitAt).Seconds()) * float64(n.clockRate))
 	minStep := max(n.clockRate/60, 1)
@@ -180,17 +180,25 @@ func (n *rtpNormalizer) NormalizeReplayFrame(pkts []*rtp.Packet) []*rtp.Packet {
 		step = maxStep
 	}
 	ts := n.lastOutTS + step
-	for i, src := range pkts {
-		cp := src.Clone()
-		n.outSeq++
-		cp.SequenceNumber = n.outSeq
-		cp.Timestamp = ts
-		out[i] = cp
-	}
+	seq := n.outSeq
+	n.outSeq += uint16(len(pkts))
 	n.curFrameOutTS = ts
 	n.lastOutTS = ts
 	n.lastEmitAt = now
-	return out
+	n.mu.Unlock()
+
+	var p rtp.Packet
+	for _, src := range pkts {
+		seq++
+		p = *src
+		// Header extensions may be modified to set playout delay.
+		if len(src.Extensions) != 0 || len(src.CSRC) != 0 {
+			p.Header = src.Header.Clone()
+		}
+		p.SequenceNumber = seq
+		p.Timestamp = ts
+		write(&p)
+	}
 }
 
 // SessionSnapshot is shown in the host dashboard UI.
@@ -228,7 +236,8 @@ type Session struct {
 	videoMu            sync.Mutex
 	writeMu            sync.Mutex // serialize live frames, cached replay and stream resets
 	audioMu            sync.Mutex
-	cursorOnce         sync.Once
+	cancelCursor       context.CancelFunc
+	connectionTimer    *time.Timer
 	ctx                context.Context
 	cancel             context.CancelFunc
 	controlDC          *webrtc.DataChannel
@@ -519,23 +528,22 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sess := &Session{
-		ID:                uuid.NewString()[:8],
-		RemoteAddr:        remoteAddr,
-		networkToken:      network.Token,
-		ConnectedAt:       time.Now(),
-		server:            srv,
-		pc:                pc,
-		videoTrk:          videoTrack,
-		audioTrk:          audioTrack,
-		videoNorm:         newRTPNormalizer(90000),
-		audioNorm:         newRTPNormalizer(48000),
-		videoPacer:        newRTPBurstPacer(cfg.BitrateKbps, cfg.FPS),
-		releaseHiResTimer: winapi.AcquireHighResTimer(),
-		injector:          winapi.NewInputInjector(),
-		ctx:               ctx,
-		cancel:            cancel,
-		cfg:               cfg,
-		display:           selected,
+		ID:           uuid.NewString()[:8],
+		RemoteAddr:   remoteAddr,
+		networkToken: network.Token,
+		ConnectedAt:  time.Now(),
+		server:       srv,
+		pc:           pc,
+		videoTrk:     videoTrack,
+		audioTrk:     audioTrack,
+		videoNorm:    newRTPNormalizer(90000),
+		audioNorm:    newRTPNormalizer(48000),
+		videoPacer:   newRTPBurstPacer(cfg.BitrateKbps, cfg.FPS),
+		injector:     winapi.NewInputInjector(),
+		ctx:          ctx,
+		cancel:       cancel,
+		cfg:          cfg,
+		display:      selected,
 		status: protocol.StreamStatus{
 			DisplayID:   selected.ID,
 			Width:       selected.Width,
@@ -582,13 +590,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 			}
 			if state == webrtc.PeerConnectionStateDisconnected {
 				sess.injector.ReleaseAll()
-				time.AfterFunc(4*time.Second, func() {
-					if pc.ConnectionState() == webrtc.PeerConnectionStateDisconnected ||
-						pc.ConnectionState() == webrtc.PeerConnectionStateFailed ||
-						pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
-						sess.Close()
-					}
-				})
+				sess.watchConnection(4*time.Second, webrtc.PeerConnectionStateDisconnected)
 				return
 			}
 			sess.Close()
@@ -645,15 +647,36 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		Active:    sess.getStatus(),
 	}
 
-	// 20-second handshake watchdog: prevents zombie sessions if client drops before ICE completes
-	time.AfterFunc(20*time.Second, func() {
-		st := pc.ConnectionState()
-		if st == webrtc.PeerConnectionStateNew || st == webrtc.PeerConnectionStateConnecting {
-			sess.Close()
-		}
-	})
+	// Only keep a reference to the session while the handshake is pending.
+	sess.watchConnection(20*time.Second, webrtc.PeerConnectionStateNew, webrtc.PeerConnectionStateConnecting)
 
 	return sess, resp, nil
+}
+
+// A disconnected session has a short recovery window. Cancel the previous
+// watchdog on every transition so it cannot close a later connection or
+// retain a closed peer and its buffers for the rest of the timeout.
+func (s *Session) watchConnection(timeout time.Duration, pending ...webrtc.PeerConnectionState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !slices.Contains(pending, s.pc.ConnectionState()) {
+		return
+	}
+	s.stopConnectionTimerLocked()
+	var timer *time.Timer
+	timer = time.AfterFunc(timeout, func() {
+		s.closeIf(func() bool {
+			return s.connectionTimer == timer && slices.Contains(pending, s.pc.ConnectionState())
+		})
+	})
+	s.connectionTimer = timer
+}
+
+func (s *Session) stopConnectionTimerLocked() {
+	if s.connectionTimer != nil {
+		s.connectionTimer.Stop()
+		s.connectionTimer = nil
+	}
 }
 
 func (s *Session) writeVideoRTP(pkt *rtp.Packet) {
@@ -676,7 +699,12 @@ func (s *Session) writeVideoRTP(pkt *rtp.Packet) {
 
 func (s *Session) startStreaming() {
 	s.mu.Lock()
-	if s.closed || s.videoPipe != nil {
+	if s.closed || s.pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		s.mu.Unlock()
+		return
+	}
+	s.stopConnectionTimerLocked()
+	if s.videoPipe != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -686,13 +714,22 @@ func (s *Session) startStreaming() {
 
 	s.restartVideo(disp, cfg)
 	s.setAudio(cfg.Audio)
+}
 
-	// Push remote cursor shape changes (arrow/text/pointer/resize...) so client can render a 0ms hardware cursor!
-	s.cursorOnce.Do(func() {
-		go winapi.WatchCursorShape(s.ctx, func(css string) {
-			s.SendControl(protocol.ControlMessage{Type: "cursor", Text: css})
-		})
-	})
+// Called under s.mu. Audio may keep playing while video is paused.
+func (s *Session) updateMediaResourcesLocked() {
+	if s.videoPipe == nil && s.cancelCursor != nil {
+		s.cancelCursor()
+		s.cancelCursor = nil
+	}
+	if s.videoPipe != nil || s.audioSubbed {
+		if s.releaseHiResTimer == nil {
+			s.releaseHiResTimer = winapi.AcquireHighResTimer()
+		}
+	} else if s.releaseHiResTimer != nil {
+		s.releaseHiResTimer()
+		s.releaseHiResTimer = nil
+	}
 }
 
 func (s *Session) replayInitialFrame(expectedGen uint64) {
@@ -708,13 +745,11 @@ func (s *Session) replayInitialFrame(expectedGen uint64) {
 		return
 	}
 	s.lastReplayAt = time.Now()
-	cached := make([]*rtp.Packet, len(s.initFramePkts))
-	copy(cached, s.initFramePkts)
+	// No writers append after the first marker. A concurrent Close only
+	// drops the session's reference and cannot invalidate this local slice.
+	cached := s.initFramePkts
 	s.mu.Unlock()
-
-	for _, p := range s.videoNorm.NormalizeReplayFrame(cached) {
-		s.writeVideoRTP(p)
-	}
+	s.videoNorm.ReplayFrame(cached, s.writeVideoRTP)
 }
 
 // handleKeyframeRequest responds to RTCP PLI / FIR from the client browser:
@@ -768,7 +803,12 @@ func (s *Session) restartVideo(disp protocol.DisplayInfo, cfg protocol.StreamCon
 }
 
 func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.StreamConfig) {
-	if latest, err := s.server.getDisplaysCached(false); err == nil && len(latest) > 0 {
+	// The display watcher sleeps when all viewers are paused. Check for a
+	// monitor change before selecting an output for the first resumed frame.
+	s.mu.Lock()
+	resuming := s.status.Paused && !s.paused
+	s.mu.Unlock()
+	if latest, err := s.server.getDisplaysCached(resuming); err == nil && len(latest) > 0 {
 		disp = resolveDisplay(latest, disp)
 		cfg.DisplayID = disp.ID
 		clampStreamConfig(disp, &cfg, capture.DetectCapabilities())
@@ -809,8 +849,9 @@ func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.Str
 	s.status.Profile = cfg.Profile
 	s.status.HostMemMB = winapi.CurrentWorkingSetMB()
 	if s.paused {
+		s.updateMediaResourcesLocked()
 		s.status.Paused = true
-		s.status.Encoder = "已休眠 (0% GPU)"
+		s.status.Encoder = "已暂停画面"
 		s.status.Warning = ""
 		s.mu.Unlock()
 		s.pushStatus()
@@ -885,11 +926,23 @@ func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.Str
 		s.server.notifyStateChanged()
 	})
 	s.videoPipe = pipe
+	s.updateMediaResourcesLocked()
+	if s.cancelCursor == nil {
+		cursorCtx, stop := context.WithCancel(s.ctx)
+		s.cancelCursor = stop
+		go winapi.WatchCursorShape(cursorCtx, func(css string) {
+			if cursorCtx.Err() == nil {
+				s.SendControl(protocol.ControlMessage{Type: "cursor", Text: css})
+			}
+		})
+	}
 	s.mu.Unlock()
 
 	if err := pipe.Start(s.ctx); err != nil {
 		s.mu.Lock()
-		if s.pipeGen == myGen {
+		if !s.closed && s.pipeGen == myGen {
+			s.videoPipe = nil
+			s.updateMediaResourcesLocked()
 			s.status.Encoder = "启动失败"
 			s.status.Warning = err.Error()
 		}
@@ -937,6 +990,7 @@ func (s *Session) setAudio(enable bool) {
 			s.status.AudioActive = false
 			s.status.Warning = err.Error()
 		}
+		s.updateMediaResourcesLocked()
 		s.mu.Unlock()
 		s.pushStatus()
 		s.server.notifyStateChanged()
@@ -945,6 +999,7 @@ func (s *Session) setAudio(enable bool) {
 		s.mu.Lock()
 		s.audioSubbed = false
 		s.status.AudioActive = false
+		s.updateMediaResourcesLocked()
 		s.mu.Unlock()
 		s.pushStatus()
 		s.server.notifyStateChanged()
@@ -1233,30 +1288,30 @@ func (s *Session) Snapshot() SessionSnapshot {
 }
 
 func (s *Session) Close() {
+	s.closeIf(nil)
+}
+
+// Check a timeout against the current connection under the same lock as closing.
+func (s *Session) closeIf(expired func() bool) {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || (expired != nil && !expired()) {
 		s.mu.Unlock()
 		return
 	}
 	s.closed = true
+	s.stopConnectionTimerLocked()
 	pipe := s.videoPipe
 	s.videoPipe = nil
 	s.initFramePkts = nil
-	audioSubbed := s.audioSubbed
 	s.audioSubbed = false
-	relTimer := s.releaseHiResTimer
-	s.releaseHiResTimer = nil
+	s.updateMediaResourcesLocked()
 	s.mu.Unlock()
 
-	if relTimer != nil {
-		relTimer()
-	}
 	s.injector.ReleaseAll()
 	if pipe != nil {
 		pipe.Stop()
 	}
 	// Always unsubscribe unconditionally so a racing setAudio() can never leak WASAPI!
-	_ = audioSubbed
 	s.server.audio.Unsubscribe(s.ID)
 	s.cancel()
 	_ = s.pc.Close()

@@ -5,8 +5,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"embed"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,7 +17,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,16 +39,6 @@ var clientAssets embed.FS
 // Run starts the native Windows AirPane client with slimmed WebView2 flags, low-level hotkey hook,
 // native borderless fullscreen, bidirectional text+image clipboard sync, and multi-window spawning.
 func Run(opts LaunchOptions) error {
-	// Keep host candidates visible on the LAN and use hardware overlays for playback.
-	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-		"--no-proxy-server --disable-extensions --disable-background-networking --disable-component-update --disable-sync "+
-			"--disable-features=Translate,OptimizationHints,MediaRouter,WebRtcHideLocalIpsWithMdns "+
-			"--enable-hardware-overlays=single-fullscreen,single-on-top,underlay "+
-			"--autoplay-policy=no-user-gesture-required --enable-gpu-rasterization --enable-zero-copy")
-
-	releaseHiResTimer := winapi.AcquireHighResTimer()
-	defer releaseHiResTimer()
-
 	cfgStore := LoadConfigStore()
 
 	subFS, err := fs.Sub(clientAssets, "assets")
@@ -63,6 +52,9 @@ func Run(opts LaunchOptions) error {
 	defer uiLn.Close()
 
 	uiMux := http.NewServeMux()
+	clipSync := winapi.NewClipboardSync()
+	screenshotToken := rand.Text()
+	uiMux.HandleFunc("POST /api/screenshot", screenshotHandler(uiLn.Addr().String(), screenshotToken, clipSync.ApplyRemoteImage))
 	managed := opts.SessionID != "" && opts.DaemonAPIBase != "" && opts.DaemonToken != ""
 	if managed {
 		if err := registerSessionProxy(uiMux, uiLn.Addr().String(), opts); err != nil {
@@ -135,16 +127,12 @@ func Run(opts LaunchOptions) error {
 		title = fmt.Sprintf("AirPane · %s (屏 #%d)", label, max(1, opts.DisplayID))
 	}
 	winW, winH := uint(1280), uint(800)
-	dataPath := filepath.Join(os.TempDir(), "AirPane", "wv2-client-main")
-	if opts.Popout || opts.AutoConn {
-		if opts.Popout {
-			title = fmt.Sprintf("AirPane · %s 独立副屏 #%d", label, max(1, opts.DisplayID))
-			winW, winH = 1120, 680
-		}
-		dataPath = filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-sess-%d", os.Getpid()))
-		defer winapi.RemoveDirWithRetry(dataPath, 8, 200*time.Millisecond)
+	if opts.Popout {
+		title = fmt.Sprintf("AirPane · %s 独立副屏 #%d", label, max(1, opts.DisplayID))
+		winW, winH = 1120, 680
 	}
-	// Release singleton mutex BEFORE RemoveDirWithRetry (LIFO defer) so re-opening within 1.6s NEVER fails!
+	dataPath, cleanupWebView := winapi.ConfigureWebView()
+	defer cleanupWebView()
 	if sessGuard != nil {
 		defer sessGuard.Release()
 	}
@@ -191,7 +179,16 @@ func Run(opts LaunchOptions) error {
 	winapi.EnableFramelessChrome(hwnd, fsCtrl, func(maximized bool) {
 		safeEval(fmt.Sprintf("window.__onWindowState && window.__onWindowState(%t,%t)", maximized, fsCtrl.IsFullscreen()))
 	})
-	clipSync := winapi.NewClipboardSync()
+	releaseTimer := winapi.AcquireHighResTimer()
+	defer func() { releaseTimer() }()
+	winapi.ObserveMinimized(hwnd, func(minimized bool) {
+		if minimized {
+			releaseTimer()
+		} else {
+			releaseTimer = winapi.AcquireHighResTimer()
+		}
+		safeEval(fmt.Sprintf("window.__onMinimized?.(%t)", minimized))
+	})
 	var draft winapi.ClipboardDraft
 	defer draft.Close()
 
@@ -267,14 +264,16 @@ func Run(opts LaunchOptions) error {
 
 	_ = w.Bind("clientGetBootstrap", func() map[string]any {
 		return map[string]any{
-			"version":      protocol.Version,
-			"config":       cfgStore.Get(),
-			"options":      opts,
-			"managed":      managed,
-			"prefs":        protocol.LoadUIPrefs(),
-			"maximized":    winapi.IsWindowMaximized(hwnd),
-			"fullscreen":   fsCtrl.IsFullscreen(),
-			"refresh_rate": winapi.WindowRefreshRate(hwnd),
+			"version":          protocol.Version,
+			"config":           cfgStore.Get(),
+			"options":          opts,
+			"managed":          managed,
+			"screenshot_token": screenshotToken,
+			"prefs":            protocol.LoadUIPrefs(),
+			"maximized":        winapi.IsWindowMaximized(hwnd),
+			"minimized":        winapi.IsMinimized(hwnd),
+			"fullscreen":       fsCtrl.IsFullscreen(),
+			"refresh_rate":     winapi.WindowRefreshRate(hwnd),
 		}
 	})
 	_ = w.Bind("clientSaveUIPrefs", func(patchJSON string) map[string]any {
@@ -453,37 +452,9 @@ func Run(opts LaunchOptions) error {
 			if resp.StatusCode != http.StatusOK {
 				return
 			}
-			data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-			if err != nil {
-				return
-			}
-			if clipSync.ApplyRemoteImage(data) == nil {
+			if clipSync.ApplyRemoteImage(io.LimitReader(resp.Body, winapi.MaxClipboardPNG)) == nil {
 				safeEval(`window.__onClipToast && window.__onClipToast("已同步被控端截图到控制端剪贴板")`)
 			}
-		}()
-	})
-	// Offload heavy 4K PNG->CF_DIB conversion off the Win32 UI thread so screenshots never stutter video!
-	_ = w.Bind("clientWriteClipboardImageBase64", func(dataURL, successMsg string) {
-		go func() {
-			if idx := strings.Index(dataURL, ","); idx >= 0 {
-				dataURL = dataURL[idx+1:]
-			}
-			pngBytes, err := base64.StdEncoding.DecodeString(dataURL)
-			if err != nil {
-				msg, _ := json.Marshal("截图解码失败: " + err.Error())
-				safeEval(fmt.Sprintf("window.__onClipToast && window.__onClipToast(%s)", string(msg)))
-				return
-			}
-			if err := clipSync.ApplyRemoteImage(pngBytes); err != nil {
-				msg, _ := json.Marshal("写入剪贴板失败: " + err.Error())
-				safeEval(fmt.Sprintf("window.__onClipToast && window.__onClipToast(%s)", string(msg)))
-				return
-			}
-			if successMsg == "" {
-				successMsg = "已截取原图到控制端剪贴板 (可直接 Ctrl+V)"
-			}
-			msg, _ := json.Marshal(successMsg)
-			safeEval(fmt.Sprintf("window.__onClipToast && window.__onClipToast(%s)", string(msg)))
 		}()
 	})
 	_ = w.Bind("clientOpenMonitorWindow", func(hostAddr, pin string, displayID int) error {
@@ -527,6 +498,33 @@ func Run(opts LaunchOptions) error {
 	uiMu.Unlock()
 	w.Destroy()
 	return nil
+}
+
+// Receive canvas blobs on the existing window-local UI server. A per-window
+// capability from the native binding keeps the clipboard private to this view.
+func screenshotHandler(host, token string, apply func(io.Reader) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Host != host || r.Header.Get("Origin") != "http://"+host ||
+			token == "" || r.Header.Get("X-AirPane-Screenshot") != token {
+			http.Error(w, "无法验证截图请求", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Content-Type") != "image/png" {
+			http.Error(w, "截图格式不受支持", http.StatusUnsupportedMediaType)
+			return
+		}
+		// Local captures never go through the 16 MiB LAN clipboard path.
+		const maxLocalPNG = 65 << 20
+		if r.ContentLength > maxLocalPNG {
+			http.Error(w, "截图过大", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if err := apply(http.MaxBytesReader(w, r.Body, maxLocalPNG)); err != nil {
+			http.Error(w, "写入剪贴板失败，请重试", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func normalizeClientAddr(raw string) string {

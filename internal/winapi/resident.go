@@ -327,7 +327,7 @@ func RemoveDirWithRetry(dir string, attempts int, delay time.Duration) {
 }
 
 // CleanupStaleWebViewDirs scans baseDir (e.g. %TEMP%\AirPane) and removes orphaned per-PID
-// WebView2 user-data folders (wv2-sess-<pid>, wv2-files-<pid>) whose owning process has exited.
+// WebView2 user-data folders whose owning window or daemon has exited.
 func CleanupStaleWebViewDirs(baseDir string) int {
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
@@ -341,6 +341,12 @@ func CleanupStaleWebViewDirs(baseDir string) int {
 		name := ent.Name()
 		var pidStr string
 		switch {
+		case strings.HasPrefix(name, "wv2-group-"):
+			owner, ok := webViewOwner(name)
+			if !ok {
+				continue
+			}
+			pidStr = strconv.Itoa(owner)
 		case strings.HasPrefix(name, "wv2-sess-"):
 			pidStr = strings.TrimPrefix(name, "wv2-sess-")
 		case strings.HasPrefix(name, "wv2-files-"):

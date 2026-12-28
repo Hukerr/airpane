@@ -17,8 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,6 +90,7 @@ type daemonController struct {
 	quitOnce   sync.Once
 	httpCli    *http.Client
 	pingCli    *http.Client
+	webViewEnv string
 
 	networkMu   sync.Mutex
 	hubLaunchMu sync.Mutex
@@ -284,7 +283,7 @@ func (d *daemonController) openOrFocusHub() {
 		return
 	}
 	cmd := exec.Command(exe, "--hub", d.hubAPIBase)
-	cmd.Env = append(os.Environ(), "AIRPANE_HUB_TOKEN="+d.hubToken)
+	cmd.Env = append(os.Environ(), d.webViewEnv, "AIRPANE_HUB_TOKEN="+d.hubToken)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	if err := cmd.Start(); err != nil {
 		return
@@ -305,10 +304,6 @@ func (d *daemonController) openOrFocusHub() {
 			d.hubPID = 0
 		}
 		d.hubMu.Unlock()
-		// Reclaim memory immediately after ephemeral Hub WebView2 child closes
-		runtime.GC()
-		debug.FreeOSMemory()
-		winapi.TrimWorkingSet()
 	}()
 }
 
@@ -487,7 +482,7 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 
 	cmd := exec.Command(exe, args...)
 	// Pass PIN and Hub token via env vars (not CLI args) so other local processes cannot inspect them!
-	cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+req.PIN, "AIRPANE_HUB_TOKEN="+d.hubToken)
+	cmd.Env = append(os.Environ(), d.webViewEnv, "AIRPANE_SESSION_PIN="+req.PIN, "AIRPANE_HUB_TOKEN="+d.hubToken)
 	bridge, err := d.bridge(addr, req.PIN)
 	if err != nil {
 		return OutgoingSession{}, false, err
@@ -533,9 +528,6 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		delete(d.outgoing, sessID)
 		delete(d.sessCmds, sessID)
 		d.sessMu.Unlock()
-		// Reap per-PID WebView2 temp folder after Edge finishes unlocking files -> zero disk bloat!
-		tmpDir := filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-sess-%d", pid))
-		winapi.RemoveDirWithRetry(tmpDir, 8, 250*time.Millisecond)
 	}()
 
 	return initial, false, nil
@@ -576,7 +568,7 @@ func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool
 		args = append(args, "--dir", remoteDir)
 	}
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), "AIRPANE_SESSION_PIN="+pin)
+	cmd.Env = append(os.Environ(), d.webViewEnv, "AIRPANE_SESSION_PIN="+pin)
 	bridge, err := d.bridge(normAddr, pin)
 	if err != nil {
 		return false, err
@@ -613,8 +605,6 @@ func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool
 			delete(d.filesProcs, key)
 		}
 		d.sessMu.Unlock()
-		tmpDir := filepath.Join(os.TempDir(), "AirPane", fmt.Sprintf("wv2-files-%d", pid))
-		winapi.RemoveDirWithRetry(tmpDir, 8, 250*time.Millisecond)
 	}()
 	return false, nil
 }
@@ -780,10 +770,8 @@ func (d *daemonController) getSelfIdentity() (ips map[string]bool, port int, mac
 	if d.srv == nil {
 		return ips, 0, "", ""
 	}
-	snap := d.srv.Snapshot(false)
-	port = snap.Port
-	mac = strings.TrimSpace(snap.LANMAC)
-	hostname = strings.TrimSpace(snap.Hostname)
+	ip, mac, port := d.srv.LANAddress()
+	hostname = d.srv.ConfigStore().Get().DisplayName()
 	addIP := func(raw string) {
 		raw = strings.ToLower(strings.Trim(strings.TrimSpace(raw), "[]"))
 		if i := strings.IndexByte(raw, '%'); i >= 0 {
@@ -793,24 +781,13 @@ func (d *daemonController) getSelfIdentity() (ips map[string]bool, port int, mac
 			ips[raw] = true
 		}
 	}
-	addIP(snap.LANIP)
-	for _, ip := range snap.LANIPs {
-		addIP(ip)
-	}
-	for _, ep := range snap.Endpoints {
-		addIP(ep.IP)
-	}
-	// Catch fresh DHCP addresses before the dashboard cache refreshes.
-	if ifaces, err := net.Interfaces(); err == nil {
-		for _, iface := range ifaces {
-			addrs, err := iface.Addrs()
-			if err != nil {
-				continue
-			}
-			for _, a := range addrs {
-				if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil && !ipn.IP.IsLoopback() {
-					addIP(ipn.IP.String())
-				}
+	addIP(ip)
+	// Get fresh addresses, including a DHCP renewal, in a single Windows
+	// adapter query instead of enumerating every address once per NIC.
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil && !ipn.IP.IsLoopback() {
+				addIP(ipn.IP.String())
 			}
 		}
 	}
@@ -1313,12 +1290,15 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 	}
 	defer srv.Stop()
 
+	webViewEnv, cleanupWebViews := winapi.NewWebViewGroup()
+	defer cleanupWebViews()
+
 	job := winapi.NewKillOnCloseJob()
 	if job != nil {
 		defer job.Close()
 	}
 
-	// Clean up any orphaned wv2-sess-* / wv2-files-* temp folders left over from past crashes/kills
+	// Reap profile folders left after abnormal termination.
 	wv2Base := filepath.Join(os.TempDir(), "AirPane")
 	go winapi.CleanupStaleWebViewDirs(wv2Base)
 
@@ -1333,6 +1313,7 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 		upd:        upd,
 		childJob:   job,
 		hubToken:   generateHubToken(),
+		webViewEnv: webViewEnv,
 		quitCh:     make(chan struct{}),
 		httpCli:    &http.Client{Timeout: 5500 * time.Millisecond, Transport: lanTr},
 		pingCli:    &http.Client{Timeout: 2500 * time.Millisecond, Transport: lanTr},
@@ -1376,21 +1357,20 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 	}
 
 	// Start pure-Go native Windows system tray icon
-	snap := srv.Snapshot(false)
 	trayTip := func(ip string, port int) string {
 		if ip == "" {
 			return "AirPane · 未连接局域网"
 		}
 		return "AirPane · " + net.JoinHostPort(ip, strconv.Itoa(port)) + " (后台轻量化运行)"
 	}
-	lastTipIP, lastTipPort := snap.LANIP, snap.Port
+	lastTipIP, _, lastTipPort := srv.LANAddress()
 	tray := winapi.StartSystemTray(winapi.TrayCallbacks{
 		Tooltip: trayTip(lastTipIP, lastTipPort),
 		OnOpen:  ctrl.openOrFocusHub,
 		OnCopy: func() {
-			s := srv.Snapshot(false)
-			if s.LANIP != "" {
-				_ = winapi.WriteClipboardText(net.JoinHostPort(s.LANIP, strconv.Itoa(s.Port)) + "  PIN:" + s.PIN)
+			ip, _, port := srv.LANAddress()
+			if ip != "" {
+				_ = winapi.WriteClipboardText(net.JoinHostPort(ip, strconv.Itoa(port)) + "  PIN:" + srv.ConfigStore().Get().PIN)
 			}
 		},
 		OnQuit: ctrl.triggerQuit,
@@ -1405,9 +1385,9 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 				case <-ctrl.quitCh:
 					return
 				case <-tk.C:
-					s := srv.Snapshot(false)
-					if s.LANIP != lastTipIP || s.Port != lastTipPort {
-						lastTipIP, lastTipPort = s.LANIP, s.Port
+					ip, _, port := srv.LANAddress()
+					if ip != lastTipIP || port != lastTipPort {
+						lastTipIP, lastTipPort = ip, port
 						tray.UpdateTooltip(trayTip(lastTipIP, lastTipPort))
 					}
 				}
@@ -1549,16 +1529,16 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/discover", func(w http.ResponseWriter, r *http.Request) {
 		background := r.URL.Query().Get("background") == "1"
-		snap := d.srv.Snapshot(false)
-		selfIPs, _, _, _ := d.getSelfIdentity()
+		hostIP, _, _ := d.srv.LANAddress()
+		selfIPs, selfPort, selfMAC, _ := d.getSelfIdentity()
 
 		found := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 700*time.Millisecond)
 		now := time.Now().Unix()
 
 		var candidates []protocol.DiscoveryPacket
 		for _, h := range found {
-			if h.Port == snap.Port {
-				if h.MAC != "" && snap.LANMAC != "" && strings.EqualFold(h.MAC, snap.LANMAC) {
+			if h.Port == selfPort {
+				if h.MAC != "" && selfMAC != "" && strings.EqualFold(h.MAC, selfMAC) {
 					continue
 				}
 				if h.IP != "" && selfIPs[strings.ToLower(h.IP)] {
@@ -1726,7 +1706,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			"saved":    d.devices.List(),
 			"probes":   probes,
 			"outgoing": d.listOutgoing(),
-			"host_ip":  snap.LANIP,
+			"host_ip":  hostIP,
 		})
 	})
 

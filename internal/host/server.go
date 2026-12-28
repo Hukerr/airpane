@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -85,7 +84,7 @@ type pinAttemptState struct {
 type sessionClipboard interface {
 	Watch(context.Context, func() bool, func(string), func([]byte))
 	ApplyRemote(string) error
-	ApplyRemoteImage([]byte) error
+	ApplyRemoteImage(io.Reader) error
 	CopyForSession(string) error
 }
 
@@ -123,9 +122,7 @@ type Server struct {
 	cachedTaskAt    time.Time
 
 	// Latest host clipboard image for LAN HTTP fetch by clients
-	clipImgMu  sync.RWMutex
-	clipImgID  string
-	clipImgPNG []byte
+	clipImgPNG []byte // guarded by mu, valid only while sharing
 
 	// On-demand desktop preview thumbnail cache (3s TTL)
 	thumbMu     sync.Mutex
@@ -252,9 +249,11 @@ func (s *Server) hasActiveSessions() bool {
 	return n > 0
 }
 
-func (s *Server) getLANIPCached(force bool) string {
-	ip, _ := s.getLANInfoCached(force)
-	return ip
+// LANAddress skips the monitor, installed services, startup task and
+// session queries of a full dashboard refresh for tray and discovery.
+func (s *Server) LANAddress() (ip, mac string, port int) {
+	ip, mac = s.getLANInfoCached(false)
+	return ip, mac, s.activePort()
 }
 
 func (s *Server) getEndpointsCached(force bool) []protocol.NetworkEndpoint {
@@ -404,12 +403,10 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	debug.SetGCPercent(50)
 	go func() {
 		_, _ = s.getDisplaysCached(false)
-		_ = s.getLANIPCached(false)
+		_, _ = s.getLANInfoCached(false)
 		_ = capture.DetectCapabilities()
 		time.Sleep(600 * time.Millisecond)
-		runtime.GC()
-		debug.FreeOSMemory()
-		winapi.TrimWorkingSet()
+		s.releaseIdleMemory()
 	}()
 
 	// Watch host clipboard for BOTH text and screenshot images; skips clipboard open & PNG encode
@@ -417,14 +414,10 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	go s.clipSync.Watch(runCtx, s.hasActiveSessions, func(text string) {
 		s.broadcastControl(protocol.ControlMessage{Type: "clipboard", Text: text})
 	}, func(pngBytes []byte) {
-		if !s.hasActiveSessions() {
+		id := uuid.NewString()[:8]
+		if !s.cacheClipboardImage(pngBytes) {
 			return
 		}
-		id := uuid.NewString()[:8]
-		s.clipImgMu.Lock()
-		s.clipImgID = id
-		s.clipImgPNG = pngBytes
-		s.clipImgMu.Unlock()
 		s.broadcastControl(protocol.ControlMessage{Type: "clipboard_img", ImageID: id})
 	})
 
@@ -525,21 +518,38 @@ func (s *Server) DisconnectAll() {
 	}
 }
 
+func (s *Server) releaseIdleMemory() {
+	if !s.hasActiveSessions() {
+		// FreeOSMemory already performs a GC. Never force a working-set
+		// trim during a stream or when closing an unrelated UI process.
+		debug.FreeOSMemory()
+	}
+}
+
+func (s *Server) cacheClipboardImage(data []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sessions) == 0 {
+		return false
+	}
+	s.clipImgPNG = data
+	return true
+}
+
 func (s *Server) removeSession(id string) {
 	s.mu.Lock()
 	delete(s.sessions, id)
 	idle := len(s.sessions) == 0
+	if idle {
+		s.clipImgPNG = nil
+	}
 	s.mu.Unlock()
 	if idle {
 		// Safety guarantee: ALWAYS turn off physical privacy screen when the last remote session ends!
 		if s.privacy != nil && s.privacy.Enabled() {
 			_ = s.privacy.SetEnabled(false)
 		}
-		go func() {
-			runtime.GC()
-			debug.FreeOSMemory()
-			winapi.TrimWorkingSet()
-		}()
+		go s.releaseIdleMemory()
 	}
 	s.notifyStateChanged()
 }
@@ -875,9 +885,9 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		s.clipImgMu.RLock()
+		s.mu.RLock()
 		data := s.clipImgPNG
-		s.clipImgMu.RUnlock()
+		s.mu.RUnlock()
 		if len(data) == 0 {
 			http.NotFound(w, r)
 			return
@@ -890,17 +900,17 @@ func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "被控端已关闭远程控制权限", http.StatusForbidden)
 			return
 		}
-		data, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
-		if err != nil || len(data) < 16 {
-			http.Error(w, "invalid image payload", http.StatusBadRequest)
+		if r.ContentLength > winapi.MaxClipboardPNG {
+			http.Error(w, "image too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		if err := s.clipSync.ApplyRemoteImage(data); err != nil {
-			http.Error(w, "apply clipboard image failed: "+err.Error(), http.StatusInternalServerError)
+		body := &io.LimitedReader{R: r.Body, N: winapi.MaxClipboardPNG}
+		if err := s.clipSync.ApplyRemoteImage(body); err != nil {
+			http.Error(w, "apply clipboard image failed: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bytes": len(data)})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "bytes": winapi.MaxClipboardPNG - body.N})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
@@ -924,6 +934,11 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 	s.mu.RUnlock()
 
 	ip, mac := s.getLANInfoCached(forceRefresh)
+	endpoints := s.getEndpointsCached(forceRefresh)
+	ips := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		ips = append(ips, ep.IP)
+	}
 	return DashboardSnapshot{
 		Standby:           winapi.StandbyInstalled(),
 		PeerID:            s.IdentityID(),
@@ -934,8 +949,8 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		SystemName:        systemName(),
 		NamePrompted:      cfg.NamePrompted,
 		LANIP:             ip,
-		LANIPs:            discovery.GetAllLANIPs(),
-		Endpoints:         s.getEndpointsCached(forceRefresh),
+		LANIPs:            ips,
+		Endpoints:         endpoints,
 		LANMAC:            mac,
 		Port:              s.activePort(),
 		ExpectedPort:      cfg.Port,

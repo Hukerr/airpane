@@ -803,9 +803,8 @@ html.is-fullscreen.is-gamemode .titlebar {
   object-fit: contain;
   background: #000;
   display: block;
-  will-change: transform;
-  transform: translateZ(0);
-  backface-visibility: hidden;
+  /* The video is already composited by WebView2. Let it use a native
+     overlay when possible and retire the layer on detach. */
 }
 
 /* ================= Control Center Popover ================= */

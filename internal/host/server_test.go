@@ -467,7 +467,10 @@ func TestRTPNormalizerContinuity(t *testing.T) {
 	}
 
 	// Replay cached static Frame 1 (Office dup_frames=0 safety net)
-	replayed := n.NormalizeReplayFrame([]*rtp.Packet{f1p1, f1p2, f1p3})
+	var replayed []rtp.Packet
+	n.ReplayFrame([]*rtp.Packet{f1p1, f1p2, f1p3}, func(p *rtp.Packet) {
+		replayed = append(replayed, *p)
+	})
 	if len(replayed) != 3 {
 		t.Fatalf("expected 3 replayed packets, got %d", len(replayed))
 	}

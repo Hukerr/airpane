@@ -20,14 +20,17 @@ import (
 )
 
 // AudioBroadcaster captures Windows system audio via WASAPI Loopback once and fans out
-// low-latency 20ms Opus RTP packets to all subscribed WebRTC client sessions.
+// low-latency 10ms Opus RTP packets to all subscribed WebRTC client sessions.
 // Automatically self-heals if the Windows default audio endpoint changes (e.g. plugging in headphones).
 type AudioBroadcaster struct {
-	mu      sync.Mutex
-	subs    map[string]func(*rtp.Packet)
-	cancel  context.CancelFunc
-	running bool
-	gen     uint64
+	mu   sync.Mutex
+	subs map[string]func(*rtp.Packet)
+	// Replaced on subscription changes. Never retain a removed callback
+	// in the unused tail of an audio reader's scratch slice.
+	listeners []func(*rtp.Packet)
+	cancel    context.CancelFunc
+	running   bool
+	gen       uint64
 }
 
 func NewAudioBroadcaster() *AudioBroadcaster {
@@ -36,7 +39,20 @@ func NewAudioBroadcaster() *AudioBroadcaster {
 	}
 }
 
-// Subscribe registers an audio listener for a session and starts WASAPI+Opus capture if needed.
+func (b *AudioBroadcaster) snapshotLocked() {
+	if len(b.subs) == 0 {
+		b.listeners = nil
+		return
+	}
+	listeners := make([]func(*rtp.Packet), 0, len(b.subs))
+	for _, cb := range b.subs {
+		listeners = append(listeners, cb)
+	}
+	b.listeners = listeners
+}
+
+// Subscribe starts WASAPI+Opus capture on demand. The callback can edit
+// RTP headers but must consume the read-only payload before it returns.
 func (b *AudioBroadcaster) Subscribe(sessionID string, cb func(*rtp.Packet)) error {
 	caps := DetectCapabilities()
 	if caps.FFmpegPath == "" || !caps.HasOpus {
@@ -45,6 +61,7 @@ func (b *AudioBroadcaster) Subscribe(sessionID string, cb func(*rtp.Packet)) err
 
 	b.mu.Lock()
 	b.subs[sessionID] = cb
+	b.snapshotLocked()
 	needStart := !b.running
 	var myGen uint64
 	var ctx context.Context
@@ -67,7 +84,10 @@ func (b *AudioBroadcaster) Subscribe(sessionID string, cb func(*rtp.Packet)) err
 // Unsubscribe removes a session's audio listener and stops capture when no listeners remain.
 func (b *AudioBroadcaster) Unsubscribe(sessionID string) {
 	b.mu.Lock()
-	delete(b.subs, sessionID)
+	if _, ok := b.subs[sessionID]; ok {
+		delete(b.subs, sessionID)
+		b.snapshotLocked()
+	}
 	shouldStop := len(b.subs) == 0 && b.running
 	var cancel context.CancelFunc
 	if shouldStop {
@@ -91,6 +111,7 @@ func (b *AudioBroadcaster) Stop() {
 	b.running = false
 	b.gen++
 	b.subs = make(map[string]func(*rtp.Packet))
+	b.listeners = nil
 	b.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -213,41 +234,47 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 	}()
 
 	buf := make([]byte, 2048)
-	cbs := make([]func(*rtp.Packet), 0, 2)
+	var pkt rtp.Packet
 	for {
 		n, err := udpConn.Read(buf)
 		if err != nil {
 			break
 		}
-		var pkt rtp.Packet
+		pkt = rtp.Packet{}
 		if err := pkt.Unmarshal(buf[:n]); err != nil {
 			continue
 		}
 
-		// Snapshot subscriber list under lock (guarded by generation ID so stale runs never leak packets)
 		b.mu.Lock()
-		if b.gen != myGen || len(b.subs) == 0 {
+		if b.gen != myGen {
 			b.mu.Unlock()
-			continue
+			break
 		}
-		cbs = cbs[:0]
-		for _, cb := range b.subs {
-			cbs = append(cbs, cb)
-		}
+		callbacks := b.listeners
 		b.mu.Unlock()
-
-		// Single subscriber consumes & normalizes pkt synchronously via WriteRTP before next Read.
-		if len(cbs) == 1 {
-			cbs[0](&pkt)
-		} else {
-			for _, cb := range cbs {
-				cbsCopy := pkt.Clone()
-				cb(cbsCopy)
-			}
-		}
+		deliverAudio(&pkt, callbacks)
 	}
 
 	runCancel()
 	<-ffmpegDone
 	<-wasapiDone
+}
+
+// The socket buffer is valid through all synchronous writes. The normalizer
+// for each viewer needs the original SSRC, timestamp and sequence number.
+func deliverAudio(pkt *rtp.Packet, callbacks []func(*rtp.Packet)) {
+	source := *pkt
+	if len(callbacks) == 1 && len(source.Extensions) == 0 && len(source.CSRC) == 0 {
+		callbacks[0](pkt)
+		*pkt = source
+		return
+	}
+	for _, cb := range callbacks {
+		*pkt = source
+		if len(source.Extensions) != 0 || len(source.CSRC) != 0 {
+			pkt.Header = source.Header.Clone()
+		}
+		cb(pkt)
+	}
+	*pkt = source
 }

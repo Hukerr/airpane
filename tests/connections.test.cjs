@@ -595,6 +595,131 @@ function session() {
   return { ...fixture, requests };
 }
 
+test('a minimized dashboard hides the PIN and skips refresh until fully visible', () => {
+  const { context, model } = hub();
+  const work = [];
+  Object.assign(model, { view: 'device', hostSnap: {}, minimized: true });
+  context.revealLocalPin = reveal => work.push('pin:' + reveal);
+  context.refreshState = () => work.push('state');
+  context.offerSetup = () => work.push('setup');
+  context.runDiscover = () => work.push('scan');
+  context.dashboardVisibilityChanged();
+  context.refreshDashboard();
+  context.refreshDevices();
+  context.document.hidden = true;
+  model.minimized = false;
+  context.dashboardVisibilityChanged();
+  assert.deepEqual(work, ['pin:false']);
+  context.document.hidden = false;
+  context.dashboardVisibilityChanged();
+  context.dashboardVisibilityChanged();
+  assert.deepEqual(work, ['pin:false', 'state', 'setup', 'scan']);
+});
+
+test('a late control channel pauses only video while minimized, restores once and releases all tracks on close', async () => {
+  const { context, model, element, timers } = session();
+  const messages = [], stopped = [];
+  context.window.__onMinimized(true);
+  await context.connect();
+  const pc = model.pc, ctrl = model.ctrlDC;
+  const video = element('remoteVideo'), audio = element('remoteAudio');
+  const videoStream = video.srcObject, audioStream = audio.srcObject;
+  videoStream.getTracks = () => [{ stop: () => stopped.push('video') }];
+  audioStream.getTracks = () => [{ stop: () => stopped.push('audio') }];
+  ctrl.send = raw => messages.push(JSON.parse(raw));
+  pc.connectionState = 'connected';
+  pc.onconnectionstatechange();
+  ctrl.readyState = 'open';
+  ctrl.onopen();
+  model.iceWatchdogTimer();
+  assert.equal(model.phase, 'connecting');
+  assert.equal(timers.get(model.pauseTimer), 1200);
+  model.pauseTimer();
+  assert.equal(video.srcObject, null);
+  assert.equal(audio.srcObject, audioStream);
+  assert.deepEqual(stopped, []);
+  context.document.hidden = true;
+  context.window.__onMinimized(false);
+  assert.equal(video.srcObject, null);
+  context.document.hidden = false;
+  context.syncSessionVisibility();
+  context.syncSessionVisibility();
+  assert.equal(video.srcObject, videoStream);
+  model.iceWatchdogTimer();
+  assert.equal(model.phase, 'connecting');
+  assert.ok(timers.get(model.iceWatchdogTimer) > 11000);
+  assert.deepEqual(messages, [{ t: 'set_stream', pause: true }, { t: 'set_stream', pause: false }]);
+  context.window.__onMinimized(true);
+  model.pauseTimer();
+  context.disconnect(false);
+  assert.deepEqual(stopped, ['video', 'audio']);
+  for (const obj of [pc.ontrack, pc.onconnectionstatechange, ctrl.onmessage, ctrl.onclose,
+    model.pc, model.videoStream, model.audioReceiver, model.videoReceiver, video.srcObject, audio.srcObject]) {
+    assert.equal(obj, null);
+  }
+});
+
+test('brief minimization and stale timers never pause a new session', async () => {
+  const { context, model, element, timers } = session();
+  await context.connect();
+  const sent = [];
+  model.ctrlDC.readyState = 'open';
+  model.ctrlDC.send = raw => sent.push(JSON.parse(raw));
+  context.window.__onMinimized(true);
+  const first = model.pauseTimer;
+  context.window.__onMinimized(false);
+  assert.equal(timers.has(first), false);
+  context.window.__onMinimized(true);
+  const second = model.pauseTimer;
+  first();
+  assert.equal(model.pauseTimer, second);
+  assert.equal(sent.length, 0);
+  context.disconnect(false);
+  assert.equal(timers.has(second), false);
+  await context.connect();
+  model.ctrlDC.readyState = 'open';
+  second();
+  assert.equal(element('remoteVideo').srcObject, model.videoStream);
+  assert.equal(model.videoPaused, false);
+});
+
+test('screenshot sends one native PNG blob, clears its canvas and discards results from closed sessions', async () => {
+  const { context, model, element } = session();
+  model.screenshotToken = 'window';
+  const video = element('remoteVideo');
+  Object.assign(video, { videoWidth: 3840, videoHeight: 2160 });
+  let finish, draws = 0;
+  const calls = [], notices = [];
+  const canvas = {
+    getContext() { return { drawImage(v, x, y, w, h) {
+      assert.equal(v, video);
+      assert.deepEqual([x, y, w, h], [0, 0, 3840, 2160]);
+      draws++;
+    } }; },
+    toBlob(done, type) { assert.equal(type, 'image/png'); finish = done; },
+  };
+  context.document.createElement = () => canvas;
+  context.showToast = msg => notices.push(msg);
+  context.fetch = async (url, req) => { calls.push({url, req}); return { ok: true }; };
+  const png = new Blob(['bytes'], { type: 'image/png' });
+  const first = context.captureScreenshotToClipboard();
+  await context.captureScreenshotToClipboard();
+  assert.equal(draws, 1);
+  assert.deepEqual([canvas.width, canvas.height], [0, 0]);
+  finish(png);
+  await first;
+  assert.equal(calls[0].url, '/api/screenshot');
+  assert.equal(calls[0].req.headers['X-AirPane-Screenshot'], 'window');
+  assert.equal(calls[0].req.body, png);
+  assert.match(notices.at(-1), /3840×2160/);
+  const second = context.captureScreenshotToClipboard();
+  model.connGen++;
+  finish(png);
+  await second;
+  assert.equal(calls.length, 1);
+  assert.equal(model.capturing, false);
+});
+
 test('LAN presets use both refresh rates, native resolution and hardware limits', () => {
   const { context } = session();
   const nv = { backend: 'nvenc', max_fps_cap: 144, max_bitrate_kbps: 100000 };

@@ -1216,7 +1216,7 @@ function renderNameField() {
 
 function openNameDialog(first = false) {
   const h = app.hostSnap;
-  if (!h || $('networkDialog').open || $('nameDialog').open || document.hidden) return false;
+  if (!h || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return false;
   if (first && (naming.offered || h.name_prompted !== false || app.view !== 'device' ||
       app.cmOpen || $('inlinePinInput').value || document.querySelector?.('.modal-backdrop:not(.hidden)'))) return false;
   naming.first = first;
@@ -1703,13 +1703,13 @@ function renderNetworkChoice() {
 }
 
 async function checkNetwork(manual = false) {
-  if (network.busy || $('networkDialog').open || $('nameDialog').open || document.hidden) return;
+  if (network.busy || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return;
   if (!network.checking) {
     network.checking = apiPost('/api/hub/host/network', {}).catch(() => null)
       .finally(() => { network.checking = null; });
   }
   const response = await network.checking;
-  if (network.busy || $('networkDialog').open || $('nameDialog').open || document.hidden) return;
+  if (network.busy || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return;
   network.failed = !response?.ok || !Array.isArray(response.access?.networks);
   if (network.failed) {
     network.access = null;
@@ -2188,6 +2188,40 @@ function bindEvents() {
   });
 }
 
+function dashboardHidden() {
+  return app.minimized || document.hidden;
+}
+
+function refreshDashboard() {
+  if (dashboardHidden()) return;
+  refreshState(false);
+}
+
+function refreshDevices() {
+  if (dashboardHidden() || app.view !== 'device' || app.cmOpen) return;
+  offerSetup();
+  runDiscover(false, true);
+}
+
+let wasDashboardHidden = false;
+function dashboardVisibilityChanged() {
+  const hidden = !!dashboardHidden();
+  if (hidden === wasDashboardHidden) return;
+  wasDashboardHidden = hidden;
+  if (hidden) {
+    revealLocalPin(false);
+    return;
+  }
+  if (!app.hostSnap) {
+    // First launch while minimized. Ask about naming before networking.
+    refreshState(false).then(offerSetup);
+    runDiscover();
+    return;
+  }
+  refreshDashboard();
+  refreshDevices();
+}
+
 async function boot() {
   // Prevent dragging files onto Hub WebView2 from replacing the UI with file:/// navigation
   window.addEventListener('dragover', (e) => e.preventDefault());
@@ -2195,18 +2229,22 @@ async function boot() {
 
   await loadPrefs();
   bindEvents();
-  await Promise.all([refreshState(false).then(offerSetup), runDiscover(), syncUpdateStatusOnBoot()]);
-  setInterval(() => refreshState(false), 3000);
-  const refreshDevices = () => {
-    if (document.hidden || app.view !== 'device' || app.cmOpen) return;
-    offerSetup();
-    runDiscover(false, true);
+  window.__onMinimized = minimized => {
+    app.minimized = minimized;
+    dashboardVisibilityChanged();
   };
+  if (window.hubIsMinimized) {
+    try { app.minimized = await window.hubIsMinimized(); } catch (_) {}
+  }
+  wasDashboardHidden = !!dashboardHidden();
+  document.addEventListener('visibilitychange', dashboardVisibilityChanged);
+  if (!dashboardHidden()) {
+    await Promise.all([refreshState(false).then(offerSetup), runDiscover(), syncUpdateStatusOnBoot()]);
+  } else {
+    await syncUpdateStatusOnBoot();
+  }
+  setInterval(refreshDashboard, 3000);
   setInterval(refreshDevices, 12000);
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) revealLocalPin(false);
-    else refreshDevices();
-  });
   window.addEventListener('online', refreshDevices);
 }
 
