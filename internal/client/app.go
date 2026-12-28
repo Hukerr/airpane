@@ -265,13 +265,14 @@ func Run(opts LaunchOptions) error {
 
 	_ = w.Bind("clientGetBootstrap", func() map[string]any {
 		return map[string]any{
-			"version":    protocol.Version,
-			"config":     cfgStore.Get(),
-			"options":    opts,
-			"managed":    managed,
-			"prefs":      protocol.LoadUIPrefs(),
-			"maximized":  winapi.IsWindowMaximized(hwnd),
-			"fullscreen": fsCtrl.IsFullscreen(),
+			"version":      protocol.Version,
+			"config":       cfgStore.Get(),
+			"options":      opts,
+			"managed":      managed,
+			"prefs":        protocol.LoadUIPrefs(),
+			"maximized":    winapi.IsWindowMaximized(hwnd),
+			"fullscreen":   fsCtrl.IsFullscreen(),
+			"refresh_rate": winapi.WindowRefreshRate(hwnd),
 		}
 	})
 	_ = w.Bind("clientSaveUIPrefs", func(patchJSON string) map[string]any {
@@ -299,7 +300,7 @@ func Run(opts LaunchOptions) error {
 			})
 		}()
 	})
-	_ = w.Bind("clientSaveConfig", func(hostAddr, hostMAC, peerID string, fps, bitrateKbps, maxHeight int, codec, profile string, hookHotkeys, hardwareCursor, autoConnect bool) error {
+	_ = w.Bind("clientSaveConfig", func(hostAddr, hostMAC, peerID string, fps, bitrateKbps, maxHeight int, codec, profile string, hookHotkeys, hardwareCursor, autoConnect, autoPreset bool) error {
 		return cfgStore.Save(ClientConfig{
 			HostAddr:       hostAddr,
 			HostMAC:        hostMAC,
@@ -312,6 +313,7 @@ func Run(opts LaunchOptions) error {
 			HookHotkeys:    hookHotkeys,
 			HardwareCursor: hardwareCursor,
 			AutoConnect:    autoConnect,
+			AutoPreset:     autoPreset,
 		})
 	})
 	_ = w.Bind("clientWakeHost", func(mac string) error {

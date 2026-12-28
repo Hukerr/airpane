@@ -795,7 +795,7 @@ html.is-fullscreen.is-gamemode .titlebar {
 }
 .viewport.hide-cursor, .viewport.hide-cursor #remoteVideo { cursor: none !important; }
 .viewport.fit-native { overflow: auto; align-items: flex-start; justify-content: flex-start; }
-.viewport.fit-native #remoteVideo { width: auto; height: auto; object-fit: none; }
+.viewport.fit-native #remoteVideo { flex: none; object-fit: fill; }
 .viewport.fit-fill #remoteVideo { object-fit: fill; }
 #remoteVideo {
   width: 100%;

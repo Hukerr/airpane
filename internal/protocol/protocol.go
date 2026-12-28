@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	Version              = "1.2.0"
+	Version              = "1.2.1-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
@@ -162,7 +162,7 @@ type StreamConfig struct {
 	FPS         int    `json:"fps"`
 	BitrateKbps int    `json:"bitrate_kbps"`
 	Codec       string `json:"codec"`      // "auto" / "h265" / "h264"
-	Profile     string `json:"profile"`    // "office" (event-driven VBR CQ16) or "game" (constant FPS CBR)
+	Profile     string `json:"profile"`    // office, remote (bandwidth saving), game (constant frame rate)
 	MaxHeight   int    `json:"max_height"` // 0 = native, or 1080 / 1440 / 2160
 	Audio       bool   `json:"audio"`
 	DrawMouse   *bool  `json:"draw_mouse,omitempty"` // nil/false = 0ms hardware local cursor; true = embed remote cursor in video

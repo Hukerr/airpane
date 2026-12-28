@@ -506,6 +506,56 @@ func TestIntelQSVAndHardwareLimits(t *testing.T) {
 	}
 }
 
+func TestLANVideoPresets(t *testing.T) {
+	intel := Capabilities{HasDDAGrab: true, HasVPPQSV: true, HasQSV: true, HasQSVHEVC: true, HasHEVC: true}
+	nvidia := Capabilities{HasDDAGrab: true, HasNVENC: true, HasScaleD3D11: true}
+	for _, tc := range []struct {
+		name, adapter, profile, codec string
+		caps                          Capabilities
+		hz, br                        int
+		want                          []string
+	}{
+		{"Intel H264 game", "Intel UHD", "game", "h264", intel, 60, 50000,
+			[]string{"-c:v h264_qsv", "-preset fast", "-bf 0", "-async_depth 1", "-low_delay_brc 0", "-b:v 40000k -maxrate 50000k -bufsize 5000k"}},
+		{"Intel H265 high refresh", "Intel UHD", "game", "h265", intel, 120, 40000,
+			[]string{"-c:v hevc_qsv", "-preset veryfast", "-b:v 32000k -maxrate 40000k -bufsize 5000k"}},
+		{"Intel office", "Intel UHD", "office", "h265", intel, 60, 30000,
+			[]string{"dup_frames=0", "-fps_mode passthrough", "-global_quality 18"}},
+		{"Intel Wi-Fi", "Intel UHD", "remote", "h264", intel, 60, 8000,
+			[]string{"dup_frames=0", "-fps_mode passthrough", "-global_quality 25", "-maxrate 8000k"}},
+		{"NVIDIA game", "NVIDIA GeForce", "game", "h264", nvidia, 60, 50000,
+			[]string{"-c:v h264_nvenc", "-preset p3", "-tune ull", "-bf 0", "-rc-lookahead 0",
+				"-rc vbr -b:v 40000k -maxrate 50000k -bufsize 5000k"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := protocol.DisplayInfo{Width: 1920, Height: 1080, RefreshRate: tc.hz, AdapterName: tc.adapter}
+			cfg := protocol.StreamConfig{FPS: tc.hz, BitrateKbps: tc.br, Codec: tc.codec, Profile: tc.profile}
+			candidates := NewVideoPipeline(d, cfg, nil, nil).buildCandidates(tc.caps, 50000)
+			if len(candidates) < 2 {
+				t.Fatal("missing GPU or fallback candidate")
+			}
+			gpu := strings.Join(candidates[0].args, " ")
+			for _, part := range tc.want {
+				if !strings.Contains(gpu, part) {
+					t.Errorf("missing %q in %s", part, gpu)
+				}
+			}
+			if tc.profile == "game" {
+				if !strings.Contains(gpu, "framerate=240") || !strings.Contains(gpu, ",select=") ||
+					!strings.Contains(gpu, fmt.Sprintf("-r %d -fps_mode cfr", tc.hz)) {
+					t.Errorf("incorrect game cadence: %s", gpu)
+				}
+			} else if strings.Contains(gpu, ",select=") {
+				t.Error("on-demand mode must not poll for constant-rate output")
+			}
+			fallback := strings.Join(candidates[1].args, " ")
+			if !strings.Contains(fallback, "hwdownload") || strings.Contains(fallback, ",select=") {
+				t.Errorf("unexpected fallback: %s", fallback)
+			}
+		})
+	}
+}
+
 func TestZeroCopyCandidatesQSVAndNVENCScale(t *testing.T) {
 	qsvCaps := Capabilities{
 		HasDDAGrab: true,

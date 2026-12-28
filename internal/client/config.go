@@ -16,7 +16,8 @@ type ClientConfig struct {
 	BitrateKbps    int    `json:"bitrate_kbps"`
 	MaxHeight      int    `json:"max_height"`
 	Codec          string `json:"codec"`   // "auto" (prefer H.265), "h264"
-	Profile        string `json:"profile"` // "office" (event-driven VBR) or "game" (constant FPS CBR)
+	Profile        string `json:"profile"` // office, game, remote
+	AutoPreset     bool   `json:"auto_preset"`
 	HookHotkeys    bool   `json:"hook_hotkeys"`
 	HardwareCursor bool   `json:"hardware_cursor"` // true = 0ms native local cursor + host draw_mouse=0 + shape sync
 	AutoConnect    bool   `json:"auto_connect"`
@@ -31,6 +32,7 @@ type rawClientConfigJSON struct {
 	MaxHeight      int    `json:"max_height"`
 	Codec          string `json:"codec"`
 	Profile        string `json:"profile"`
+	AutoPreset     *bool  `json:"auto_preset"`
 	HookHotkeys    *bool  `json:"hook_hotkeys"`
 	HardwareCursor *bool  `json:"hardware_cursor"`
 	AutoConnect    *bool  `json:"auto_connect"`
@@ -69,7 +71,10 @@ func defaultClientConfigPath() string {
 }
 
 func LoadConfigStore() *ConfigStore {
-	p := defaultClientConfigPath()
+	return loadConfigStore(defaultClientConfigPath())
+}
+
+func loadConfigStore(p string) *ConfigStore {
 	cfg := ClientConfig{
 		HostAddr:       "",
 		FPS:            60,
@@ -77,6 +82,7 @@ func LoadConfigStore() *ConfigStore {
 		MaxHeight:      0,
 		Codec:          "auto",
 		Profile:        "office",
+		AutoPreset:     true,
 		HookHotkeys:    true,
 		HardwareCursor: true,
 	}
@@ -98,6 +104,14 @@ func LoadConfigStore() *ConfigStore {
 			}
 			if loaded.Profile != "" {
 				cfg.Profile = loaded.Profile
+			}
+			if loaded.AutoPreset != nil {
+				cfg.AutoPreset = *loaded.AutoPreset
+			} else {
+				// Recognize only the previous native-resolution defaults.
+				cfg.AutoPreset = cfg.MaxHeight == 0 && cfg.FPS == 60 &&
+					((cfg.Profile == "office" && cfg.BitrateKbps == 25000) ||
+						(cfg.Profile == "game" && cfg.BitrateKbps == 40000))
 			}
 			if loaded.HookHotkeys != nil {
 				cfg.HookHotkeys = *loaded.HookHotkeys

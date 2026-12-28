@@ -497,6 +497,135 @@ function session() {
   return { ...fixture, requests };
 }
 
+test('LAN presets use both refresh rates, native resolution and hardware limits', () => {
+  const { context } = session();
+  const nv = { backend: 'nvenc', max_fps_cap: 144, max_bitrate_kbps: 100000 };
+  const qsv = { backend: 'qsv', max_fps_cap: 120, max_bitrate_kbps: 50000 };
+  const full = { width: 1920, height: 1080, refresh_rate: 100 };
+  const ultra = { width: 3840, height: 2160, refresh_rate: 144 };
+  const preset = (...args) => ({ ...context.streamPreset(...args) });
+  assert.deepEqual(preset('game', full, qsv, 144), { profile: 'game', fps: 100, bitrateKbps: 50000, maxHeight: 0 });
+  assert.equal(preset('game', full, nv, 75).fps, 75);
+  assert.equal(preset('game', full, qsv, 60).fps, 60);
+  assert.deepEqual(preset('game', ultra, nv), { profile: 'game', fps: 60, bitrateKbps: 80000, maxHeight: 0 });
+  assert.equal(preset('office', ultra, qsv).bitrateKbps, 50000);
+  assert.deepEqual(preset('game', ultra, null), { profile: 'game', fps: 30, bitrateKbps: 20000, maxHeight: 0 });
+  assert.deepEqual(preset('remote', full, nv), { profile: 'remote', fps: 60, bitrateKbps: 8000, maxHeight: 1080 });
+});
+
+test('first offer uses pinned bridge metadata, reconnect keeps a manual target', async () => {
+  const { context, model, requests } = session();
+  const original = context.fetch;
+  Object.assign(model, { bridge: 'http://127.0.0.1:4200/window', profile: 'game', autoPreset: true, viewerHz: 100 });
+  let reads = 0;
+  context.fetch = async (url, options) => {
+    if (!url.endsWith('/api/info')) return original(url, options);
+    assert.equal(url, model.bridge + '/api/info');
+    reads++;
+    return { ok: true, json: async () => ({
+      displays: [{ id: 1, width: 1920, height: 1080, refresh_rate: 120 }],
+      caps: { backend: 'qsv', max_fps_cap: 120, max_bitrate_kbps: 50000 },
+    }) };
+  };
+  await context.connect();
+  assert.equal(requests.at(-1).body.config.fps, 100);
+  assert.equal(requests.at(-1).body.config.bitrate_kbps, 50000);
+  Object.assign(model, { fps: 30, bitrateKbps: 16000, autoPreset: false });
+  await context.connect(true);
+  assert.equal(requests.at(-1).body.config.bitrate_kbps, 16000);
+  assert.equal(reads, 1);
+  context.fetch = async () => { throw new Error('old host'); };
+  assert.equal(await context.readPresetInfo(model.bridge), null);
+});
+
+test('quick mode changes undo the Wi-Fi resolution cap in one stream patch', () => {
+  const { context, model } = session();
+  model.displays = [{ id: 1, width: 2560, height: 1440, refresh_rate: 100 }];
+  model.hostCaps = { backend: 'qsv', max_fps_cap: 120, max_bitrate_kbps: 50000 };
+  model.ctrlDC = { readyState: 'open' };
+  context.updateProfileBtn = () => {};
+  context.applyProfileQuick('remote');
+  assert.equal(model.streamPatch.mh, 1080);
+  context.applyProfileQuick('game');
+  assert.deepEqual({ ...model.streamPatch }, { t: 'set_stream', pr: 'game', fps: 100, br: 50000, mh: 0 });
+});
+
+test('switching displays recalculates auto targets once and keeps manual or temporary limits', () => {
+  const { context, model } = session();
+  const sent = [];
+  Object.assign(model, {
+    profile: 'game', autoPreset: true, viewerHz: 100, displayId: 1,
+    displays: [{ id: 1, width: 1920, height: 1080, refresh_rate: 120 },
+      { id: 2, width: 3840, height: 2160, refresh_rate: 60 }],
+    hostCaps: { backend: 'nvenc', max_fps_cap: 144, max_bitrate_kbps: 100000 },
+    ctrlDC: { readyState: 'open', send: raw => sent.push(JSON.parse(raw)) },
+  });
+  context.renderMinimap = context.updateProfileBtn = context.updateWindowTitle = () => {};
+  context.switchToDisplay(2);
+  assert.deepEqual(sent, [{ t: 'release_all_keys' }, { t: 'switch_display', disp: 2, fps: 60, br: 80000 }]);
+  assert.equal(model.fps, 60);
+  context.switchToDisplay(1);
+  assert.deepEqual(sent.at(-1), { t: 'switch_display', disp: 1, fps: 100, br: 60000 });
+  model.autoPreset = false;
+  context.switchToDisplay(2);
+  assert.deepEqual(sent.at(-1), { t: 'switch_display', disp: 2 });
+  Object.assign(model, { autoPreset: true, abrActive: true, bitrateKbps: 12000 });
+  context.switchToDisplay(1);
+  assert.deepEqual(sent.at(-1), { t: 'switch_display', disp: 1 });
+  assert.equal(model.bitrateKbps, 12000);
+});
+
+test('temporary congestion limits only the current session when settings are saved', () => {
+  const { context, model } = session();
+  const saved = [];
+  model.fromHub = false;
+  context.window.clientSaveConfig = (...args) => saved.push(args);
+  context.setUserStreamTarget('game', 50000);
+  Object.assign(model, { profile: 'remote', bitrateKbps: 12000, autoPreset: true, abrActive: true });
+  context.persistClientConfig();
+  assert.equal(saved[0][4], 50000);
+  assert.equal(saved[0][7], 'game');
+  assert.equal(saved[0][11], true);
+  assert.equal(model.bitrateKbps, 12000);
+  assert.equal(model.profile, 'remote');
+  context.disconnect(false);
+  assert.equal(model.profile, 'game');
+  assert.equal(model.bitrateKbps, 50000);
+});
+
+test('VBR recovery waits for active clean video, restores the requested profile, and expires a congestion ceiling', () => {
+  const { context, model } = session();
+  context.setUserStreamTarget('game', 50000);
+  Object.assign(model, { profile: 'remote', bitrateKbps: 40000, abrActive: true, abrCeilingKbps: 40000, abrLastStepUpAt: 1000 });
+  const tick = (ms, mbps = 5) => context.recoverStreamQuality(ms, mbps, 2, 0, 2);
+  for (let i = 0; i < 20; i++) assert.equal(tick(30000 + i * 1000), null);
+  for (let i = 0; i < 20; i++) assert.equal(tick(122000 + i * 1000, 0), null);
+  for (let i = 0; i < 11; i++) assert.equal(tick(145000 + i * 1000), null);
+  assert.deepEqual({ ...tick(156000) }, { t: 'set_stream', br: 50000, pr: 'game' });
+  assert.equal(model.abrActive, false);
+  assert.equal(context.computeAutoBitrateStep('game', 50000, 2, 3, 0, 2), null);
+  assert.equal(context.computeAutoBitrateStep('game', 50000, 25, 6, 0.15, 2).severity, 'severe');
+  assert.equal(context.computeDynamicJitterTargets('game', 2, 0, 4).videoMs, 0);
+  assert.equal(context.computeDynamicJitterTargets('game', 20, 2, 4).videoMs, 12);
+});
+
+test('native pixel view accounts for Windows DPI and releases the override on fit', () => {
+  const { context, model, element } = session();
+  const video = element('remoteVideo');
+  Object.assign(video, { videoWidth: 1920, videoHeight: 1080 });
+  model.fitMode = 'none';
+  for (const scale of [1, 1.25, 1.5, 2]) {
+    context.window.devicePixelRatio = scale;
+    context.syncNativeSize();
+    assert.equal(video.style.width, (1920 / scale) + 'px');
+    assert.equal(video.style.height, (1080 / scale) + 'px');
+  }
+  model.fitMode = 'contain';
+  context.syncNativeSize();
+  assert.equal(video.style.width, '');
+  assert.equal(video.style.height, '');
+});
+
 test('standalone discovery keeps the selected identity and saves no PIN', async () => {
   const { context, model, element } = session();
   model.standalone = true;

@@ -85,8 +85,10 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		drawMouse = "1"
 	}
 	br := fmt.Sprintf("%dk", brKbps)
-	// Tight ~50ms VBV buffer for NVENC, ~62ms for QSV/AMF (reduces IDR bursts on Wi-Fi/NAT routers);
-	// safer 250ms buffer for CPU libx264 so IDR never VBV-underflows!
+	// VBV rate-control budgets. No lookahead or B frames on the interactive path.
+	// Let complex game frames use the full peak while simpler frames
+	// leave headroom. Both hardware encoders need a target below maxrate.
+	gameTarget := fmt.Sprintf("%dk", brKbps*4/5)
 	hwBufSize := fmt.Sprintf("%dk", max(brKbps/20, 1000))
 	midHWBufSize := fmt.Sprintf("%dk", max(brKbps/16, 1200))
 	swBufSize := fmt.Sprintf("%dk", max(brKbps/4, 3000))
@@ -108,13 +110,23 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		rcTag = "VBR"
 	}
 
+	// Use the faster presets only for high pixel rates or the low-bandwidth mode.
+	nvPreset, qsvPreset := "p3", "fast"
+	if isLowBandwidth || int64(p.Display.Width)*int64(p.Display.Height)*int64(fps) > 2560*1440*60 {
+		nvPreset, qsvPreset = "p1", "veryfast"
+	}
+	qsvLabel := "VBR"
+	if isOffice {
+		qsvLabel = "ICQ"
+	}
+
 	buildNVENC := func(codec, profile string, forceGPU0 bool) []string {
 		args := []string{"-c:v", codec}
 		if forceGPU0 {
 			args = append(args, "-gpu", "0")
 		}
 		args = append(args,
-			"-preset", "p1",
+			"-preset", nvPreset,
 			"-tune", "ull",
 			"-zerolatency", "1",
 			"-delay", "0",
@@ -149,10 +161,10 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		} else {
 			args = append(args,
 				"-spatial-aq", "0",
-				"-rc", "cbr",
-				"-b:v", br,
+				"-rc", "vbr",
+				"-b:v", gameTarget,
 				"-maxrate", br,
-				"-bufsize", hwBufSize,
+				"-bufsize", fmt.Sprintf("%dk", max(1000, brKbps/10)),
 			)
 		}
 		return args
@@ -169,12 +181,18 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		if isOffice {
 			scenario = "displayremoting"
 		}
+		// LowDelayBRC asks the driver to enforce a fixed frame size and is
+		// incompatible with VBR on some Intel drivers. Keep queue depth at one.
+		lowDelayBRC := "0"
+		if isOffice {
+			lowDelayBRC = "1"
+		}
 		args := []string{
 			"-c:v", codec,
-			"-preset", "veryfast",
+			"-preset", qsvPreset,
 			"-scenario", scenario,
 			"-async_depth", "1",
-			"-low_delay_brc", "1",
+			"-low_delay_brc", lowDelayBRC,
 			"-mbbrc", "0",
 			"-extbrc", "0",
 			"-bf", "0",
@@ -191,13 +209,15 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			args = append(args, "-look_ahead", "0", "-max_dec_frame_buffering", "1")
 		}
 		if isOffice {
-			q := "20"
+			q := "18"
 			if isLowBandwidth {
 				q = "25"
 			}
 			args = append(args, "-global_quality", q, "-maxrate", br, "-bufsize", midHWBufSize)
 		} else {
-			args = append(args, "-b:v", br, "-maxrate", br, "-bufsize", midHWBufSize)
+			// Preserve detail in large desktop keyframes without a deep buffer.
+			vbv := fmt.Sprintf("%dk", max(1200, min(brKbps/8, 5000)))
+			args = append(args, "-b:v", gameTarget, "-maxrate", br, "-bufsize", vbv)
 		}
 		return args
 	}
@@ -280,12 +300,12 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		switch {
 		case caps.HasNVENCHEVC:
 			encBackend = "nvenc"
-			encName = fmt.Sprintf("H.265 NVENC %s", rcTag)
+			encName = "H.265 NVENC VBR"
 			encArgsZeroCopy = buildNVENC("hevc_nvenc", "main", false)
 			encArgsCPU = buildNVENC("hevc_nvenc", "main", true)
 		case caps.HasQSVHEVC:
 			encBackend = "qsv"
-			encName = fmt.Sprintf("H.265 QSV %s", rcTag)
+			encName = fmt.Sprintf("H.265 QSV %s", qsvLabel)
 			encArgsCPU = buildQSV(true)
 		case caps.HasAMFHEVC:
 			encBackend = "amf"
@@ -301,12 +321,12 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		switch {
 		case caps.HasNVENC:
 			encBackend = "nvenc"
-			encName = fmt.Sprintf("H.264 High NVENC %s", rcTag)
+			encName = "H.264 High NVENC VBR"
 			encArgsZeroCopy = buildNVENC("h264_nvenc", "high", false)
 			encArgsCPU = buildNVENC("h264_nvenc", "high", true)
 		case caps.HasQSV:
 			encBackend = "qsv"
-			encName = fmt.Sprintf("H.264 High QSV %s", rcTag)
+			encName = fmt.Sprintf("H.264 High QSV %s", qsvLabel)
 			encArgsCPU = buildQSV(false)
 		case caps.HasAMF:
 			encBackend = "amf"
@@ -340,7 +360,11 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		if p.Display.Height > 0 && p.Display.Width > 0 {
 			scaledW = max(((p.Display.Width*scaledH)/p.Display.Height)&^1, 2)
 		}
-		scaleBT709 = fmt.Sprintf(",scale=-2:%d:flags=fast_bilinear:out_color_matrix=bt709", scaledH)
+		filter := "bicubic"
+		if isLowBandwidth || encBackend == "x264" {
+			filter = "fast_bilinear"
+		}
+		scaleBT709 = fmt.Sprintf(",scale=-2:%d:flags=%s:out_color_matrix=bt709", scaledH, filter)
 	}
 
 	// Office mode uses dup_frames=0 + passthrough -> ZERO frames captured/encoded on static screens!
@@ -364,6 +388,17 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		isNvidiaAdapter := strings.Contains(lowAdapter, "nvidia")
 		isIntelAdapter := strings.Contains(lowAdapter, "intel")
 
+		// DDA can wait half a poll interval for a desktop change. Poll more
+		// often on zero-copy paths, discard extra surfaces before GPU work,
+		// and keep the encoder and RTP clock at the negotiated frame rate.
+		gpuRate, cadence, gpuTiming := ddaRate, "", fpsModeArgs
+		pixels := p.Display.Width * p.Display.Height
+		if isGame && (pixels <= 2560*1440 || (encBackend == "nvenc" && pixels <= 3840*2160)) {
+			gpuRate = min(fps*4, 240)
+			cadence = fmt.Sprintf(",select='isnan(prev_selected_t)+gt(floor(t*%d),floor(prev_selected_t*%d))'", fps, fps)
+			gpuTiming = []string{"-r", strconv.Itoa(fps), "-fps_mode", "cfr"}
+		}
+
 		// Fast zero-copy path A: NVIDIA monitor + NVENC (native OR GPU scale_d3d11 downscale -> 100% VRAM!)
 		if encBackend == "nvenc" && len(encArgsZeroCopy) > 0 && isNvidiaAdapter && (!hasDownscale || (caps.HasScaleD3D11 && scaledW > 0 && scaledH > 0)) {
 			scaleFilter := ""
@@ -371,7 +406,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 				scaleFilter = fmt.Sprintf(",scale_d3d11=width=%d:height=%d:format=nv12", scaledW, scaledH)
 			}
 			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s%s[out]",
-				p.Display.OutputIdx, ddaRate, drawMouse, dupFlag, scaleFilter)
+				p.Display.OutputIdx, gpuRate, drawMouse, dupFlag, cadence+scaleFilter)
 			args := []string{
 				"-hide_banner", "-loglevel", "warning",
 				"-fflags", "nobuffer", "-flags", "low_delay",
@@ -380,7 +415,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 				"-filter_complex", fc,
 				"-map", "[out]",
 			}
-			args = append(args, fpsModeArgs...)
+			args = append(args, gpuTiming...)
 			args = append(args, encArgsZeroCopy...)
 			args = append(args, rtpOutArgs...)
 			grabTag := "DXGI 零拷贝"
@@ -401,8 +436,8 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			if hasDownscale && scaledW > 0 && scaledH > 0 {
 				vppArgs = fmt.Sprintf("w=%d:h=%d:%s", scaledW, scaledH, vppArgs)
 			}
-			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s,hwmap=derive_device=qsv:extra_hw_frames=16,format=qsv,vpp_qsv=%s[out]",
-				p.Display.OutputIdx, ddaRate, drawMouse, dupFlag, vppArgs)
+			fc := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%s:dup_frames=%s%s,hwmap=derive_device=qsv:extra_hw_frames=16,format=qsv,vpp_qsv=%s[out]",
+				p.Display.OutputIdx, gpuRate, drawMouse, dupFlag, cadence, vppArgs)
 			args := []string{
 				"-hide_banner", "-loglevel", "warning",
 				"-fflags", "nobuffer", "-flags", "low_delay",
@@ -412,7 +447,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 				"-filter_complex", fc,
 				"-map", "[out]",
 			}
-			args = append(args, fpsModeArgs...)
+			args = append(args, gpuTiming...)
 			args = append(args, encArgsCPU...)
 			args = append(args, rtpOutArgs...)
 			grabTag := "DXGI 零拷贝"

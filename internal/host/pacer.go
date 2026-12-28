@@ -2,39 +2,27 @@
 
 package host
 
-import (
-	"time"
-)
+import "time"
 
-// rtpBurstPacer smooths large single-frame RTP bursts (such as IDR keyframes or sharp scene
-// cuts) so home router / Wi-Fi / userspace TUN tail-drop queues are not overwhelmed by hundreds
-// of back-to-back 1200-byte packets emitted in <0.3 ms.
-//
-// Design invariants:
-//   - Small interactive P-frames (<= pacerFreeBurstPkts) incur ZERO delay.
-//   - Batch sizes and minimum sleep (>= 600us) are tuned for Windows 1ms timer quantization
-//     so an IDR triggers only a few clean sleeps instead of dozens of overshooting micro-sleeps.
-//   - Per-frame budget is enforced against ACTUAL wall-clock elapsed time since the first
-//     packet of the frame (<= 6 ms and <= 40% of one frame interval), so OS timer overshoot
-//     or preemption can never push a frame past its latency budget.
-//
-// Once published on Session, rtpBurstPacer is owned by Session.writeMu. The constructor
-// initializes it before publication, and all subsequent Configure, Reset, ComputeWait and
-// Pace calls are serialized by that session lock, so the hot path needs no second mutex.
+// rtpBurstPacer runs under Session.writeMu. Small updates leave immediately.
+// Budget larger frames in batches to avoid overflowing receive queues without
+// blocking the FFmpeg reader for a full frame interval.
 type rtpBurstPacer struct {
-	bitrateKbps  int
-	fps          int
-	curTS        uint32
-	hasTS        bool
-	frameStart   time.Time
-	pktsInFrame  int
-	pendingBytes int
-	nowFn        func() time.Time
-	sleepFn      func(time.Duration)
+	bitrateKbps int
+	fps         int
+	curTS       uint32
+	hasTS       bool
+	frameStart  time.Time
+	freeBytes   int
+	frameBytes  int
+	excessPkts  int
+	nowFn       func() time.Time
+	sleepFn     func(time.Duration)
 }
 
 const (
 	pacerFreeBurstPkts = 12
+	pacerMaxBurstBytes = 16 * 1200
 	pacerBatchPkts     = 12
 	pacerMinSleep      = 600 * time.Microsecond
 	pacerMaxSingleWait = 1500 * time.Microsecond
@@ -59,15 +47,17 @@ func (p *rtpBurstPacer) Configure(bitrateKbps, fps int) {
 	}
 	p.bitrateKbps = bitrateKbps
 	p.fps = fps
-	p.hasTS = false
-	p.pktsInFrame = 0
-	p.pendingBytes = 0
+	// A whole frame at 50 Mbps can exceed a Windows UDP receive buffer.
+	// Limit the unpaced prefix even on fast LANs.
+	frameBytes := int64(bitrateKbps) * 1000 / 8 / int64(fps)
+	p.freeBytes = int(min(pacerMaxBurstBytes, max(pacerFreeBurstPkts*1200, frameBytes+frameBytes/12)))
+	p.Reset()
 }
 
 func (p *rtpBurstPacer) Reset() {
 	p.hasTS = false
-	p.pktsInFrame = 0
-	p.pendingBytes = 0
+	p.frameBytes = 0
+	p.excessPkts = 0
 }
 
 func (p *rtpBurstPacer) frameBudget() time.Duration {
@@ -87,55 +77,41 @@ func (p *rtpBurstPacer) ComputeWait(ts uint32, pktBytes int) time.Duration {
 	if pktBytes <= 0 {
 		pktBytes = 1200
 	}
+	if !p.hasTS || ts != p.curTS {
+		p.hasTS = true
+		p.curTS = ts
+		p.frameBytes = 0
+		p.excessPkts = 0
+	}
+	p.frameBytes += pktBytes
+	if p.frameBytes <= p.freeBytes {
+		return 0
+	}
+
 	nowFn := p.nowFn
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-
-	if !p.hasTS || ts != p.curTS {
-		p.hasTS = true
-		p.curTS = ts
-		p.frameStart = time.Time{}
-		p.pktsInFrame = 1
-		p.pendingBytes = 0
-		return 0
-	}
-
-	p.pktsInFrame++
-	if p.pktsInFrame <= pacerFreeBurstPkts {
-		return 0
-	}
-	if p.frameStart.IsZero() {
-		// Defer time.Now() until a frame actually exceeds the free burst threshold (0 calls on small frames!).
+	p.excessPkts++
+	if p.excessPkts == 1 {
 		p.frameStart = nowFn()
 	}
-
-	p.pendingBytes += pktBytes
-	if (p.pktsInFrame-pacerFreeBurstPkts)%pacerBatchPkts != 0 {
+	if p.excessPkts%pacerBatchPkts != 0 {
 		return 0
 	}
 
-	// Pace large bursts at 2.8x target bitrate (floor 24 Mbps) so router/Wi-Fi queues drain cleanly.
-	pacingKbps := max(int64(p.bitrateKbps)*28/10, 24000)
-	wait := time.Duration((int64(p.pendingBytes) * 8 * 1_000_000) / pacingKbps)
-	p.pendingBytes = 0
-
+	// Pace relative to the first excess packet. This credits time already
+	// spent sending and timer overshoot, and accumulates sub-ms batches.
+	elapsed := max(0, nowFn().Sub(p.frameStart))
+	// Above 60 Mbps, accumulating a full timer tick at 3.5x can put a
+	// whole socket buffer in one burst. Keep those batches spread out.
+	pacingKbps := min(max(int64(p.bitrateKbps)*7/2, 24000), 200000)
+	due := time.Duration(int64(p.frameBytes-p.freeBytes) * 8 * 1_000_000 / pacingKbps)
+	wait := min(due, p.frameBudget()) - elapsed
 	if wait < pacerMinSleep {
 		return 0
 	}
-	if wait > pacerMaxSingleWait {
-		wait = pacerMaxSingleWait
-	}
-
-	elapsed := max(0, nowFn().Sub(p.frameStart))
-	remaining := p.frameBudget() - elapsed
-	if remaining < pacerMinSleep {
-		return 0
-	}
-	if wait > remaining {
-		wait = remaining
-	}
-	return wait
+	return min(wait, pacerMaxSingleWait)
 }
 
 // Pace applies any required micro-wait before emitting a packet.

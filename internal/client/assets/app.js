@@ -100,6 +100,8 @@ const state = {
   displays: [],
   hostCaps: null,
   localHasH265: false,
+  viewerHz: 0,
+  autoPreset: false,
   fps: 60,
   bitrateKbps: 25000,
   maxHeight: 0,
@@ -518,6 +520,7 @@ function initDraggableStatsWidget() {
   ov.addEventListener('pointercancel', endDrag);
 
   window.addEventListener('resize', () => {
+    syncNativeSize();
     if (!ov.classList.contains('hidden') && uiPrefs.statsAnchor === 'custom') {
       positionStatsOverlay(uiPrefs.statsPos.x, uiPrefs.statsPos.y, false);
     }
@@ -794,7 +797,17 @@ function applyCursorStyle() {
   }
 }
 
+function syncNativeSize() {
+  const video = $('remoteVideo');
+  // CSS pixels can be 1.25x or 1.5x physical pixels on Windows.
+  const native = state.fitMode === 'none' && video.videoWidth && video.videoHeight;
+  const scale = window.devicePixelRatio || 1;
+  video.style.width = native ? (video.videoWidth / scale) + 'px' : '';
+  video.style.height = native ? (video.videoHeight / scale) + 'px' : '';
+}
+
 function applyViewportStyle() {
+  syncNativeSize();
   const vp = $('viewport');
   vp.classList.toggle('fit-fill', state.fitMode === 'fill');
   vp.classList.toggle('fit-native', state.fitMode === 'none');
@@ -810,17 +823,48 @@ function updateProfileBtn() {
   syncCustomizationControls();
 }
 
+// Use the display chosen for this connection, not the previous session's
+// clamped values. An explicit FPS, bitrate or size always takes precedence.
+function streamPreset(profile, disp, caps, viewerHz = state.viewerHz) {
+  const { maxFPS, maxBR } = computeEffectiveLimits(disp, caps);
+  const pixels = (disp?.width || 0) * (disp?.height || 0);
+  const large = pixels > 2560 * 1600;
+  const medium = pixels > 1920 * 1200;
+  const game = profile === 'game';
+  const targetFPS = game && !large ? 120 : 60;
+  const fps = Math.min(targetFPS, maxFPS, viewerHz >= 24 ? viewerHz : targetFPS);
+  if (profile === 'remote') return { profile, fps, bitrateKbps: Math.min(8000, maxBR), maxHeight: 1080 };
+  let peak = large ? 60000 : medium ? 40000 : 30000;
+  if (game) {
+    peak = large || (medium && fps > 60) ? 80000 : medium || fps > 60 ? 60000 : 50000;
+  }
+  return { profile, fps, bitrateKbps: Math.min(peak, maxBR), maxHeight: 0 };
+}
+
+// The authenticated window bridge already pins the host certificate. Run this
+// small metadata request alongside ICE, with a bounded fallback for older hosts.
+async function readPresetInfo(bridge) {
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(), 200);
+  try {
+    const response = await fetch(bridge + '/api/info', { signal: abort.signal, cache: 'no-store' });
+    if (!response.ok) return null;
+    const info = await response.json();
+    if (!info.caps || !Array.isArray(info.displays)) return null;
+    const display = info.displays.find(d => d.id === state.displayId) || info.displays[0];
+    return display ? streamPreset(state.profile, display, info.caps) : null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function applyProfileQuick(nextProfile) {
   if (!['office', 'remote', 'game'].includes(nextProfile)) return;
-  state.profile = nextProfile;
-  const patch = { t: 'set_stream', pr: state.profile };
-  if (state.profile === 'remote' && state.bitrateKbps > 12000) {
-    state.bitrateKbps = 8000;
-    patch.br = 8000;
-  } else if (state.profile === 'office' && state.bitrateKbps < 16000) {
-    state.bitrateKbps = 25000;
-    patch.br = 25000;
-  }
+  state.autoPreset = true;
+  Object.assign(state, streamPreset(nextProfile, getCurrentDisplay(), state.hostCaps));
+  const patch = { t: 'set_stream', pr: state.profile, br: state.bitrateKbps, fps: state.fps, mh: state.maxHeight };
   setUserStreamTarget(state.profile, state.bitrateKbps);
   resetAbrCooldown(15000);
   updateProfileBtn();
@@ -1333,6 +1377,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     const onVideoFrame = () => {
       if (myGen !== state.connGen || pc !== state.pc || videoEl.srcObject !== videoStream) return;
       if (videoEl.videoWidth > 0 && videoEl.readyState >= 2) {
+        syncNativeSize();
         if (!firstFrame) state.firstFrameMs = Date.now() - startedAt;
         firstFrame = true;
         markReady();
@@ -1410,6 +1455,8 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
       }
     };
 
+    const presetInfo = !isReconnect && state.autoPreset && state.bridge
+      ? readPresetInfo(state.bridge) : null;
     const offer = await pc.createOffer();
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
     await pc.setLocalDescription(offer);
@@ -1426,7 +1473,9 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
         }
       };
     });
+    const preset = await presetInfo;
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+    if (preset) Object.assign(state, preset);
 
     const offerSDPOut = lanSDP(pc.localDescription.sdp, true);
     const sigAbort = new AbortController();
@@ -1494,12 +1543,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
       state.hostMAC = ans.host_mac;
       updateWakeBtn();
     }
-    if (!state.fromHub && !state.popout && !isReconnect && window.clientSaveConfig) {
-      await window.clientSaveConfig(
-        state.hostAddr, state.hostMAC, directPeerID(), state.fps, state.bitrateKbps,
-        state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
-      );
-    }
+    if (!isReconnect) await persistClientConfig(false);
 
     state.displays = ans.displays || [];
     if (ans.caps) state.hostCaps = ans.caps;
@@ -1632,6 +1676,10 @@ function disconnect(showLauncher = true) {
   state.abrMildStreak = 0;
   state.abrCleanStreak = 0;
   state.abrCooldownUntil = 0;
+  if (state.abrActive) {
+    state.profile = state.userTargetProfile;
+    state.bitrateKbps = state.userTargetBitrateKbps;
+  }
   state.abrActive = false;
   state.abrCeilingKbps = 0;
   state.abrLastStepUpAt = 0;
@@ -1705,7 +1753,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 /* ================= Dynamic Jitter Buffer, Active Route & Bidirectional ABR ================= */
-const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 25000, 40000, 60000];
+const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 20000, 25000, 30000, 40000, 50000, 60000, 80000, 100000];
 
 function setUserStreamTarget(profile, bitrateKbps) {
   state.userTargetProfile = profile || state.profile;
@@ -1733,7 +1781,9 @@ function applyReceiverJitterTarget(receiver, targetMs, kind) {
 
 function computeDynamicJitterTargets(profile, jitterMs, lossPct, rttMs) {
   if (profile === 'game') {
-    return { videoMs: 0, audioMs: lossPct >= 2 ? 14 : 8 };
+    // Let short bursts settle without adding a buffer on a clean LAN.
+    const videoMs = jitterMs < 4 && lossPct < 0.5 ? 0 : Math.min(12, Math.round(jitterMs + lossPct * 2));
+    return { videoMs, audioMs: lossPct >= 2 ? 14 : 8 };
   }
   if (lossPct < 0.5 && jitterMs < 4) {
     return { videoMs: 0, audioMs: 10 };
@@ -1859,6 +1909,35 @@ function computeAutoBitrateStep(profile, curBrKbps, cleanMbps, effectiveRttMs, d
     return { severity: 'mild', profile: null, bitrateKbps: lower };
   }
   return null;
+}
+
+// VBR can encode a scrolling desktop using far less than half its peak.
+// Require actual video traffic and sustained clean samples before stepping up.
+function recoverStreamQuality(nowMs, mbps, rttDelta, lossRate, jitterMs) {
+  if (!state.abrActive) return null;
+  if (nowMs - state.abrLastStepUpAt >= 120000) state.abrCeilingKbps = 0;
+  const cap = Math.min(state.userTargetBitrateKbps, state.abrCeilingKbps || Infinity);
+  const restoreProfile = state.profile !== state.userTargetProfile && !state.abrCeilingKbps;
+  if ((state.bitrateKbps >= cap && !restoreProfile) ||
+      mbps < Math.min(2, state.bitrateKbps / 2000) ||
+      rttDelta >= 22 || lossRate >= 0.008 || jitterMs >= 10) {
+    state.abrCleanStreak = 0;
+    return null;
+  }
+  if (++state.abrCleanStreak < 12) return null;
+  const next = stepUpOneRung(state.bitrateKbps, cap) || state.bitrateKbps;
+  const patch = { t: 'set_stream', br: next };
+  state.bitrateKbps = next;
+  state.abrLastStepUpAt = nowMs;
+  if (next >= state.userTargetBitrateKbps) {
+    state.abrActive = false;
+    if (restoreProfile) {
+      state.profile = state.userTargetProfile;
+      patch.pr = state.profile;
+    }
+  }
+  resetAbrCooldown(15000);
+  return patch;
 }
 
 function resetAbrCooldown(ms = 15000) {
@@ -2039,33 +2118,10 @@ function startTelemetryLoop() {
               state.abrHighStreak = 0;
               state.abrMildStreak = 0;
               const rttDelta = state.baselineRttMs > 0 ? Math.max(0, effectiveRttMs - state.baselineRttMs) : 0;
-              const capKbps = state.abrCeilingKbps > 0
-                ? Math.min(state.userTargetBitrateKbps, state.abrCeilingKbps)
-                : state.userTargetBitrateKbps;
-              if (
-                state.abrActive &&
-                state.bitrateKbps < capKbps &&
-                cleanMbps >= state.bitrateKbps / 2000 &&
-                rttDelta < 22 &&
-                deltaLossRate < 0.008 &&
-                jitterNum < 10
-              ) {
-                state.abrCleanStreak++;
-                if (state.abrCleanStreak >= 35) {
-                  const nextUp = stepUpOneRung(state.bitrateKbps, capKbps);
-                  if (nextUp && nextUp > state.bitrateKbps) {
-                    state.bitrateKbps = nextUp;
-                    state.abrLastStepUpAt = nowMs;
-                    if (nextUp >= state.userTargetBitrateKbps) {
-                      state.abrActive = false;
-                    }
-                    resetAbrCooldown(25000);
-                    updateProfileBtn();
-                    sendCtrl({ t: 'set_stream', br: nextUp });
-                  }
-                }
-              } else {
-                state.abrCleanStreak = 0;
+              const patch = recoverStreamQuality(nowMs, cleanMbps, rttDelta, deltaLossRate, jitterNum);
+              if (patch) {
+                updateProfileBtn();
+                sendCtrl(patch);
               }
             }
           }
@@ -2151,7 +2207,15 @@ function switchToDisplay(id) {
   sendCtrl({ t: 'release_all_keys' });
   state.displayId = id;
   if (state.phase === 'connected') reportSession('connected');
-  sendCtrl({ t: 'switch_display', disp: id });
+  const patch = { t: 'switch_display', disp: id };
+  if (state.autoPreset && !state.abrActive) {
+    const preset = streamPreset(state.profile, getCurrentDisplay(), state.hostCaps);
+    patch.fps = state.fps = preset.fps;
+    patch.br = state.bitrateKbps = preset.bitrateKbps;
+    setUserStreamTarget(state.profile, patch.br);
+    updateProfileBtn();
+  }
+  sendCtrl(patch);
   renderMonitorBar();
   if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
   if (!$('controlCenter').classList.contains('hidden')) syncStreamSelects();
@@ -2416,6 +2480,8 @@ function syncStreamSelects() {
   const selFps = $('selFps');
   const fpsSet = new Set([30, 60, 90, 120, 144]);
   if (lim.monHz >= 30 && lim.monHz <= 144) fpsSet.add(lim.monHz);
+  if (state.viewerHz >= 24 && state.viewerHz <= 144) fpsSet.add(state.viewerHz);
+  if (state.fps > 0 && state.fps <= lim.maxFPS) fpsSet.add(state.fps);
   const fpsList = Array.from(fpsSet).sort((a, b) => a - b);
   const clampedFps = Math.min(state.fps, lim.maxFPS);
   selFps.innerHTML = fpsList.map(v => {
@@ -2428,7 +2494,7 @@ function syncStreamSelects() {
     }
     return `<option value="${v}" ${over ? 'disabled' : ''}>${v} FPS${note}</option>`;
   }).join('');
-  const bestFps = fpsList.filter(v => v <= clampedFps).pop() || 30;
+  const bestFps = fpsList.filter(v => v <= clampedFps).pop() || lim.maxFPS;
   selFps.value = String(bestFps);
 
   const ccFps = $('ccFps');
@@ -2449,10 +2515,14 @@ function syncStreamSelects() {
     [8000, '8 Mbps（Wi-Fi 清晰推荐）'],
     [12000, '12 Mbps（Wi-Fi 高清）'],
     [16000, '16 Mbps（流畅清晰）'],
-    [25000, '25 Mbps（局域网推荐）'],
-    [40000, '40 Mbps（超清文字）'],
-    [60000, '60 Mbps（4K 原画）'],
-    [100000, '100 Mbps（局域网满速）'],
+    [20000, '20 Mbps'],
+    [25000, '25 Mbps'],
+    [30000, '30 Mbps（办公）'],
+    [40000, '40 Mbps'],
+    [50000, '50 Mbps（游戏）'],
+    [60000, '60 Mbps'],
+    [80000, '80 Mbps（4K 游戏）'],
+    [100000, '100 Mbps'],
   ];
   const clampedBr = Math.min(state.bitrateKbps, lim.maxBR);
   selBr.innerHTML = brOpts.map(([v, txt]) => {
@@ -2472,6 +2542,7 @@ function syncStreamSelects() {
   }
 
   $('selProfile').value = state.profile;
+  $('selProfile').dataset.auto = String(state.autoPreset);
   $('selMaxHeight').value = String(state.maxHeight);
   $('selFitMode').value = state.fitMode;
   $('selCaptureMode').value = state.captureMode;
@@ -2498,10 +2569,7 @@ function setGameMode(on) {
     closePopovers();
     closeQuickText();
     if (state.profile !== 'game') {
-      state.profile = 'game';
-      resetAbrCooldown(15000);
-      updateProfileBtn();
-      sendCtrl({ t: 'set_stream', pr: 'game' });
+      applyProfileQuick('game');
     }
     pill.classList.remove('hidden', 'dim');
     clearTimeout(pill._t);
@@ -2853,9 +2921,18 @@ function bindCustomizationUI() {
   document.querySelectorAll('#segProfile button').forEach(btn => {
     btn.addEventListener('click', () => {
       $('selProfile').value = btn.dataset.val;
+      $('selProfile').dataset.auto = 'true';
+      const preset = streamPreset(btn.dataset.val, getCurrentDisplay(), state.hostCaps);
+      $('selFps').value = String(preset.fps);
+      $('selBitrate').value = String(preset.bitrateKbps);
+      $('selMaxHeight').value = String(preset.maxHeight);
       document.querySelectorAll('#segProfile button').forEach(b => b.classList.toggle('active', b === btn));
     });
   });
+
+  for (const id of ['selFps', 'selBitrate', 'selMaxHeight']) {
+    $(id).addEventListener('change', () => { $('selProfile').dataset.auto = 'false'; });
+  }
 
   // Instant Control switches in Tab 2 & Control Center
   const applyHardwareCursor = (on, notify = false) => {
@@ -2892,6 +2969,7 @@ function bindCustomizationUI() {
     btn.addEventListener('click', () => applyProfileQuick(btn.dataset.val));
   });
   $('ccFps')?.addEventListener('change', () => {
+    state.autoPreset = false;
     state.fps = Number($('ccFps').value);
     if ($('selFps')) $('selFps').value = String(state.fps);
     updateProfileBtn();
@@ -2899,6 +2977,7 @@ function bindCustomizationUI() {
     persistClientConfig();
   });
   $('ccBitrate')?.addEventListener('change', () => {
+    state.autoPreset = false;
     state.bitrateKbps = Number($('ccBitrate').value);
     if ($('selBitrate')) $('selBitrate').value = String(state.bitrateKbps);
     setUserStreamTarget(state.profile, state.bitrateKbps);
@@ -3013,11 +3092,15 @@ function bindCustomizationUI() {
   });
 }
 
-function persistClientConfig() {
+function persistClientConfig(keepTarget = true) {
   if (!state.fromHub && !state.popout && window.clientSaveConfig) {
-    window.clientSaveConfig(
-      state.hostAddr, state.hostMAC, directPeerID(), state.fps, state.bitrateKbps,
-      state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
+    // Never make a temporary network downgrade the next session's default.
+    const reduced = keepTarget && state.abrActive;
+    return window.clientSaveConfig(
+      state.hostAddr, state.hostMAC, directPeerID(), state.fps,
+      reduced ? state.userTargetBitrateKbps : state.bitrateKbps, state.maxHeight, state.codec,
+      reduced ? state.userTargetProfile : state.profile, state.hookHotkeys, state.hardwareCursor,
+      state.autoConnect, state.autoPreset
     );
   }
 }
@@ -3090,6 +3173,7 @@ async function init() {
       document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       state.profile = btn.dataset.profile || 'office';
+      state.autoPreset = btn.dataset.auto === 'true';
       state.fps = Number(btn.dataset.fps);
       state.bitrateKbps = Number(btn.dataset.br);
       state.maxHeight = Number(btn.dataset.mh);
@@ -3223,15 +3307,21 @@ async function init() {
     }
   });
   $('btnApplyStream').addEventListener('click', () => {
-    state.profile = $('selProfile').value;
+    const profile = $('selProfile').value;
+    const bitrateKbps = Number($('selBitrate').value);
+    // Applying only a fit or cursor change must not pin a temporary ABR limit.
+    if (profile !== state.profile || bitrateKbps !== state.bitrateKbps) {
+      setUserStreamTarget(profile, bitrateKbps);
+      resetAbrCooldown(20000);
+    }
+    state.autoPreset = $('selProfile').dataset.auto === 'true';
+    state.profile = profile;
     state.fps = Number($('selFps').value);
-    state.bitrateKbps = Number($('selBitrate').value);
+    state.bitrateKbps = bitrateKbps;
     state.maxHeight = Number($('selMaxHeight').value);
     state.fitMode = $('selFitMode').value;
     state.captureMode = $('selCaptureMode').value;
     applyViewportStyle();
-    setUserStreamTarget(state.profile, state.bitrateKbps);
-    resetAbrCooldown(20000);
     updateProfileBtn();
     updateDynamicJitterBuffer(state.lastJitterMs || 0, state.lastLossPct || 0, state.rttMs || 0, true);
     sendCtrl({
@@ -3305,6 +3395,7 @@ async function init() {
     const boot = await window.clientGetBootstrap();
     if (boot) {
       state.managed = !!boot.managed;
+      state.viewerHz = boot.refresh_rate || 0;
       if (boot.version && $('verPill')) $('verPill').textContent = `v${boot.version}`;
       applyWindowState(!!boot.maximized, !!boot.fullscreen);
     }
@@ -3332,6 +3423,7 @@ async function init() {
       state.maxHeight = boot.config.max_height || 0;
       state.codec = boot.config.codec || 'auto';
       state.profile = boot.config.profile || 'office';
+      state.autoPreset = !!boot.config.auto_preset;
       state.hookHotkeys = boot.config.hook_hotkeys !== false;
       state.hardwareCursor = boot.config.hardware_cursor !== false;
       if (boot.prefs && typeof boot.prefs.hardware_cursor === 'boolean') {
@@ -3342,18 +3434,12 @@ async function init() {
       $('chkHardwareCursor').checked = state.hardwareCursor;
       $('chkAutoConnect').checked = state.autoConnect;
       $('selInitCodec').value = state.codec;
-      let matchedPreset = false;
-      document.querySelectorAll('.preset-btn').forEach(btn => {
-        const hit = (btn.dataset.profile || 'office') === state.profile &&
-          Number(btn.dataset.fps) === state.fps &&
-          Number(btn.dataset.br) === state.bitrateKbps &&
-          Number(btn.dataset.mh) === state.maxHeight;
+      for (const btn of document.querySelectorAll('.preset-btn')) {
+        const hit = btn.dataset.profile === state.profile && (state.autoPreset
+          ? btn.dataset.auto === 'true'
+          : Number(btn.dataset.fps) === state.fps && Number(btn.dataset.br) === state.bitrateKbps &&
+            Number(btn.dataset.mh) === state.maxHeight);
         btn.classList.toggle('active', hit);
-        if (hit) matchedPreset = true;
-      });
-      if (!matchedPreset) {
-        const first = document.querySelector('.preset-btn');
-        if (first) first.classList.add('active');
       }
       updateWakeBtn();
     }
@@ -3375,17 +3461,11 @@ async function init() {
         state.hostMAC = '';
         state.directPeer = null;
         state.codec = 'auto';
+        state.autoPreset = true;
+        // Fallback when the peer cannot provide display metadata in time.
         state.fps = 60;
-        if (state.profile === 'remote') {
-          state.maxHeight = 1080;
-          state.bitrateKbps = 8000;
-        } else if (state.profile === 'game') {
-          state.maxHeight = 0;
-          state.bitrateKbps = 40000;
-        } else {
-          state.maxHeight = 0;
-          state.bitrateKbps = 25000;
-        }
+        state.maxHeight = state.profile === 'remote' ? 1080 : 0;
+        state.bitrateKbps = state.profile === 'remote' ? 8000 : state.profile === 'game' ? 40000 : 25000;
         $('selInitCodec').value = state.codec;
         $('inputHost').value = o.HostAddr || '';
         $('inputPin').value = o.PIN || '';

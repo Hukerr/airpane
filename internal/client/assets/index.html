@@ -121,7 +121,7 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span id="verPill" class="ver-pill">v1.2.0</span></h1>
+            <h1>AirPane <span id="verPill" class="ver-pill">v1.2.1-beta</span></h1>
             <p class="subtitle">同一局域网内，连接并控制另一台电脑</p>
           </div>
         </div>
@@ -162,19 +162,19 @@
         <summary>更多设置</summary>
         <div class="section-cap">画面模式</div>
       <div class="presets">
-        <button class="preset-btn active" data-profile="office" data-fps="60" data-br="25000" data-mh="0">
+        <button class="preset-btn active" data-auto="true" data-profile="office" data-fps="60" data-br="25000" data-mh="0">
           <span class="preset-title">办公超清</span>
-          <span class="preset-desc">静止零占用 · 文字锐利</span>
+          <span class="preset-desc">原生分辨率 · 按需刷新</span>
         </button>
-        <button class="preset-btn" data-profile="game" data-fps="60" data-br="30000" data-mh="0">
-          <span class="preset-title">4K 流畅影音/游戏</span>
-          <span class="preset-desc">稳定 60 帧 · 原生画质</span>
+        <button class="preset-btn" data-auto="true" data-profile="game" data-fps="60" data-br="40000" data-mh="0">
+          <span class="preset-title">游戏高刷</span>
+          <span class="preset-desc">原生分辨率 · 最高 120 帧</span>
         </button>
-        <button class="preset-btn" data-profile="game" data-fps="120" data-br="45000" data-mh="1080">
+        <button class="preset-btn" data-profile="game" data-fps="120" data-br="50000" data-mh="1080">
           <span class="preset-title">高刷电竞模式</span>
           <span class="preset-desc">最高 120 帧 · 1080p 低延迟</span>
         </button>
-        <button class="preset-btn" data-profile="remote" data-fps="60" data-br="8000" data-mh="1080">
+        <button class="preset-btn" data-auto="true" data-profile="remote" data-fps="60" data-br="8000" data-mh="1080">
           <span class="preset-title">省流流畅</span>
           <span class="preset-desc">Wi-Fi · 8 Mbps · 1080p</span>
         </button>
@@ -565,7 +565,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">使用模式</div>
-                <div class="setting-desc">办公模式按需刷新，省流模式适合 Wi-Fi，游戏模式优先保持帧率</div>
+                <div class="setting-desc">切换模式时根据两端屏幕和编码器选择帧率与码率，可在下方微调</div>
               </div>
               <div class="mini-seg" id="segProfile">
                 <button data-val="office" class="active">办公超清</button>
@@ -590,7 +590,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">画质清晰度（码率）</div>
-                <div class="setting-desc">码率越高，文字边缘和细小图标越清晰锐利</div>
+                <div class="setting-desc">设置目标上限。画面变化较小时，实际码率会更低。</div>
               </div>
               <select id="selBitrate" class="apple-select"></select>
             </div>
@@ -610,7 +610,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">窗口画面适配</div>
-                <div class="setting-desc">决定画面在控制端窗口里的缩放比例</div>
+                <div class="setting-desc">查看小字可选 1:1，按屏幕实际像素显示</div>
               </div>
               <select id="selFitMode" class="apple-select">
                 <option value="contain" selected>等比完整显示（推荐）</option>

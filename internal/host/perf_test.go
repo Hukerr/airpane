@@ -26,6 +26,51 @@ func TestResolveDisplay(t *testing.T) {
 	}
 }
 
+func TestPacerBudgetsForLANFrames(t *testing.T) {
+	for _, c := range []struct{ bitrate, fps, packets int }{
+		{40000, 60, 16}, {50000, 60, 16}, {50000, 100, 16}, {8000, 60, 15},
+	} {
+		p := newRTPBurstPacer(c.bitrate, c.fps)
+		p.nowFn = func() time.Time { t.Fatal("small frame sampled the clock"); return time.Time{} }
+		for ts := uint32(1); ts <= 3; ts++ {
+			for i := 0; i < c.packets; i++ {
+				if wait := p.ComputeWait(ts, 1200); wait != 0 {
+					t.Fatalf("%+v packet %d delayed by %s", c, i, wait)
+				}
+			}
+		}
+	}
+	// A normal full-rate 60 Hz LAN frame must be paced, but should
+	// finish well within the budget of a large keyframe.
+	for _, rate := range []int{40000, 50000} {
+		p := newRTPBurstPacer(rate, 60)
+		start := time.Unix(1, 0)
+		clock := start
+		p.nowFn = func() time.Time { return clock }
+		for range rate * 1000 / 8 / 60 / 1200 {
+			clock = clock.Add(p.ComputeWait(1, 1200))
+		}
+		if span := clock.Sub(start); span < time.Millisecond || span > 4*time.Millisecond {
+			t.Fatalf("%dk frame pacing delay %s outside [1ms, 4ms]", rate, span)
+		}
+	}
+	// At 100 Mbps a single batch is below timer resolution. Multiple
+	// batches of a large IDR should still be paced.
+	p := newRTPBurstPacer(100000, 60)
+	clock := time.Unix(1, 0)
+	p.nowFn = func() time.Time { return clock }
+	waits := 0
+	for range 220 {
+		if w := p.ComputeWait(1, 1200); w > 0 {
+			waits++
+			clock = clock.Add(w)
+		}
+	}
+	if waits == 0 || clock.Sub(time.Unix(1, 0)) > p.frameBudget() {
+		t.Fatalf("IDR pacing failed: %d sleeps, %s", waits, clock.Sub(time.Unix(1, 0)))
+	}
+}
+
 func TestRTPBurstPacerWallClockBoundsAndOvershoot(t *testing.T) {
 	fakeNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	p := newRTPBurstPacer(8000, 60)

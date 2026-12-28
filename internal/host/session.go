@@ -1038,6 +1038,13 @@ func (s *Session) handleDataMessage(raw []byte) {
 					return
 				}
 				s.injector.ReleaseAll()
+				// Apply the viewer's per-display preset in this single restart.
+				if msg.FPS > 0 {
+					cfg.FPS = msg.FPS
+				}
+				if msg.BitrateKbps > 0 {
+					cfg.BitrateKbps = msg.BitrateKbps
+				}
 				clampStreamConfig(d, &cfg, capture.DetectCapabilities())
 				s.restartVideo(d, cfg)
 				break

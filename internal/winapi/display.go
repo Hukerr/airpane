@@ -253,6 +253,28 @@ var (
 	enumDispResult []protocol.DisplayInfo
 )
 
+// WindowRefreshRate reports the physical refresh rate of the viewer's monitor.
+// A zero result leaves the stream limited by the host and encoder only.
+func WindowRefreshRate(hwnd uintptr) int {
+	if hwnd == 0 {
+		return 0
+	}
+	hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNear)
+	var mi monitorInfoExW
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		return 0
+	}
+	var dm devModeW
+	dm.DmSize = uint16(unsafe.Sizeof(dm))
+	if r, _, _ := procEnumDisplaySettingsW.Call(
+		uintptr(unsafe.Pointer(&mi.SzDevice[0])), uintptr(enumCurrentSettings), uintptr(unsafe.Pointer(&dm)),
+	); r == 0 || dm.DmDisplayFrequency < 24 {
+		return 0
+	}
+	return int(dm.DmDisplayFrequency)
+}
+
 func enumDisplayMonitorProc(hMonitor uintptr, hdc uintptr, lprc uintptr, dwData uintptr) uintptr {
 	var mi monitorInfoExW
 	mi.CbSize = uint32(unsafe.Sizeof(mi))
