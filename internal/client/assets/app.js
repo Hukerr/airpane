@@ -89,6 +89,12 @@ const state = {
   phase: 'connecting',
   firstFrameMs: null,
   hostLocked: false,
+  controlDisabled: false,
+  clipboardAck: null,
+  voice: null,
+  voiceSequence: 0,
+  remoteCtrlKeys: new Set(),
+  handledPaste: false,
   streamPatch: null,
   streamTimer: null,
   viewOnly: false,
@@ -722,6 +728,8 @@ function clearPendingInput() {
   state.pendingRelDX = state.pendingRelDY = 0;
   state.wheelAccX = state.wheelAccY = 0;
   state.pressedButtons.clear();
+  state.remoteCtrlKeys.clear();
+  state.handledPaste = false;
 }
 
 function clearStreamPatch() {
@@ -748,6 +756,10 @@ function sendCtrl(obj) {
   }
   if (obj.t === 'switch_display' || obj.pause !== undefined) flushStreamPatch();
   state.ctrlDC.send(JSON.stringify(obj));
+  if (obj.t === 'key' && (obj.vk === 0xA2 || obj.vk === 0xA3)) {
+    if (obj.dn) state.remoteCtrlKeys.add(obj.vk);
+    else state.remoteCtrlKeys.delete(obj.vk);
+  }
 }
 
 function getNormCoords(clientX, clientY, clampOutside = true) {
@@ -1079,6 +1091,7 @@ function friendlyConnectError(err) {
 /* ================= WebRTC Connection Lifecycle ================= */
 function reportSession(phase) {
   state.phase = phase;
+  if (phase !== 'connected' || state.viewOnly) closeVoice();
   if (!state.managed) return;
   fetch('/api/session/status', {
     method: 'POST',
@@ -1147,6 +1160,8 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
   const startedAt = Date.now();
   state.firstFrameMs = null;
   state.hostLocked = false;
+  state.controlDisabled = false;
+  state.clipboardAck = null;
   clearStreamPatch();
   clearPendingInput();
   clearInterval(state.pingTimer);
@@ -1653,6 +1668,7 @@ function scheduleReconnect() {
 }
 
 function disconnect(showLauncher = true) {
+  closeVoice();
   clearStreamPatch();
   clearPendingInput();
   state.manualDisconnect = true;
@@ -2149,6 +2165,9 @@ function handleHostControl(raw) {
       if (msg.caps) state.hostCaps = msg.caps;
       if (msg.status) {
         state.hostLocked = !!msg.status.locked;
+        state.controlDisabled = !!msg.status.control_disabled;
+        state.clipboardAck = !!msg.status.clipboard_ack;
+        if (state.hostLocked || state.controlDisabled) closeVoice();
         state.displayId = msg.status.display_id;
         state.encoderText = msg.status.encoder || '--';
         state.privacyScreen = !!msg.status.privacy_screen;
@@ -2180,13 +2199,16 @@ function handleHostControl(raw) {
         if (state.hardwareCursor) applyCursorStyle();
       }
       break;
+    case 'clipboard_ack':
+      receiveVoiceReceipt(msg);
+      break;
     case 'clipboard':
-      if (msg.txt && !state.popout && window.clientApplyClipboard) {
+      if (!state.voice?.request && !state.voice?.copying && msg.txt && !state.popout && window.clientApplyClipboard) {
         window.clientApplyClipboard(msg.txt);
       }
       break;
     case 'clipboard_img':
-      if (!state.popout && window.clientPullClipboardImage) {
+      if (!state.voice?.request && !state.voice?.copying && !state.popout && window.clientPullClipboardImage) {
         window.clientPullClipboardImage(hostBaseURL(), state.pin);
       }
       break;
@@ -2381,6 +2403,151 @@ function setStatsOverlayVisible(on, persist = true) {
 
 function toggleStatsOverlay() {
   setStatsOverlayVisible(!state.showStats, true);
+}
+
+/* Local Windows voice typing. The remote PC only receives clipboard text. */
+function voiceBlocked() {
+  if (state.viewOnly) return '当前为仅观看模式，请先恢复操控';
+  if (state.hostLocked) return '对方电脑已锁屏';
+  if (state.controlDisabled) return '对方未允许远程操控';
+  if (state.phase !== 'connected' || !state.pc || state.ctrlDC?.readyState !== 'open') return '请等待远程连接恢复';
+  return '';
+}
+
+function voiceStatus(text = '', error = false) {
+  $('voiceStatus').textContent = text;
+  $('voiceStatus').dataset.error = String(error);
+  const busy = !!(state.voice?.request || state.voice?.copying);
+  $('voiceDraft').readOnly = busy;
+  $('btnVoiceListen').disabled = busy;
+  $('btnVoiceCopy').disabled = busy || !$('voiceDraft').value.trim();
+}
+
+function closeVoice() {
+  if (!state.voice) return;
+  clearTimeout(state.voice.timer);
+  state.voice = null;
+  $('voiceDraft').value = '';
+  $('voiceDialog').close();
+  window.clientSetLocalInput?.(false);
+  $('viewport').focus();
+}
+
+async function startVoiceTyping() {
+  const editor = state.voice;
+  if (!editor || editor.request || editor.copying || voiceBlocked()) return;
+  const draft = $('voiceDraft');
+  draft.focus();
+  try {
+    await window.clientSetLocalInput(true);
+    if (editor !== state.voice || editor.request || editor.copying || document.activeElement !== draft || voiceBlocked()) return;
+    if (await window.clientStartVoiceTyping()) return;
+  } catch (_) {}
+  if (editor === state.voice && !editor.request && !editor.copying) voiceStatus('请在输入框里按 Win + H，也可以使用本机输入法。');
+}
+
+function openVoice() {
+  const blocked = voiceBlocked();
+  if (blocked) return showToast(blocked);
+  if (state.voice) return;
+  if (state.gameMode) setGameMode(false);
+  closePopovers();
+  closeQuickText();
+  sendCtrl({ t: 'release_all_keys' });
+  $('toast').classList.remove('show');
+  state.voice = { request: 0, timer: null };
+  $('voiceTarget').textContent = state.hostAlias || state.hostAddr || '对方电脑';
+  voiceStatus();
+  $('voiceDialog').showModal();
+  return startVoiceTyping();
+}
+
+function voiceCopyFailed(message) {
+  clearTimeout(state.voice.timer);
+  state.voice.request = 0;
+  voiceStatus(message, true);
+}
+
+function receiveVoiceReceipt(msg) {
+  if (!state.voice?.request || state.voice.request !== msg.ts || voiceBlocked()) return;
+  if (msg.err) return voiceCopyFailed('已复制到本机。' + msg.err);
+  closeVoice();
+  showToast('已同步到对方剪贴板，点击输入框后按 Ctrl + V 粘贴');
+}
+
+async function copyVoiceText(operation = 'sync') {
+  const editor = state.voice;
+  if (!editor || editor.request || editor.copying) return;
+  const blocked = voiceBlocked();
+  if (blocked) return voiceStatus(blocked, true);
+  // Keep partial copies and cuts local, including with other AirPane windows open.
+  const draft = $('voiceDraft');
+  const { value, selectionStart: start, selectionEnd: end } = draft;
+  const partial = start !== end && end - start !== value.length;
+  const localOnly = operation === 'cut' || (operation === 'copy' && partial);
+  const txt = (localOnly ? value.slice(start, end) : value).replace(/\r?\n/g, '\r\n');
+  if (!txt || (!localOnly && !txt.trim())) return;
+  if (txt.includes('\0') || new TextEncoder().encode(txt).length > 12 * 1024) {
+    return voiceStatus('请移除无效字符或分段复制，每次最多 12 KB。', true);
+  }
+  const dc = state.ctrlDC;
+  editor.copying = true;
+  voiceStatus('正在复制到本机…');
+  try {
+    await window.clientCopySessionText(txt);
+  } catch (_) {
+    editor.copying = false;
+    if (state.voice === editor) voiceCopyFailed('本机剪贴板正忙，请重试。');
+    return;
+  }
+  editor.copying = false;
+  if (state.voice !== editor) return;
+  if (localOnly) {
+    if (operation === 'cut' && draft.value === value) draft.setRangeText('', start, end, 'end');
+    return voiceStatus('选中部分已复制到本机。用「复制并同步」发送整段文字。');
+  }
+  if (state.ctrlDC !== dc || voiceBlocked()) return voiceCopyFailed('已复制到本机。连接发生变化，请重试。');
+  const request = ++state.voiceSequence;
+  editor.request = request;
+  try {
+    dc.send(JSON.stringify({ t: 'clipboard', txt, ts: request }));
+  } catch (_) {
+    return voiceCopyFailed('已复制到本机。发送失败，请重试。');
+  }
+  if (state.clipboardAck === false) {
+    closeVoice();
+    return showToast('已复制到本机，对方版本不支持确认，请核对粘贴内容');
+  }
+  voiceStatus('已复制到本机，正在等待对方电脑确认…');
+  editor.timer = setTimeout(() => {
+    if (state.voice === editor && editor.request === request) {
+      voiceCopyFailed('已复制到本机。未收到对方确认，请重试或检查对方版本。');
+    }
+  }, 3500);
+}
+
+function bindVoiceInput() {
+  $('btnVoice').addEventListener('click', openVoice);
+  $('btnVoiceListen').addEventListener('click', startVoiceTyping);
+  $('btnVoiceClose').addEventListener('click', closeVoice);
+  $('btnVoiceCopy').addEventListener('click', () => copyVoiceText());
+  $('voiceDraft').addEventListener('input', () => voiceStatus());
+  for (const type of ['copy', 'cut']) {
+    $('voiceDraft').addEventListener(type, e => {
+      e.preventDefault();
+      return copyVoiceText(type);
+    });
+  }
+  $('voiceDraft').addEventListener('keydown', e => {
+    if (!e.ctrlKey || e.altKey || e.shiftKey || e.code !== 'KeyC' || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!e.repeat) return copyVoiceText('copy');
+  });
+  $('voiceDialog').addEventListener('cancel', e => {
+    e.preventDefault();
+    state.swallowEscUp = true;
+    closeVoice();
+  });
 }
 
 function openQuickText() {
@@ -2623,12 +2790,12 @@ async function toggleFullscreenUI() {
 
 // Native Go callbacks
 window.__onNativeKey = (vk, scan, down, ext) => {
-  if (!state.pc || state.viewOnly) return;
+  if (state.voice || !state.pc || state.viewOnly) return;
   if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
   sendCtrl({ t: 'key', vk, sc: scan, dn: down, ext });
 };
 window.__onToggleGameMode = () => {
-  if (!state.pc || state.viewOnly) {
+  if (state.voice || !state.pc || state.viewOnly) {
     if (state.pc && state.viewOnly) showToast('当前为仅观看模式，请先切换为操控中');
     return;
   }
@@ -2636,22 +2803,22 @@ window.__onToggleGameMode = () => {
   setGameMode(!state.gameMode);
 };
 window.__onToggleStats = () => {
-  if (!state.pc) return;
+  if (state.voice || !state.pc) return;
   sendCtrl({ t: 'release_all_keys' });
   toggleStatsOverlay();
 };
 window.__onQuickText = () => {
-  if (!state.pc) return;
+  if (state.voice || !state.pc) return;
   if ($('quickTextBar').classList.contains('hidden')) openQuickText();
   else closeQuickText();
 };
 window.__onSwitchDisplay = (id) => {
-  if (!state.pc) return;
+  if (state.voice || !state.pc) return;
   sendCtrl({ t: 'release_all_keys' });
   switchToDisplay(id);
 };
 window.__onLocalClipboard = (txt) => {
-  if (!state.pc || state.popout || state.viewOnly) return;
+  if (state.voice || !state.pc || state.popout || state.viewOnly) return;
   sendCtrl({ t: 'clipboard', txt });
 };
 window.__onClipToast = (msg) => showToast(msg);
@@ -2739,7 +2906,7 @@ function bindStageInput() {
   }, { passive: false });
 
   window.addEventListener('keydown', (e) => {
-    if (!state.pc || state.phase !== 'connected' || e.isComposing || e.keyCode === 229) return;
+    if (state.voice || !state.pc || state.phase !== 'connected' || e.isComposing || e.keyCode === 229) return;
     if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
 
     if (e.code === 'Escape' && !state.gameMode && hasOpenOverlay()) {
@@ -2758,16 +2925,33 @@ function bindStageInput() {
     const mapped = CODE_TO_VK[e.code];
     if (!mapped) return;
     e.preventDefault();
+    // Ctrl may still be held locally after Ctrl+C in the draft. In that
+    // case the remote never saw it go down. Only act on an actual paste.
+    if (e.code === 'KeyV' && e.ctrlKey && !e.altKey && !e.metaKey && !state.remoteCtrlKeys.size) {
+      state.handledPaste = true;
+      if (!e.repeat) {
+        for (const [vk, dn] of [[0xA2, true], [0x56, true], [0x56, false], [0xA2, false]]) {
+          sendCtrl({ t: 'key', vk, dn, ext: false });
+        }
+      }
+      return;
+    }
+    if (e.code === 'KeyV') state.handledPaste = false;
     sendCtrl({ t: 'key', vk: mapped[0], dn: true, ext: mapped[1] });
   });
 
   window.addEventListener('keyup', (e) => {
+    if (e.code === 'KeyV' && state.handledPaste) {
+      state.handledPaste = false;
+      e.preventDefault();
+      return;
+    }
     if (e.code === 'Escape' && state.swallowEscUp) {
       state.swallowEscUp = false;
       e.preventDefault();
       return;
     }
-    if (!state.pc || state.viewOnly) return;
+    if (state.voice || !state.pc || state.viewOnly) return;
     const inInput = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
     if (inInput && !MODIFIER_CODES.has(e.code)) return;
     if (e.code === 'F11' && !state.gameMode) {
@@ -3109,6 +3293,7 @@ function persistClientConfig(keepTarget = true) {
 async function init() {
   applyUIPrefs();
   bindStageInput();
+  bindVoiceInput();
   bindUnifiedTitlebar();
   initDraggableStatsWidget();
   bindCustomizationUI();
@@ -3117,13 +3302,13 @@ async function init() {
   let dragDepth = 0;
   document.addEventListener('dragenter', (e) => {
     e.preventDefault();
-    if (!state.pc || state.viewOnly) return;
+    if (state.voice || !state.pc || state.viewOnly) return;
     dragDepth++;
     $('dropOverlay').classList.remove('hidden');
   });
   document.addEventListener('dragover', (e) => { e.preventDefault(); });
   document.addEventListener('dragleave', (e) => {
-    if (!state.pc || state.viewOnly) return;
+    if (state.voice || !state.pc || state.viewOnly) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) $('dropOverlay').classList.add('hidden');
   });
@@ -3131,7 +3316,7 @@ async function init() {
     e.preventDefault();
     dragDepth = 0;
     $('dropOverlay').classList.add('hidden');
-    if (!state.pc) return;
+    if (state.voice || !state.pc) return;
     if (state.viewOnly) {
       showToast('当前为仅观看模式，已禁止上传文件');
       return;

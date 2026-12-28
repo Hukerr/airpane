@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	Version              = "1.2.2"
+	Version              = "1.3.0-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
@@ -189,20 +189,25 @@ type SignalOfferResponse struct {
 
 // StreamStatus describes the currently active capture & encoder pipeline.
 type StreamStatus struct {
-	Locked        bool    `json:"locked"`
-	DisplayID     int     `json:"display_id"`
-	Width         int     `json:"width"`
-	Height        int     `json:"height"`
-	FPS           int     `json:"fps"`
-	BitrateKbps   int     `json:"bitrate_kbps"`
-	Profile       string  `json:"profile"`
-	Encoder       string  `json:"encoder"` // e.g. "办公节能 · DXGI 按需 · hevc_nvenc VBR"
-	AudioActive   bool    `json:"audio_active"`
-	Paused        bool    `json:"paused"`
-	PrivacyScreen bool    `json:"privacy_screen"`
-	HostMemMB     float64 `json:"host_mem_mb"`
-	Warning       string  `json:"warning,omitempty"`
+	Locked          bool    `json:"locked"`
+	ClipboardAck    bool    `json:"clipboard_ack,omitempty"`
+	ControlDisabled bool    `json:"control_disabled,omitempty"`
+	DisplayID       int     `json:"display_id"`
+	Width           int     `json:"width"`
+	Height          int     `json:"height"`
+	FPS             int     `json:"fps"`
+	BitrateKbps     int     `json:"bitrate_kbps"`
+	Profile         string  `json:"profile"`
+	Encoder         string  `json:"encoder"` // e.g. "办公节能 · DXGI 按需 · hevc_nvenc VBR"
+	AudioActive     bool    `json:"audio_active"`
+	Paused          bool    `json:"paused"`
+	PrivacyScreen   bool    `json:"privacy_screen"`
+	HostMemMB       float64 `json:"host_mem_mb"`
+	Warning         string  `json:"warning,omitempty"`
 }
+
+// Leave room for JSON escaping on control channels with small message limits.
+const MaxSessionTextBytes = 12 * 1024
 
 // ControlMessage is exchanged over WebRTC DataChannels ("input-fast" and "control").
 type ControlMessage struct {
@@ -242,7 +247,7 @@ type ControlMessage struct {
 	Text    string `json:"txt,omitempty"`
 	ImageID string `json:"img_id,omitempty"`
 
-	// Ping / Pong RTT
+	// Ping / Pong RTT, or a request ID for explicit clipboard copy and receipt.
 	TS int64 `json:"ts,omitempty"`
 
 	// Host status push

@@ -1027,9 +1027,17 @@ func (s *Session) handleDataMessage(raw []byte) {
 	case "release_all_keys":
 		s.injector.ReleaseAll()
 	case "clipboard":
-		if allowControl && msg.Text != "" {
-			_ = s.server.clipSync.ApplyRemote(msg.Text)
+		if s.IsClosed() {
+			return
 		}
+		// Legacy/automatic clipboard sync has no request ID or receipt.
+		if msg.TS == 0 {
+			if allowControl && msg.Text != "" && !winapi.SessionLocked() {
+				_ = s.server.clipSync.ApplyRemote(msg.Text)
+			}
+			return
+		}
+		s.SendControl(clipboardReceipt(msg, allowControl, winapi.SessionLocked(), s.server.clipSync.CopyForSession))
 	case "ping":
 		s.SendControl(protocol.ControlMessage{Type: "pong", TS: msg.TS})
 	case "privacy_screen":
@@ -1157,6 +1165,21 @@ func (s *Session) sendPresetCombo(name string) {
 	}
 }
 
+func clipboardReceipt(msg protocol.ControlMessage, allowed, locked bool, write func(string) error) protocol.ControlMessage {
+	reply := protocol.ControlMessage{Type: "clipboard_ack", TS: msg.TS}
+	switch {
+	case !allowed:
+		reply.Error = "对方未允许远程操控"
+	case locked:
+		reply.Error = "对方电脑已锁屏"
+	case msg.Text == "" || len(msg.Text) > protocol.MaxSessionTextBytes || strings.ContainsRune(msg.Text, 0):
+		reply.Error = "文字为空、过长或包含无效字符"
+	case write(msg.Text) != nil:
+		reply.Error = "对方剪贴板正忙，请重试"
+	}
+	return reply
+}
+
 func (s *Session) SendControl(msg protocol.ControlMessage) {
 	s.mu.Lock()
 	dc := s.controlDC
@@ -1189,6 +1212,8 @@ func (s *Session) getStatus() protocol.StreamStatus {
 	if s.server != nil {
 		st.PrivacyScreen = s.server.PrivacyScreenEnabled()
 		st.Locked = winapi.SessionLocked()
+		st.ClipboardAck = true
+		st.ControlDisabled = !s.server.cfgStore.Get().AllowControl
 	}
 	return st
 }

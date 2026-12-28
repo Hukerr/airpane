@@ -420,6 +420,18 @@ func Run(opts LaunchOptions) error {
 		}()
 		return nil
 	})
+	_ = w.Bind("clientSetLocalInput", func(active bool) {
+		hook.SetLocalInput(active)
+	})
+	_ = w.Bind("clientStartVoiceTyping", func() bool {
+		return !viewOnlyFlag.Load() && hook.StartVoiceTyping()
+	})
+	_ = w.Bind("clientCopySessionText", func(text string) error {
+		if text == "" || len(text) > protocol.MaxSessionTextBytes || strings.ContainsRune(text, 0) {
+			return fmt.Errorf("请检查要复制的文字")
+		}
+		return clipSync.CopyForSession(text)
+	})
 	_ = w.Bind("clientApplyClipboard", func(text string) error {
 		return clipSync.ApplyRemote(text)
 	})

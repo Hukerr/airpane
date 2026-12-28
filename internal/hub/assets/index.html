@@ -97,7 +97,7 @@
           <div class="panel local-card">
             <div class="local-header"><h2>这台电脑</h2><button class="status-pill" id="localState" title="检查本机局域网访问">检测中</button></div>
             <div class="local-share">
-              <strong id="localPC"></strong>
+              <button class="local-name" id="btnRenamePC" title="修改本机名称" aria-label="修改本机名称"><strong id="localPC"></strong><svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 16 12-12a2.83 2.83 0 0 1 4 4L8 20l-5 1zM14 6l4 4M13 20h8"/></svg></button>
               <button class="subtile hidden" id="btnLocalPin" aria-pressed="false">
                 <span>本机 PIN</span><b id="localPinValue">点击查看</b><svg aria-hidden="true" class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12q10-16 20 0-10 16-20 0z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>
               </button>
@@ -158,6 +158,13 @@
           <!-- TAB 1: GENERAL -->
           <div id="setTabGeneral" class="set-panel">
             <div class="inset-group">
+              <div class="set-row">
+                <div class="set-info">
+                  <div class="set-title">本机显示名称</div>
+                  <div class="set-desc" id="settingPCName"></div>
+                </div>
+                <button id="btnRenameSetting" class="btn xs">修改名称</button>
+              </div>
               <div class="set-row">
                 <div class="set-info">
                   <div class="set-title">登录 Windows 后自动启动</div>
@@ -391,6 +398,22 @@
       </section>
     </main>
   </div>
+
+  <dialog id="nameDialog" class="modal-card network-dialog" aria-labelledby="nameTitle" aria-describedby="nameHelp">
+    <div class="network-heading"><span class="tile blue"><svg aria-hidden="true" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 16 12-12a2.83 2.83 0 0 1 4 4L8 20l-5 1zM14 6l4 4M13 20h8"/></svg></span><h3 id="nameTitle">给这台电脑起个名字？</h3></div>
+    <p id="nameHelp">同一局域网里的其他电脑可以看到这个名称。Windows 计算机名保持不变。</p>
+    <div class="m-field">
+      <label for="nameInput">本机显示名称</label>
+      <input type="text" id="nameInput" placeholder="例如 书房主机、客厅笔记本" autocomplete="off" spellcheck="false" maxlength="64" autofocus />
+    </div>
+    <div class="name-caption"><span id="nameDefault"></span><span id="nameLength"></span></div>
+    <div id="nameError" class="err-hint hidden" role="alert"></div>
+    <div class="modal-actions">
+      <button class="link-btn hidden" id="btnResetName">恢复默认</button>
+      <button class="btn" id="btnNameSkip">暂不设置</button>
+      <button class="btn btn-primary" id="btnNameSave">保存名称</button>
+    </div>
+  </dialog>
 
   <dialog id="networkDialog" class="modal-card network-dialog" aria-labelledby="networkTitle" aria-describedby="networkGuide networkExplanation networkPairing">
     <div class="network-heading">

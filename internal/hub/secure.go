@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -42,6 +41,13 @@ func (d *daemonController) savedPeer(id string) (SavedDevice, bool) {
 	return SavedDevice{}, false
 }
 
+func (d *daemonController) localName() string {
+	if d.srv != nil {
+		return d.srv.ConfigStore().Get().DisplayName()
+	}
+	return host.SavedDisplayName()
+}
+
 func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token string) ProbeResult {
 	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
 	defer cancel()
@@ -66,6 +72,12 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 	}
 	var resp *http.Response
 	if token == "" {
+		// A broadcast alone is not permission to tell a stranger our name.
+		if d.devices != nil {
+			if _, known := d.savedPeer(id); known {
+				req.Header.Set("X-AirPane-Device-Name", base64.RawURLEncoding.EncodeToString([]byte(d.localName())))
+			}
+		}
 		resp, err = transport.RoundTrip(req)
 	}
 	if err == nil && (token != "" || (resp.StatusCode == http.StatusUnauthorized &&
@@ -73,7 +85,7 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 		if resp != nil {
 			resp.Body.Close()
 		}
-		name, _ := os.Hostname()
+		name := d.localName()
 		data, _ := json.Marshal(map[string]string{"name": name, "token": token})
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/pair", strings.NewReader(string(data)))
 		if err == nil {
@@ -109,6 +121,9 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 		return res
 	}
 	res.AuthOK, res.Info, res.Hostname, res.Version = true, &info, info.Hostname, info.Version
+	if d.srv != nil && d.devices != nil {
+		d.devices.refreshPeerName(id, info.Hostname)
+	}
 	info.Endpoints = mergeDeviceEndpoints(nil, info.Endpoints, addr)
 	return res
 }

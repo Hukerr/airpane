@@ -16,6 +16,7 @@ import (
 
 	webview2 "github.com/jchv/go-webview2"
 
+	"airpane/internal/host"
 	"airpane/internal/protocol"
 	"airpane/internal/ui"
 	"airpane/internal/winapi"
@@ -56,7 +57,7 @@ func Run(opts Options) error {
 	if remoteName == "" {
 		remoteName = opts.HostAddr
 	}
-	localName, _ := os.Hostname()
+	localName := host.SavedDisplayName()
 
 	// OS-level singleton guard: strictly at most 1 dual-pane file transfer window per remote host!
 	var filesGuard *winapi.SingleInstanceGuard

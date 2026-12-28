@@ -25,6 +25,8 @@ type Config struct {
 	PreventSleep      bool   `json:"prevent_sleep"`
 	PairedOnly        bool   `json:"paired_only"`
 	SharedNetwork     string `json:"shared_network,omitempty"`
+	DeviceName        string `json:"device_name,omitempty"`
+	NamePrompted      bool   `json:"name_prompted,omitempty"`
 }
 
 type rawConfigJSON struct {
@@ -39,6 +41,8 @@ type rawConfigJSON struct {
 	PreventSleep      *bool  `json:"prevent_sleep"`
 	PairedOnly        bool   `json:"paired_only"`
 	SharedNetwork     string `json:"shared_network,omitempty"`
+	DeviceName        string `json:"device_name,omitempty"`
+	NamePrompted      bool   `json:"name_prompted,omitempty"`
 }
 
 type ConfigStore struct {
@@ -93,6 +97,8 @@ func LoadConfigStore(customPath string) *ConfigStore {
 		if json.Unmarshal(data, &loaded) == nil {
 			cfg.PairedOnly = loaded.PairedOnly
 			cfg.SharedNetwork = loaded.SharedNetwork
+			cfg.DeviceName, _ = normalizeDeviceName(loaded.DeviceName)
+			cfg.NamePrompted = loaded.NamePrompted || cfg.DeviceName != ""
 			if loaded.Port > 0 {
 				cfg.Port = loaded.Port
 			}

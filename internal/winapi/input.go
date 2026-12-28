@@ -156,6 +156,34 @@ func sendKeybdInputRaw(ki keybdInput) {
 	_, _, _ = procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
 }
 
+// StartVoiceTyping invokes Windows' own Win+H shortcut only for the local
+// editor. No microphone stream or audio permission is needed by AirPane.
+func (h *HotkeyHook) StartVoiceTyping() bool {
+	if !h.connected.Load() || !h.localInput.Load() || !IsWindowForeground(h.targetHWND.Load()) {
+		return false
+	}
+	const vkH = 0x48
+	for _, key := range []int{vkControl, vkMenu, 0x10, vkLWin, vkRWin, vkH} {
+		if isKeyDown(key) {
+			return false
+		}
+	}
+	keys := [...]winKeybdInput{
+		{Type: inputKeyboard, Ki: keybdInput{WVk: vkLWin, DwFlags: keyEventfExtendedKey}},
+		{Type: inputKeyboard, Ki: keybdInput{WVk: vkH}},
+		{Type: inputKeyboard, Ki: keybdInput{WVk: vkH, DwFlags: keyEventfKeyUp}},
+		{Type: inputKeyboard, Ki: keybdInput{WVk: vkLWin, DwFlags: keyEventfExtendedKey | keyEventfKeyUp}},
+	}
+	n, _, _ := procSendInput.Call(uintptr(len(keys)), uintptr(unsafe.Pointer(&keys[0])), unsafe.Sizeof(keys[0]))
+	if n == 2 {
+		sendKeybdInputRaw(keys[2].Ki)
+	}
+	if n > 0 && n < uintptr(len(keys)) {
+		sendKeybdInputRaw(keys[3].Ki)
+	}
+	return n == uintptr(len(keys))
+}
+
 // MoveMouseAbsolute moves the cursor to normalized (nx, ny) within the given monitor.
 func (inj *InputInjector) MoveMouseAbsolute(disp protocol.DisplayInfo, nx, ny float64) {
 	absX, absY := mapDisplayNormToVirtual(disp, nx, ny)

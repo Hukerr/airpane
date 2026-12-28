@@ -3,10 +3,10 @@
 package host
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
 	"airpane/internal/peer"
 )
@@ -37,6 +37,26 @@ func (s *Server) authorizedID(r *http.Request) string {
 	return ""
 }
 
+// Only an authenticated client can update its own label. An older client
+// sends no header, so retain the original grant name in that case.
+func (s *Server) refreshClientName(r *http.Request) {
+	encoded := r.Header.Get("X-AirPane-Device-Name")
+	if encoded == "" || len(encoded) > 256 {
+		return
+	}
+	id := s.authorizedID(r)
+	if id == "" {
+		return
+	}
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return
+	}
+	if name, err := normalizeDeviceName(string(data)); err == nil && name != "" {
+		_ = s.identity.RenameGrant(id, name)
+	}
+}
+
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || r.TLS == nil || len(r.TLS.PeerCertificates) != 1 {
 		http.Error(w, "请使用加密连接", http.StatusForbidden)
@@ -46,11 +66,16 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		Name  string `json:"name"`
 		Token string `json:"token"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil || strings.TrimSpace(req.Name) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
 		http.Error(w, "设备名称无效", http.StatusBadRequest)
 		return
 	}
-	grant := peer.Grant{ID: peer.Fingerprint(r.TLS.PeerCertificates[0]), Name: req.Name}
+	name, err := normalizeDeviceName(req.Name)
+	if err != nil || name == "" {
+		http.Error(w, "设备名称无效", http.StatusBadRequest)
+		return
+	}
+	grant := peer.Grant{ID: peer.Fingerprint(r.TLS.PeerCertificates[0]), Name: name}
 	accept := func(w http.ResponseWriter, r *http.Request) {
 		if err := s.identity.Authorize(grant, req.Token); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)

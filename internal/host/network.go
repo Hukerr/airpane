@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -113,7 +112,7 @@ func (s *Server) discoveryReply(remote net.IP, index int) (protocol.DiscoveryPac
 			return protocol.DiscoveryPacket{}, false
 		}
 	}
-	hostname, _ := os.Hostname()
+	hostname := s.cfgStore.Get().DisplayName()
 	return protocol.DiscoveryPacket{PeerID: s.IdentityID(), Hostname: hostname, IP: ip, MAC: mac, Port: s.activePort(), Version: protocol.Version}, true
 }
 

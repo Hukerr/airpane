@@ -5,6 +5,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"image/jpeg"
 	"io"
@@ -45,6 +46,8 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 
 	srv := NewServer(store)
+	clipboard := &testClipboard{writes: make(chan string, 2)}
+	srv.clipSync = clipboard
 	// Grant the real adapter only in this throwaway host configuration.
 	// The normal discovery, TLS and session gates below use the live NLM ID.
 	access, err := (winapi.LANPorts{TCP: 9477, Discovery: 19478, Media: 9479}).Inspect()
@@ -93,6 +96,9 @@ func TestHostEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("unapproved LAN discovery and ping blocked, activated temporary grant without restart")
+	if err := store.SetDeviceName("书房电脑"); err != nil {
+		t.Fatal(err)
+	}
 
 	// Use the address and key received in a real UDP response, as the hub does.
 	var target protocol.DiscoveryPacket
@@ -104,6 +110,9 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 	if target.IP == "" || net.ParseIP(target.IP).IsLoopback() || target.PeerID == "" {
 		t.Fatal("expected discovery to return this host's LAN address and public identity")
+	}
+	if target.Hostname != "书房电脑" {
+		t.Fatal("custom name missing from discovery")
 	}
 	if target.GPU != "" || target.BackendLabel != "" || target.DisplayCount != 0 {
 		t.Fatal("discovery exposed hardware details before pairing")
@@ -147,7 +156,15 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 	check(client, "POST", "/api/pair", pin, http.StatusOK)
 	client.CloseIdleConnections()
-	resp, err := client.Get(baseURL + "/api/info")
+	if err := store.SetDeviceName("工作室电脑"); err != nil {
+		t.Fatal(err)
+	}
+	infoReq, err := http.NewRequest("GET", baseURL+"/api/info", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoReq.Header.Set("X-AirPane-Device-Name", base64.RawURLEncoding.EncodeToString([]byte("我的笔记本")))
+	resp, err := client.Do(infoReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +175,9 @@ func TestHostEndToEnd(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || info.PeerID != target.PeerID || len(info.Displays) == 0 {
 		t.Fatalf("unexpected info after pairing: status=%d displays=%d", resp.StatusCode, len(info.Displays))
+	}
+	if g := srv.grants(); len(g) != 1 || g[0].Name != "我的笔记本" || info.Hostname != "工作室电脑" {
+		t.Fatal("paired display names did not update on a verified connection")
 	}
 	t.Logf("paired host reports %s, available encoders: %v", info.Caps.Backend, info.Encoders)
 
@@ -242,6 +262,7 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 	pongCh := make(chan int64, 1)
 	statusCh := make(chan protocol.StreamStatus, 4)
+	receiptCh := make(chan protocol.ControlMessage, 2)
 
 	ctrlDC.OnOpen(func() {
 		b, _ := json.Marshal(protocol.ControlMessage{Type: "ping", TS: 123456})
@@ -255,6 +276,12 @@ func TestHostEndToEnd(t *testing.T) {
 		if cm.Type == "pong" {
 			select {
 			case pongCh <- cm.TS:
+			default:
+			}
+		}
+		if cm.Type == "clipboard_ack" {
+			select {
+			case receiptCh <- cm:
 			default:
 			}
 		}
@@ -333,6 +360,9 @@ func TestHostEndToEnd(t *testing.T) {
 
 	select {
 	case st := <-statusCh:
+		if !st.ClipboardAck || st.ControlDisabled {
+			t.Fatal("host omitted clipboard capabilities")
+		}
 		t.Logf("WebRTC Host Status Push OK: display=#%d (%dx%d) encoder=%q warn=%q", st.DisplayID, st.Width, st.Height, st.Encoder, st.Warning)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for host status push")
@@ -344,6 +374,31 @@ func TestHostEndToEnd(t *testing.T) {
 			t.Log("WebRTC received a video frame boundary")
 		case <-time.After(12 * time.Second):
 			t.Fatal("paired session received no video")
+		}
+	}
+
+	if !info.Locked {
+		const sample = "检查一下这个项目。\r\n只给建议，不要提交。🎙️"
+		msg, _ := json.Marshal(protocol.ControlMessage{Type: "clipboard", Text: sample, TS: 72})
+		if err := ctrlDC.SendText(string(msg)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case ack := <-receiptCh:
+			if ack.TS != 72 || ack.Error != "" || ack.Text != "" {
+				t.Fatalf("bad clipboard receipt: %+v", ack)
+			}
+			select {
+			case got := <-clipboard.writes:
+				if got != sample {
+					t.Fatal("received text differs")
+				}
+			default:
+				t.Fatal("receipt preceded the clipboard write")
+			}
+			t.Log("WebRTC clipboard text and receipt OK")
+		case <-time.After(3 * time.Second):
+			t.Fatal("no clipboard receipt")
 		}
 	}
 

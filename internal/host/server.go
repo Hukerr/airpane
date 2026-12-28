@@ -41,6 +41,9 @@ type DashboardSnapshot struct {
 	Grants            []peer.Grant               `json:"grants,omitempty"`
 	PairedOnly        bool                       `json:"paired_only"`
 	Hostname          string                     `json:"hostname"`
+	DeviceName        string                     `json:"device_name"`
+	SystemName        string                     `json:"system_name"`
+	NamePrompted      bool                       `json:"name_prompted"`
 	LANIP             string                     `json:"lan_ip"`
 	LANIPs            []string                   `json:"lan_ips,omitempty"`
 	Endpoints         []protocol.NetworkEndpoint `json:"endpoints,omitempty"`
@@ -79,6 +82,13 @@ type pinAttemptState struct {
 	lockedUntil time.Time
 }
 
+type sessionClipboard interface {
+	Watch(context.Context, func() bool, func(string), func([]byte))
+	ApplyRemote(string) error
+	ApplyRemoteImage([]byte) error
+	CopyForSession(string) error
+}
+
 // Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, privacy screen, and WebRTC sessions.
 type Server struct {
 	identity   *peer.Identity
@@ -87,7 +97,7 @@ type Server struct {
 	inbound    sync.Map // *sharedConn -> confirmed network token
 	transfer   *transfer.Manager
 	audio      *capture.AudioBroadcaster
-	clipSync   *winapi.ClipboardSync
+	clipSync   sessionClipboard
 	privacy    *winapi.PrivacyScreen
 
 	mu       sync.RWMutex
@@ -682,19 +692,19 @@ func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
-	hostname, _ := os.Hostname()
+	cfg := s.cfgStore.Get()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"peer_id":  s.IdentityID(),
 		"ok":       true,
-		"hostname": hostname,
+		"hostname": cfg.DisplayName(),
 		"version":  protocol.Version,
-		"pin_req":  s.cfgStore.Get().PIN != "",
+		"pin_req":  cfg.PIN != "",
 	})
 }
 
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
-	hostname, _ := os.Hostname()
+	s.refreshClientName(r)
 	displays, _ := s.getDisplaysCached(false)
 	p, _ := r.Context().Value(requestLANKey{}).(winapi.LANProfile)
 	ip, mac := discovery.PreferredAddress(p.Nets)
@@ -704,7 +714,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	info := protocol.HostInfo{
 		Locked:        winapi.SessionLocked(),
 		PeerID:        s.IdentityID(),
-		Hostname:      hostname,
+		Hostname:      cfg.DisplayName(),
 		IP:            ip,
 		MAC:           mac,
 		Port:          s.activePort(),
@@ -898,7 +908,6 @@ func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 
 // Snapshot builds the live state for the Host dashboard panel.
 func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
-	hostname, _ := os.Hostname()
 	displays, _ := s.getDisplaysCached(forceRefresh)
 	// The hub can discover other PCs and display this PC's PIN while FFmpeg starts.
 	caps, ready := capture.CachedCapabilities()
@@ -920,7 +929,10 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		PeerID:            s.IdentityID(),
 		Grants:            s.grants(),
 		PairedOnly:        cfg.PairedOnly,
-		Hostname:          hostname,
+		Hostname:          cfg.DisplayName(),
+		DeviceName:        cfg.DeviceName,
+		SystemName:        systemName(),
+		NamePrompted:      cfg.NamePrompted,
 		LANIP:             ip,
 		LANIPs:            discovery.GetAllLANIPs(),
 		Endpoints:         s.getEndpointsCached(forceRefresh),

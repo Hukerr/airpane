@@ -161,6 +161,20 @@ func (i *Identity) Authorize(g Grant, token string) error {
 	return nil
 }
 
+// RenameGrant updates only an existing TLS identity, never reviving a revoked grant.
+func (i *Identity) RenameGrant(id, name string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for n, grant := range i.grants {
+		if grant.ID == id && grant.Name != name && name != "" && len(name) <= 256 {
+			next := slices.Clone(i.grants)
+			next[n].Name = name
+			return i.save(next)
+		}
+	}
+	return nil
+}
+
 func (i *Identity) Revoke(id string) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()

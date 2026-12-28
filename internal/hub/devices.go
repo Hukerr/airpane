@@ -313,6 +313,33 @@ func (s *DeviceStore) List() []SavedDevice {
 	return out
 }
 
+// Existing releases copied the host name into Alias even when the user
+// hadn't set a local nickname. Keep actual nicknames across remote renames.
+func (d SavedDevice) aliasFor(name string) string {
+	if d.Alias == "" || d.Alias == d.Hostname || (d.Addr != "" && protocol.NormalizeHostAddr(d.Alias) == d.Addr) {
+		return name
+	}
+	return d.Alias
+}
+
+// Use only the name returned by a pinned connection, including during
+// background discovery. Do not rewrite the device file on unchanged probes.
+func (s *DeviceStore) refreshPeerName(id, name string) {
+	if id == "" || name == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, dev := range s.devices {
+		if dev.PeerID == id && dev.Hostname != name {
+			dev.Alias, dev.Hostname = dev.aliasFor(name), name
+			s.devices[key] = dev
+			s.saveLocked()
+			return
+		}
+	}
+}
+
 func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -380,6 +407,8 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 
 	if strings.TrimSpace(in.Alias) != "" {
 		cur.Alias = strings.TrimSpace(in.Alias)
+	} else if name := strings.TrimSpace(in.Hostname); name != "" {
+		cur.Alias = cur.aliasFor(name)
 	}
 	if strings.TrimSpace(in.Hostname) != "" {
 		cur.Hostname = strings.TrimSpace(in.Hostname)
@@ -460,6 +489,8 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 	}
 	if alias != nil && strings.TrimSpace(*alias) != "" {
 		cur.Alias = strings.TrimSpace(*alias)
+	} else if name := strings.TrimSpace(hostname); name != "" {
+		cur.Alias = cur.aliasFor(name)
 	}
 	if pin != nil && cur.PeerID == "" {
 		cur.PIN = strings.TrimSpace(*pin)

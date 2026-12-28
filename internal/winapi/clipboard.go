@@ -26,6 +26,7 @@ var (
 	procCloseClipboard             = modUser32.NewProc("CloseClipboard")
 	procEmptyClipboard             = modUser32.NewProc("EmptyClipboard")
 	procGetClipboardData           = modUser32.NewProc("GetClipboardData")
+	procRegisterClipboardFormat    = modUser32.NewProc("RegisterClipboardFormatW")
 	procSetClipboardData           = modUser32.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable = modUser32.NewProc("IsClipboardFormatAvailable")
 	procGetClipboardSequenceNumber = modUser32.NewProc("GetClipboardSequenceNumber")
@@ -46,9 +47,17 @@ const (
 	biBitfields = 3
 )
 
-func openClipboardRetry() bool {
+// A manual copy is delivered over just the selected control channel. Other
+// AirPane windows (and the local host service) must not rebroadcast it.
+var sessionTextFormat = sync.OnceValue(func() uintptr {
+	name, _ := windows.UTF16PtrFromString("AirPane.SessionText.v1")
+	id, _, _ := procRegisterClipboardFormat.Call(uintptr(unsafe.Pointer(name)))
+	return id
+})
+
+func openClipboardRetry(owner uintptr) bool {
 	for i := 0; i < 8; i++ {
-		if r, _, _ := procOpenClipboard.Call(0); r != 0 {
+		if r, _, _ := procOpenClipboard.Call(owner); r != 0 {
 			return true
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -58,6 +67,10 @@ func openClipboardRetry() bool {
 
 // ReadClipboardText reads UTF-16 Unicode text from the Windows clipboard.
 func ReadClipboardText() (string, bool) {
+	return readClipboardText(false)
+}
+
+func readClipboardText(forSync bool) (string, bool) {
 	avail, _, _ := procIsClipboardFormatAvailable.Call(cfUnicodeText)
 	if avail == 0 {
 		return "", false
@@ -65,10 +78,15 @@ func ReadClipboardText() (string, bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardRetry() {
+	if !openClipboardRetry(0) {
 		return "", false
 	}
 	defer procCloseClipboard.Call()
+	if forSync {
+		if tagged, _, _ := procIsClipboardFormatAvailable.Call(sessionTextFormat()); tagged != 0 {
+			return "", false
+		}
+	}
 
 	hData, _, _ := procGetClipboardData.Call(cfUnicodeText)
 	if hData == 0 {
@@ -98,6 +116,10 @@ func ReadClipboardText() (string, bool) {
 
 // WriteClipboardText writes Unicode text into the Windows clipboard.
 func WriteClipboardText(text string) error {
+	return writeClipboardText(text, false)
+}
+
+func writeClipboardText(text string, sessionOnly bool) error {
 	u16 := utf16.Encode([]rune(text))
 	u16 = append(u16, 0)
 	byteLen := uintptr(len(u16) * 2)
@@ -106,30 +128,62 @@ func WriteClipboardText(text string) error {
 	if hMem == 0 {
 		return err
 	}
+	var tag uintptr
+	defer func() {
+		// Successful SetClipboardData transfers ownership to Windows.
+		if hMem != 0 {
+			procGlobalFree.Call(hMem)
+		}
+		if tag != 0 {
+			procGlobalFree.Call(tag)
+		}
+	}()
 	ptr, _, err := procGlobalLock.Call(hMem)
 	if ptr == 0 {
-		procGlobalFree.Call(hMem)
 		return err
 	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
-	copy(dst, u16)
+	copy(unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16)), u16)
 	procGlobalUnlock.Call(hMem)
+	if sessionOnly {
+		if sessionTextFormat() == 0 {
+			return errors.New("无法标记会话剪贴板")
+		}
+		const gmemZeroInit = 0x0040
+		tag, _, err = procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, 1)
+		if tag == 0 {
+			return err
+		}
+	}
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardRetry() {
-		procGlobalFree.Call(hMem)
+	// EmptyClipboard requires a real owner for a subsequent SetClipboardData.
+	// A message-only STATIC works in both the WebView and the headless host.
+	class, _ := windows.UTF16PtrFromString("STATIC")
+	const hwndMessage = ^uintptr(2)
+	owner, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(class)), 0, 0, 0, 0, 0, 0, hwndMessage, 0, 0, 0)
+	if owner == 0 {
+		return err
+	}
+	defer procDestroyWindow.Call(owner)
+	if !openClipboardRetry(owner) {
 		return windows.ERROR_ACCESS_DENIED
 	}
 	defer procCloseClipboard.Call()
-
-	procEmptyClipboard.Call()
-	r, _, err := procSetClipboardData.Call(cfUnicodeText, hMem)
-	if r == 0 {
-		procGlobalFree.Call(hMem)
+	if ok, _, err := procEmptyClipboard.Call(); ok == 0 {
 		return err
 	}
+	if sessionOnly {
+		if ok, _, err := procSetClipboardData.Call(sessionTextFormat(), tag); ok == 0 {
+			return err
+		}
+		tag = 0
+	}
+	if ok, _, err := procSetClipboardData.Call(cfUnicodeText, hMem); ok == 0 {
+		return err
+	}
+	hMem = 0
 	return nil
 }
 
@@ -319,7 +373,7 @@ func copyClipboardDIBBytes() []byte {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardRetry() {
+	if !openClipboardRetry(0) {
 		return nil
 	}
 	defer procCloseClipboard.Call()
@@ -401,7 +455,7 @@ func writeDecodedImageToClipboard(img image.Image) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardRetry() {
+	if !openClipboardRetry(0) {
 		procGlobalFree.Call(hMem)
 		return windows.ERROR_ACCESS_DENIED
 	}
@@ -437,21 +491,34 @@ func NewClipboardSync() *ClipboardSync {
 }
 
 func (c *ClipboardSync) ApplyRemote(text string) error {
+	return c.applyText(text, false)
+}
+
+// CopyForSession always writes, even if another application replaced the
+// clipboard since our last poll and the last copied text was identical.
+func (c *ClipboardSync) CopyForSession(text string) error {
+	return c.applyText(text, true)
+}
+
+func (c *ClipboardSync) applyText(text string, sessionOnly bool) error {
 	h := sha256.Sum256([]byte(text))
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	c.mu.Lock()
-	if h == c.lastTextHash {
+	if !sessionOnly {
+		seq, _, _ := procGetClipboardSequenceNumber.Call()
+		c.mu.Lock()
+		same := h == c.lastTextHash && uint32(seq) == c.lastSeq
 		c.mu.Unlock()
-		return nil
+		if same {
+			return nil
+		}
 	}
-	c.mu.Unlock()
 
 	c.applying.Store(true)
 	defer c.applying.Store(false)
 
-	if err := WriteClipboardText(text); err != nil {
+	if err := writeClipboardText(text, sessionOnly); err != nil {
 		return err
 	}
 	seq, _, _ := procGetClipboardSequenceNumber.Call()
@@ -524,7 +591,7 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 
 			// Check text first (fast path)
 			if onText != nil {
-				if txt, ok := ReadClipboardText(); ok && txt != "" && len(txt) <= 512*1024 {
+				if txt, ok := readClipboardText(true); ok && txt != "" && len(txt) <= 512*1024 {
 					h := sha256.Sum256([]byte(txt))
 					c.mu.Lock()
 					dup := h == c.lastTextHash

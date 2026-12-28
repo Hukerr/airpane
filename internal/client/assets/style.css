@@ -1593,6 +1593,65 @@ kbd {
   z-index: 20;
 }
 
+/* Keep the text editor above Windows' floating voice typing panel. */
+#btnVoice svg { color: var(--accent); }
+@media (max-width: 900px) { #btnVoice span { display: none; } }
+@media (max-width: 800px) {
+  .tb-device { max-width: 84px; }
+  .tb-cc-btn span, .tb-dur, .tb-stat-sep { display: none; }
+  .tb-cc-btn { padding: 0 6px; }
+}
+.voice-dialog {
+  width: min(488px, 92vw);
+  max-height: calc(100vh - 68px);
+  margin: clamp(48px, 14vh, 160px) auto 0;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--glass-card-sheen), var(--bg);
+  color: var(--text);
+  padding: 20px;
+  box-shadow: var(--shadow-lg), var(--specular);
+  font-size: 12px;
+}
+.voice-dialog::backdrop { background: #0c162d5e; }
+.voice-title, .voice-target, .voice-actions { display: flex; align-items: center; gap: 10px; }
+.voice-title h2 { font-size: 16px; font-weight: 600; margin-bottom: 3px; }
+.voice-title #voiceTip, .voice-target { color: var(--text-2); }
+.voice-title .tb-icon-btn { margin-left: auto; align-self: flex-start; }
+.voice-symbol {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.voice-symbol svg { width: 22px; height: 22px; }
+.voice-dialog textarea {
+  display: block;
+  resize: none;
+  width: 100%;
+  height: clamp(96px, 20vh, 166px);
+  margin: 16px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--input-bg);
+  color: var(--text);
+  padding: 12px 14px;
+  font: 14px/1.7 var(--font-sans);
+  user-select: text;
+}
+.voice-dialog textarea:focus { border-color: var(--accent); outline: 3px solid var(--accent-soft); }
+.voice-dialog textarea::placeholder { color: var(--muted); }
+.voice-target { gap: 4px; white-space: nowrap; }
+.voice-target strong { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
+.voice-dialog kbd { font: inherit; font-size: 11px; padding: 1px 4px; border-radius: 5px; background: var(--surface-hover); color: var(--text-2); }
+.voice-actions { justify-content: space-between; margin-top: 18px; }
+.voice-actions button { min-height: 35px; }
+#voiceStatus:not(:empty) { color: var(--text-2); margin-top: 12px; line-height: 1.6; }
+#voiceStatus[data-error="true"] { color: var(--red); }
+
 .quick-text-bar {
   position: fixed;
   bottom: 24px;

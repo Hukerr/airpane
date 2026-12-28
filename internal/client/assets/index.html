@@ -61,6 +61,13 @@
     <div class="tb-spacer" data-drag="true"></div>
 
     <div id="tbSessionRight" class="tb-actions hidden">
+      <button id="btnVoice" class="tb-cc-btn" title="用本机麦克风开启 Windows 语音输入，确认后同步文字" aria-label="语音输入" aria-haspopup="dialog" aria-controls="voiceDialog">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="13" rx="3" />
+          <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v4m-3 0h6"/>
+        </svg>
+        <span>语音输入</span>
+      </button>
       <button id="btnAudio" class="tb-icon-btn" title="开关被控端声音回传">
         <svg id="iconAudioOn" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
@@ -121,7 +128,7 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span id="verPill" class="ver-pill">v1.2.2</span></h1>
+            <h1>AirPane <span id="verPill" class="ver-pill">v1.3.0-beta</span></h1>
             <p class="subtitle">同一局域网内，连接并控制另一台电脑</p>
           </div>
         </div>
@@ -496,6 +503,37 @@
       <audio id="remoteAudio" autoplay></audio>
       <div id="stageNotice" class="stage-notice glass-surface hidden"></div>
     </div>
+
+    <dialog id="voiceDialog" class="voice-dialog" aria-labelledby="voiceTitle" aria-describedby="voiceTip">
+      <div class="voice-title">
+        <span class="voice-symbol"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="13" rx="3" />
+          <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v4m-3 0h6"/>
+        </svg></span>
+        <div>
+          <h2 id="voiceTitle">本机语音输入</h2>
+          <div id="voiceTip">Windows 听写需要联网，AirPane 只同步文字。</div>
+        </div>
+        <button id="btnVoiceClose" class="tb-icon-btn" aria-label="关闭并清空草稿" title="关闭并清空草稿 (Esc)">
+          <svg viewBox="0 0 16 16" width="14" height="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m3 3 10 10m0-10L3 13"/></svg>
+        </button>
+      </div>
+      <textarea id="voiceDraft" aria-label="听写草稿" autocomplete="off" spellcheck="false" autofocus
+        placeholder="请对着本机麦克风说话，识别后可在这里修改。&#10;没有弹出听写栏？按 Win + H 或直接打字。"></textarea>
+      <div class="voice-target">同步到 <strong id="voiceTarget"></strong> 的剪贴板，粘贴请按 <kbd>Ctrl + V</kbd></div>
+      <div class="voice-actions">
+        <button id="btnVoiceListen" class="btn btn-glass" title="唤起 Windows 语音输入"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="13" rx="3" />
+          <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v4m-3 0h6"/>
+        </svg>听写 <kbd>Win + H</kbd></button>
+        <button id="btnVoiceCopy" title="复制整段文字并同步 (Ctrl + C)" class="btn btn-primary" disabled>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <rect x="8" y="8" width="13" height="13" rx="3"/><path d="M5 16a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></svg>
+          复制并同步
+        </button>
+      </div>
+      <p id="voiceStatus" role="status" aria-live="polite"></p>
+    </dialog>
 
     <!-- Conflict-Free Chinese Quick Text Input Bar (Ctrl+Alt+T) -->
     <div id="quickTextBar" class="quick-text-bar glass-surface hidden">

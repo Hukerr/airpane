@@ -91,11 +91,12 @@ type HookCallbacks struct {
 //   - Ctrl+Alt+S: Toggle Performance Stats Overlay
 //   - Ctrl+Alt+1..9: Switch Monitor 1..9
 type HotkeyHook struct {
-	targetHWND atomic.Uintptr
-	connected  atomic.Bool
-	enabled    atomic.Bool
-	gameMode   atomic.Bool
-	cbs        HookCallbacks
+	targetHWND      atomic.Uintptr
+	connected       atomic.Bool
+	enabled         atomic.Bool
+	gameMode        atomic.Bool
+	localInput      atomic.Bool
+	cbs             HookCallbacks
 	threadID        atomic.Uint32
 	eventCh         chan func()
 	heldLocal       map[uint16]bool
@@ -197,6 +198,12 @@ func (h *HotkeyHook) SetGameMode(on bool) {
 	h.gameMode.Store(on)
 }
 
+// SetLocalInput keeps Win+H and other shortcuts on the controlling computer
+// while the local draft editor is open, independent of remote hook preferences.
+func (h *HotkeyHook) SetLocalInput(active bool) {
+	h.localInput.Store(active)
+}
+
 func (h *HotkeyHook) Stop() {
 	h.stopOnce.Do(func() {
 		activeHookMu.Lock()
@@ -266,7 +273,7 @@ func llKeyboardProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return 1
 	}
 
-	if !fg {
+	if !fg || h.localInput.Load() {
 		// Clear local shortcut latch on focus loss so future normal typing of 's'/'g'/'t' never loses KeyUp!
 		if len(h.heldLocal) > 0 {
 			clear(h.heldLocal)

@@ -105,6 +105,60 @@ test('creating shortcuts does not request a second installation', async () => {
   assert.equal(Object.keys(calls[0].request).length, 0);
 });
 
+function nameFixture() {
+  const f = networkFixture('private');
+  const { model, context, element } = f;
+  Object.assign(model.hostSnap, { hostname: 'DESKTOP', system_name: 'DESKTOP', device_name: '', name_prompted: false });
+  const name = element('nameDialog');
+  name.showModal = () => { name.open = true; };
+  name.close = () => { name.open = false; };
+  const api = context.apiPost;
+  const names = [];
+  context.apiPost = async (url, body) => {
+    if (url !== '/api/hub/host/name') return api(url, body);
+    names.push(body.name);
+    return { ok: true, host: { ...model.hostSnap, name_prompted: true, hostname: body.name || 'DESKTOP', device_name: body.name } };
+  };
+  return { ...f, name, names };
+}
+
+test('first run allows skip before LAN consent, later rename and reset without changing Windows', async () => {
+  const { context, element, name, names, dialog, model } = nameFixture();
+  await context.offerSetup();
+  await context.checkNetwork();
+  assert.equal(name.open, true);
+  assert.equal(dialog.open, false);
+  await element('btnNameSkip').click();
+  assert.deepEqual(names, ['']);
+  assert.equal(name.open, false);
+  assert.equal(dialog.open, true);
+  element('btnNetworkLater').click();
+  await context.offerSetup();
+  assert.equal(name.open, false);
+  element('btnRenameSetting').click();
+  const input = element('nameInput');
+  input.value = '  研发电脑  ';
+  await input.keydown({ key: 'Enter', isComposing: true });
+  assert.equal(names.length, 1);
+  await input.keydown({ key: 'Enter', preventDefault() {} });
+  assert.equal(model.hostSnap.hostname, '研发电脑');
+  assert.equal(element('localPC').textContent, '研发电脑');
+  element('btnRenamePC').click();
+  await element('btnResetName').click();
+  assert.deepEqual(names, ['', '研发电脑', '']);
+  assert.equal(element('localPC').textContent, 'DESKTOP');
+});
+
+test('rename keeps paired peers distinct and preserves an explicit local nickname', () => {
+  const { context, model } = hub();
+  model.savedDevices = ['a','b'].map(k => ({ id:'peer:' + k, peer_id:k, addr:'192.168.1.' + (k === 'a' ? 5 : 6) + ':9477', hostname:'old', alias:k === 'a' ? 'old' : '保留备注' }));
+  for (const s of model.savedDevices) model.probeCache.set(s.id,{ online:true, info:{ hostname:'书房', peer_id:s.peer_id } });
+  context.rebuildMergedDevices([]);
+  assert.equal(model.mergedDevices.length, 2);
+  assert.equal(model.mergedDevices.find(d => d.peerId === 'a').alias, '书房');
+  assert.equal(model.mergedDevices.find(d => d.peerId === 'b').alias, '保留备注');
+});
+
 function networkFixture(category = 'public', ready = false) {
   const fixture = hub();
   const { context, model, element } = fixture;
@@ -813,4 +867,166 @@ test('a Windows lock defers the first-frame timeout until the host is unlocked',
   video.readyState = 2;
   video.onloadeddata();
   assert.equal(model.phase, 'connected');
+});
+
+function voiceSession() {
+  const fixture = session();
+  const { context, model, element } = fixture;
+  const sent = [], local = [], notices = [], actions = [];
+  Object.assign(model, {
+    phase: 'connected', pc: {}, hostAlias: '工作电脑', clipboardAck: true,
+    ctrlDC: { readyState: 'open', send: data => sent.push(JSON.parse(data)) },
+  });
+  const draft = element('voiceDraft');
+  const modal = element('voiceDialog');
+  modal.showModal = () => { modal.open = true; };
+  modal.close = () => { modal.open = false; };
+  draft.selectionStart = draft.selectionEnd = 0;
+  draft.focus = () => { context.document.activeElement = draft; };
+  context.TextEncoder = TextEncoder;
+  context.showToast = s => notices.push(s);
+  Object.assign(context.window, {
+    clientSetLocalInput: async on => { actions.push(on ? 'local' : 'remote'); },
+    clientStartVoiceTyping: async () => { actions.push('Win+H'); return true; },
+    clientCopySessionText: async txt => { local.push(txt); },
+  });
+  context.bindVoiceInput();
+  const receive = msg => context.handleHostControl(JSON.stringify(msg));
+  const ack = (ts, err) => receive({ t: 'clipboard_ack', ts, err });
+  return { ...fixture, sent, local, notices, actions, draft, modal, receive, ack };
+}
+
+test('dictation stays on the controller until copy, waits for the correct receipt and never pastes or presses Enter', async () => {
+  const { context, modal, draft, element, actions, sent, local, notices, ack, timers, model } = voiceSession();
+  await element('btnVoice').click();
+  assert.deepEqual(actions, ['local', 'Win+H']);
+  assert.equal(context.document.activeElement, draft);
+  assert.equal(element('voiceTarget').textContent, '工作电脑');
+  assert.equal(element('btnVoiceCopy').disabled, true);
+  draft.value = '请检查这个项目\n不要提交 🎙️';
+  draft.input();
+  assert.equal(element('btnVoiceCopy').disabled, false);
+  assert.deepEqual(sent, [{ t: 'release_all_keys' }]);
+  assert.deepEqual(local, []);
+  let prevented = false;
+  await draft.keydown({ ctrlKey: true, code: 'KeyC', target: draft, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  await element('btnVoiceCopy').click();
+  assert.deepEqual(local, ['请检查这个项目\r\n不要提交 🎙️']);
+  assert.deepEqual(sent.slice(1), [{ t: 'clipboard', txt: local[0], ts: 1 }]);
+  assert.equal(timers.get(model.voice.timer), 3500);
+  ack(99);
+  assert.ok(modal.open && draft.readOnly);
+  ack(1);
+  assert.equal(modal.open, false);
+  assert.equal(draft.value, '');
+  assert.deepEqual(actions, ['local', 'Win+H', 'remote']);
+  assert.match(notices.at(-1), /Ctrl \+ V/);
+  assert.equal(sent.length, 2);
+});
+
+test('holding Ctrl from the local copy pastes exactly once on V, normal Ctrl presses keep their side', async () => {
+  const { context, sent, draft, ack, element } = voiceSession();
+  const listeners = {};
+  context.window.addEventListener = (type, handler) => { listeners[type] = handler; };
+  context.bindStageInput();
+  const key = (code, down, ctrlKey = true, repeat = false) => listeners[down ? 'keydown' : 'keyup']({
+    code, ctrlKey, repeat, preventDefault() {},
+  });
+  await context.openVoice();
+  key('ControlLeft', true);
+  draft.value = '待粘贴';
+  await context.copyVoiceText();
+  ack(1);
+  context.document.activeElement = element('viewport');
+  assert.deepEqual(sent.map(m => m.t), ['release_all_keys', 'clipboard']);
+  key('KeyV', true);
+  key('KeyV', true, true, true);
+  key('KeyV', false);
+  assert.deepEqual(sent.slice(2).map(m => [m.vk, m.dn]), [[162,true],[86,true],[86,false],[162,false]]);
+  sent.length = 0;
+  key('ControlRight', true);
+  key('KeyV', true);
+  key('KeyV', false);
+  key('ControlRight', false, false);
+  assert.deepEqual(sent.map(m => [m.vk, m.dn]), [[163,true],[86,true],[86,false],[163,false]]);
+});
+
+test('dictation handles permission changes, locked screen and disconnection without sending a pending draft', async () => {
+  for (const block of [{ viewOnly: true }, { controlDisabled: true }, { hostLocked: true }, { phase: 'reconnecting' }]) {
+    const f = voiceSession();
+    Object.assign(f.model, block);
+    await f.context.openVoice();
+    assert.equal(f.actions.length + f.sent.length + f.local.length, 0);
+  }
+  for (const status of [{ locked: true }, { control_disabled: true }, null]) {
+    const { context, receive, sent, draft, modal, actions } = voiceSession();
+    await context.openVoice();
+    draft.value = '待复制';
+    let finish;
+    context.window.clientCopySessionText = () => new Promise(resolve => { finish = resolve; });
+    const copy = context.copyVoiceText();
+    if (status) receive({ t: 'status', status });
+    else context.reportSession('reconnecting');
+    finish();
+    await copy;
+    assert.equal(modal.open, false);
+    assert.equal(draft.value, '');
+    assert.equal(actions.at(-1), 'remote');
+    assert.equal(sent.length, 1);
+  }
+});
+
+test('clipboard errors and delayed receipts retain an editable draft, legacy hosts never claim an ack', async () => {
+  const { context, model, draft, element, sent, modal, ack, notices } = voiceSession();
+  context.window.clientStartVoiceTyping = () => false;
+  await context.openVoice();
+  assert.match(element('voiceStatus').textContent, /Win \+ H/);
+  draft.value = '测'.repeat(4097);
+  await context.copyVoiceText();
+  assert.match(element('voiceStatus').textContent, /12 KB/);
+  draft.value = '保留';
+  context.window.clientCopySessionText = async () => { throw Error('busy'); };
+  await context.copyVoiceText();
+  assert.equal(sent.length, 1);
+  assert.match(element('voiceStatus').textContent, /本机剪贴板正忙/);
+  context.window.clientCopySessionText = async () => {};
+  await context.copyVoiceText();
+  ack(sent.at(-1).ts, '对方剪贴板正忙');
+  assert.ok(modal.open && !draft.readOnly);
+  assert.match(element('voiceStatus').textContent, /对方剪贴板正忙/);
+  await context.copyVoiceText();
+  const expired = sent.at(-1).ts;
+  model.voice.timer();
+  assert.equal(draft.value, '保留');
+  assert.match(element('voiceStatus').textContent, /未收到/);
+  await context.copyVoiceText();
+  ack(expired);
+  assert.ok(modal.open);
+  ack(sent.at(-1).ts);
+  assert.equal(modal.open, false);
+  model.clipboardAck = false;
+  await context.openVoice();
+  draft.value = '兼容旧版';
+  await context.copyVoiceText();
+  assert.equal(sent.at(-1).txt, '兼容旧版');
+  assert.match(notices.at(-1), /不支持确认/);
+});
+
+test('partial copies and cuts stay local, cancelling or switching sessions cannot leak a voice draft', async () => {
+  const { context, model, modal, draft, local, sent } = voiceSession();
+  await context.openVoice();
+  draft.value = '检查一下';
+  draft.selectionEnd = 2;
+  await draft.copy({ preventDefault() {} });
+  draft.setRangeText = (value, a, b) => { draft.value = draft.value.slice(0, a) + value + draft.value.slice(b); };
+  await draft.cut({ preventDefault() {} });
+  assert.equal(draft.value, '一下');
+  assert.deepEqual(local, ['检查', '检查']);
+  context.window.clientCopySessionText = async () => { model.ctrlDC = { readyState: 'open', send: () => assert.fail() }; };
+  await context.copyVoiceText();
+  assert.ok(modal.open);
+  modal.cancel({ preventDefault() {} });
+  assert.equal(draft.value, '');
+  assert.equal(sent.length, 1);
 });

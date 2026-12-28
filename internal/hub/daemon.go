@@ -1123,10 +1123,7 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 	}
 	if matchedSaved != nil && (!respIsSelf || isSameAsSelf(matchedSaved.MAC, matchedSaved.Hostname, selfMAC, selfHostname)) {
 		saved := *matchedSaved
-		alias := saved.Alias
-		if alias == "" || strings.EqualFold(normalizeHostAddr(alias), addr) {
-			alias = info.Hostname
-		}
+		alias := saved.aliasFor(info.Hostname)
 		d.devices.Upsert(SavedDevice{
 			ID:           saved.ID,
 			PeerID:       info.PeerID,
@@ -1482,7 +1479,13 @@ func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.
 		res = d.probeHost(pCtx, candAddr, "", false)
 	}
 	cancel()
-
+	// A packet may be stale or spoofed. Only the paired peer can rename
+	// its saved record, and its authenticated response wins over UDP.
+	if res.AuthOK && res.Info != nil {
+		h.Hostname = res.Info.Hostname
+	} else if saved != nil && saved.PeerID != "" {
+		h.Hostname = saved.Hostname
+	}
 	if res.Online {
 		return h, res, candAddr
 	}
@@ -1661,10 +1664,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if background {
 					continue
 				}
-				alias := sv.Alias
-				if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(sv.Addr)) {
-					alias = h.Hostname
-				}
+				alias := sv.aliasFor(h.Hostname)
 				updDev := SavedDevice{
 					ID:           sv.ID,
 					Alias:        alias,
@@ -2002,6 +2002,21 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("/api/hub/host/name", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Name *string `json:"name"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req) != nil || req.Name == nil {
+			http.Error(w, "电脑名称无效", http.StatusBadRequest)
+			return
+		}
+		if err := d.srv.ConfigStore().SetDeviceName(*req.Name); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(false)})
+	})
+
 	mux.HandleFunc("/api/hub/host/config", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			PIN               string `json:"pin"`

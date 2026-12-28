@@ -207,7 +207,8 @@ function rebuildMergedDevices(liveList) {
       ? probe.info.endpoints
       : (s.endpoints || []);
     const mergedMAC = (live && live.mac) || s.mac || '';
-    const mergedHostname = (live && live.hostname) || (probe && probe.hostname) || s.hostname || '';
+    const mergedHostname = probe?.info?.hostname || (s.peer_id ? s.hostname : live?.hostname) || probe?.hostname || s.hostname || '';
+    const hasNickname = s.alias && s.alias !== s.hostname && s.alias !== s.addr;
     markDeviceKeys(s.id, mergedMAC, mergedHostname, s.addr, s.endpoints);
     if (s.peer_id) usedKeys.add('peer:' + s.peer_id);
     markDeviceKeys('', s.mac, s.hostname, resolvedAddr, eps);
@@ -218,7 +219,7 @@ function rebuildMergedDevices(liveList) {
       id: s.id,
       saved: true,
       online: isOnline,
-      alias: s.alias || (live && live.hostname) || (probe && probe.hostname) || s.hostname || s.addr,
+      alias: hasNickname ? s.alias : (mergedHostname || s.alias || s.addr),
       hostname: mergedHostname,
       addr: resolvedAddr,
       endpoints: eps,
@@ -494,7 +495,7 @@ function openDetailModal(dev) {
 }
 
 function focusPairingField() {
-  if ($('networkDialog').open || $('inlinePinBar').classList.contains('hidden')) return false;
+  if ($('networkDialog').open || $('nameDialog').open || $('inlinePinBar').classList.contains('hidden')) return false;
   $('inlinePinInput').focus();
   return true;
 }
@@ -888,7 +889,7 @@ async function verifyInlinePinAndConnect() {
       return;
     }
     const verifiedAddr = probe.active_addr || dev.addr;
-    const preserveAlias = dev.saved && dev.alias && normAddr(dev.alias) !== normAddr(dev.addr) && normAddr(dev.alias) !== normAddr(verifiedAddr);
+    const preserveAlias = dev.saved && dev.alias && dev.alias !== dev.hostname && normAddr(dev.alias) !== normAddr(dev.addr) && normAddr(dev.alias) !== normAddr(verifiedAddr);
     const res = await apiPost('/api/hub/devices/save', {
       id: dev.saved ? dev.id : '',
       alias: preserveAlias ? dev.alias : ((probe.info && probe.info.hostname) || dev.alias),
@@ -1153,7 +1154,7 @@ async function finalizePairedDevice(targetAddr, pin, probe, fallbackAlias, mode 
   });
   const saveRes = await apiPost('/api/hub/devices/save', {
     id: (existing && existing.saved) ? existing.id : '',
-    alias: (existing && existing.saved && existing.alias) ? existing.alias : alias,
+    alias: existing?.saved && existing.alias && existing.alias !== existing.hostname ? existing.alias : alias,
     hostname: info.hostname || fallbackAlias || '',
     addr: (probe && probe.active_addr) || targetAddr,
     endpoints: info.endpoints,
@@ -1201,6 +1202,77 @@ function revealLocalPin(visible) {
   app.pinHideTimer = visible ? setTimeout(() => revealLocalPin(false), 30000) : null;
 }
 
+// Prompt once in the interactive dashboard. Never stack this with LAN consent.
+const naming = { first: false, busy: false, offered: false };
+
+function renderNameField() {
+  const name = $('nameInput').value.trim();
+  const count = Array.from(name).length;
+  $('nameLength').textContent = count + ' / 32';
+  $('nameLength').classList.toggle('err', count > 32);
+  $('nameError').classList.add('hidden');
+  $('btnNameSave').disabled = naming.busy || !count || count > 32;
+}
+
+function openNameDialog(first = false) {
+  const h = app.hostSnap;
+  if (!h || $('networkDialog').open || $('nameDialog').open || document.hidden) return false;
+  if (first && (naming.offered || h.name_prompted !== false || app.view !== 'device' ||
+      app.cmOpen || $('inlinePinInput').value || document.querySelector?.('.modal-backdrop:not(.hidden)'))) return false;
+  naming.first = first;
+  naming.offered = true;
+  $('nameTitle').textContent = first ? '给这台电脑起个名字？' : '修改本机名称';
+  $('btnNameSkip').textContent = first ? '暂不设置' : '取消';
+  $('nameDefault').textContent = '默认使用 ' + (h.system_name || h.hostname || 'Windows 计算机名');
+  $('btnResetName').classList.toggle('hidden', !h.device_name);
+  $('nameInput').value = h.device_name || '';
+  renderNameField();
+  $('nameDialog').showModal();
+  $('nameInput').focus();
+  $('nameInput').select();
+  return true;
+}
+
+async function saveDeviceName(reset = false) {
+  if (naming.busy || !$('nameDialog').open) return;
+  const name = reset ? '' : $('nameInput').value.trim();
+  if (!reset && (!name || Array.from(name).length > 32)) return;
+  naming.busy = true;
+  $('btnNameSave').disabled = $('nameInput').disabled = true;
+  try {
+    const result = await apiPost('/api/hub/host/name', { name });
+    if (!result.ok || !result.host) throw new Error(result.error || '无法保存电脑名称');
+    app.hostSnap = result.host;
+    $('nameDialog').close();
+    renderHostViews();
+    if (naming.first) await checkNetwork();
+    else showToast(reset ? '已恢复 Windows 计算机名' : '已更新本机名称');
+  } catch (err) {
+    $('nameError').textContent = err.message || '未能保存，请重试';
+    $('nameError').classList.remove('hidden');
+    // Even a read-only configuration must never block access to the app.
+    if (reset && naming.first) {
+      $('nameDialog').close();
+      showToast('已跳过，暂时无法保存设置');
+      checkNetwork();
+    }
+  } finally {
+    naming.busy = false;
+    $('nameInput').disabled = false;
+    $('btnNameSave').disabled = !name || Array.from(name).length > 32;
+  }
+}
+
+function dismissNameDialog() {
+  if (naming.busy) return;
+  if (naming.first) return saveDeviceName(true);
+  $('nameDialog').close();
+}
+
+function offerSetup() {
+  if (!openNameDialog(true)) return checkNetwork();
+}
+
 function renderHostViews() {
   const h = app.hostSnap;
   if (!h) return;
@@ -1219,6 +1291,8 @@ function renderHostViews() {
   }
   const localAddr = formatHostPort(h.lan_ip, h.port);
   $('localPC').textContent = h.hostname || '本机';
+  $('settingPCName').textContent = h.hostname || '本机';
+  $('btnRenamePC').title = (h.hostname || '本机') + ' · 修改本机名称';
   renderNetworkStatus();
   $('sbBrandBox').disabled = $('btnCopyAddr').disabled = !localAddr;
   $('btnLocalPin').classList.toggle('hidden', !!h.paired_only);
@@ -1629,13 +1703,13 @@ function renderNetworkChoice() {
 }
 
 async function checkNetwork(manual = false) {
-  if (network.busy || $('networkDialog').open || document.hidden) return;
+  if (network.busy || $('networkDialog').open || $('nameDialog').open || document.hidden) return;
   if (!network.checking) {
     network.checking = apiPost('/api/hub/host/network', {}).catch(() => null)
       .finally(() => { network.checking = null; });
   }
   const response = await network.checking;
-  if (network.busy || $('networkDialog').open || document.hidden) return;
+  if (network.busy || $('networkDialog').open || $('nameDialog').open || document.hidden) return;
   network.failed = !response?.ok || !Array.isArray(response.access?.networks);
   if (network.failed) {
     network.access = null;
@@ -1708,6 +1782,22 @@ async function allowNetwork() {
 }
 
 function bindEvents() {
+  $('btnRenamePC').addEventListener('click', () => openNameDialog());
+  $('btnRenameSetting').addEventListener('click', () => openNameDialog());
+  $('nameInput').addEventListener('input', renderNameField);
+  $('nameInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      return saveDeviceName();
+    }
+  });
+  $('btnNameSave').addEventListener('click', () => saveDeviceName());
+  $('btnResetName').addEventListener('click', () => saveDeviceName(true));
+  $('btnNameSkip').addEventListener('click', dismissNameDialog);
+  $('nameDialog').addEventListener('cancel', (e) => {
+    e.preventDefault();
+    return dismissNameDialog();
+  });
   $('btnCmInvite').addEventListener('click', copyInvite);
   $('btnInvite').addEventListener('click', copyInvite);
   $('navHome').addEventListener('click', () => switchView('device'));
@@ -1803,7 +1893,7 @@ function bindEvents() {
 
   // Global Esc closes active modal or overflow menu
   document.addEventListener('keydown', (e) => {
-    if ($('networkDialog').open) return;
+    if ($('networkDialog').open || $('nameDialog').open) return;
     if (e.ctrlKey && e.key.toLowerCase() === 'k' && !document.querySelector?.('.modal-backdrop:not(.hidden)')) {
       e.preventDefault();
       $('deviceSearch').focus();
@@ -2105,11 +2195,11 @@ async function boot() {
 
   await loadPrefs();
   bindEvents();
-  await Promise.all([refreshState(false).then(() => checkNetwork()), runDiscover(), syncUpdateStatusOnBoot()]);
+  await Promise.all([refreshState(false).then(offerSetup), runDiscover(), syncUpdateStatusOnBoot()]);
   setInterval(() => refreshState(false), 3000);
   const refreshDevices = () => {
     if (document.hidden || app.view !== 'device' || app.cmOpen) return;
-    checkNetwork();
+    offerSetup();
     runDiscover(false, true);
   };
   setInterval(refreshDevices, 12000);
