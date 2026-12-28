@@ -18,8 +18,31 @@ import (
 	"airpane/internal/protocol"
 )
 
+func TestCachedCapabilitiesDuringStartup(t *testing.T) {
+	// A request for the local PIN or a LAN scan must not queue behind FFmpeg.
+	capsMu.Lock()
+	done := make(chan bool, 1)
+	go func() {
+		_, ready := CachedCapabilities()
+		done <- ready
+	}()
+	select {
+	case ready := <-done:
+		capsMu.Unlock()
+		if ready {
+			t.Fatal("reported encoder results while a probe was running")
+		}
+	case <-time.After(time.Second):
+		capsMu.Unlock()
+		t.Fatal("dashboard waited for the hardware probe")
+	}
+}
+
 func TestDetectCapabilities(t *testing.T) {
 	caps := DetectCapabilities()
+	if cached, ready := CachedCapabilities(); !ready || cached.FFmpegPath != caps.FFmpegPath {
+		t.Fatal("dashboard did not see the completed hardware probe")
+	}
 	t.Logf("Capabilities: %+v", caps)
 	if caps.FFmpegPath == "" {
 		t.Fatal("ffmpeg not found")

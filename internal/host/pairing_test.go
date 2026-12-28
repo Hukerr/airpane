@@ -48,8 +48,13 @@ func TestPairingPolicyAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
+	s.withPIN(func(http.ResponseWriter, *http.Request) { t.Fatal("unpaired access") })(rec, request("/api/info"))
+	if rec.Code != http.StatusUnauthorized || rec.Header().Get("X-AirPane-Pairing") != "invite" {
+		t.Fatal("unpaired controller should be directed to an invitation before entering a PIN")
+	}
+	rec = httptest.NewRecorder()
 	s.handlePair(rec, request("/api/pair"))
-	if rec.Code != http.StatusForbidden {
+	if rec.Code != http.StatusForbidden || rec.Header().Get("X-AirPane-Pairing") != "invite" {
 		t.Fatal("PIN pairing allowed in code-only mode")
 	}
 	if err := identity.Authorize(peer.Grant{ID: laptop.ID, Name: "Laptop"}, identity.Invite()); err != nil {

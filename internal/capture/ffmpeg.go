@@ -210,23 +210,33 @@ func runBoundedOutput(ffmpegPath string, timeout time.Duration, args ...string) 
 	return string(out), err
 }
 
-// DetectCapabilities probes FFmpeg once and caches its REAL hardware-verified encoders and filters.
-func DetectCapabilities() Capabilities {
-	capsMu.Lock()
-	if capsProbed {
-		v := capsVal
-		capsMu.Unlock()
-		return v
+// CachedCapabilities never waits for a hardware probe on the dashboard path.
+func CachedCapabilities() (Capabilities, bool) {
+	if !capsMu.TryLock() {
+		return Capabilities{}, false
 	}
-	capsMu.Unlock()
-	return ReprobeCapabilities()
+	defer capsMu.Unlock()
+	return capsVal, capsProbed
 }
 
-// ReprobeCapabilities re-runs real hardware encoder probing (e.g. after installing FFmpeg or switching GPU drivers).
+// DetectCapabilities shares the first hardware probe with concurrent callers.
+func DetectCapabilities() Capabilities {
+	capsMu.Lock()
+	defer capsMu.Unlock()
+	if capsProbed {
+		return capsVal
+	}
+	return probeCapabilitiesLocked()
+}
+
+// ReprobeCapabilities forces a fresh check after installing FFmpeg or changing drivers.
 func ReprobeCapabilities() Capabilities {
 	capsMu.Lock()
 	defer capsMu.Unlock()
+	return probeCapabilitiesLocked()
+}
 
+func probeCapabilitiesLocked() Capabilities {
 	var c Capabilities
 	p := FindFFmpeg()
 	c.FFmpegPath = p
