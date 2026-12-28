@@ -1337,6 +1337,12 @@ function renderHostViews() {
   $('tpRecvDir').title = h.receive_dir || '';
 
   $('swAllowControl').checked = !!h.allow_control;
+  $('btnAdminRestart').classList.toggle('hidden', !!h.running_as_admin);
+  $('btnAdminRestart').disabled = !h.allow_control || !!app.adminPending || app.updateActive;
+  $('adminStatus').textContent = h.running_as_admin
+    ? 'AirPane 当前以管理员身份运行。Windows 安全确认仍需在本机完成。'
+    : !h.allow_control ? '请先允许远端操控键鼠。'
+      : '需在本机确认。重启 AirPane 会中断远控和文件传输，不会更改开机自启。';
   $('swAllowPreview').checked = !!h.allow_preview;
   $('swAutoPrivacy').checked = !!h.auto_privacy_screen;
   $('swAudio').checked = !!h.audio_enabled;
@@ -2109,6 +2115,23 @@ function bindEvents() {
     refreshState(false);
     if (next) {
       showToast('本机隐私屏已开启（5 秒后自动恢复，也可按 Ctrl+Alt+Shift+P 立即退出）');
+    }
+  });
+
+  $('btnAdminRestart').addEventListener('click', async () => {
+    const h = app.hostSnap;
+    if (!h?.allow_control || h.running_as_admin || app.adminPending || app.updateActive) return;
+    app.adminPending = true;
+    $('btnAdminRestart').disabled = true;
+    try {
+      const result = await apiPost('/api/hub/host/restart-admin', { confirm: true });
+      if (!result.ok) throw new Error(result.error || '无法请求管理员权限');
+      showToast('请在本机确认是否重启 AirPane');
+    } catch (err) {
+      showToast(err.message || '无法请求管理员权限');
+    } finally {
+      app.adminPending = false;
+      $('btnAdminRestart').disabled = !app.hostSnap?.allow_control || app.updateActive;
     }
   });
 

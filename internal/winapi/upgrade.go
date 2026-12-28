@@ -58,8 +58,20 @@ func AskUpgrade(message string) bool {
 
 func UpgradeNotice(message string) { upgradeMessage(message, windows.MB_OK) }
 
+func ApproveAdminRestart() bool {
+	return appMessage("AirPane · 管理员权限", "确定以管理员身份重启本机 AirPane 吗？\n\n所有获准操控本机的设备都能操作任务管理器等管理员窗口。仅在信任这些设备时允许。\n\n当前远控和文件传输会中断。此操作不会更改开机自启。", windows.MB_YESNO|windows.MB_DEFBUTTON2) == 6
+}
+
+func AdminRestartNotice(message string) {
+	appMessage("AirPane · 管理员权限", message, windows.MB_OK)
+}
+
 func upgradeMessage(message string, style uint32) int32 {
-	title, _ := windows.UTF16PtrFromString("AirPane · 版本更新")
+	return appMessage("AirPane · 版本更新", message, style)
+}
+
+func appMessage(caption, message string, style uint32) int32 {
+	title, _ := windows.UTF16PtrFromString(caption)
 	body, err := windows.UTF16PtrFromString(message)
 	if err != nil {
 		return 0

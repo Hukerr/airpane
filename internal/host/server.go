@@ -69,6 +69,7 @@ type DashboardSnapshot struct {
 	HasOpus           bool                       `json:"has_opus"`
 	Autostart         bool                       `json:"autostart"`
 	ElevatedTask      bool                       `json:"elevated_task"`
+	RunningAsAdmin    bool                       `json:"running_as_admin"`
 	AppInstall        winapi.AppInstallStatus    `json:"app_install"`
 	HostMemMB         float64                    `json:"host_mem_mb"`
 	Displays          []protocol.DisplayInfo     `json:"displays"`
@@ -974,6 +975,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		HasOpus:           caps.HasOpus,
 		Autostart:         winapi.IsAutostartEnabled(),
 		ElevatedTask:      s.getElevatedTaskCached(forceRefresh),
+		RunningAsAdmin:    winapi.IsCurrentProcessElevated(),
 		AppInstall:        winapi.GetAppInstallStatus(),
 		HostMemMB:         winapi.CurrentWorkingSetMB(),
 		Displays:          displays,
@@ -1029,6 +1031,7 @@ func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivac
 		wantClientAudio := sess.cfg.Audio
 		sess.mu.Unlock()
 		sess.setAudio(wantClientAudio)
+		sess.pushStatus()
 	}
 	s.notifyStateChanged()
 	return err

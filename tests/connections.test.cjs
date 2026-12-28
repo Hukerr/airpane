@@ -77,6 +77,30 @@ test('updating requires confirmation before any download or restart', async () =
   assert.equal(calls[0].request.force, false);
 });
 
+test('an administrator restart requires an explicit local action and never changes login startup', async () => {
+  const { context, element, model, calls } = hub();
+  const button = element('btnAdminRestart');
+  for (const [allow, elevated, updating] of [[false, false, false], [true, true, false], [true, false, true]]) {
+    model.hostSnap = { allow_control: allow, running_as_admin: elevated };
+    model.updateActive = updating;
+    context.renderHostViews();
+    assert.equal(button.classList.contains('hidden'), elevated);
+    assert.ok(elevated || button.disabled);
+    await button.click();
+  }
+  assert.equal(calls.length, 0);
+  model.updateActive = false;
+  context.renderHostViews();
+  assert.equal(button.disabled, false);
+  assert.match(element('adminStatus').textContent, /中断远控和文件传输/);
+  const first = button.click();
+  await button.click();
+  await first;
+  assert.deepEqual(calls.map(call => [call.route, JSON.stringify(call.request)]),
+    [['/api/hub/host/restart-admin', '{"confirm":true}']]);
+  assert.equal(button.disabled, false);
+});
+
 test('migrated login startup stays visible and can be disabled without requesting elevation', async () => {
   for (const [regular, elevated, actions] of [
     [true, false, ['autostart']],
@@ -1019,6 +1043,56 @@ function voiceSession() {
   const ack = (ts, err) => receive({ t: 'clipboard_ack', ts, err });
   return { ...fixture, sent, local, notices, actions, draft, modal, receive, ack };
 }
+
+test('elevated foreground warns without closing video and offers a manual desktop action', () => {
+  const { context, model, sent, receive, element, timers } = voiceSession();
+  context.bindStageInput();
+  const pc = model.pc;
+  const notice = element('inputNotice');
+  receive({ t: 'status', status: { warning: '视频提示' } });
+  receive({ t: 'input_status', txt: 'higher' });
+  assert.equal(notice.classList.contains('hidden'), false);
+  assert.match(element('inputNoticeTitle').textContent, /权限高于/);
+  assert.match(element('inputNoticeHelp').textContent, /被控电脑.*管理员/);
+  receive({ t: 'input_status', txt: 'higher' });
+  assert.deepEqual(sent, [{ t: 'release_all_keys' }]);
+  element('btnShowDesktop').click();
+  assert.deepEqual(sent.at(-1), { t: 'show_desktop' });
+  const hint = model.desktopHint;
+  assert.equal(timers.get(hint), 2200);
+  hint();
+  assert.match(element('inputNoticeHelp').textContent, /Alt .* Tab/);
+  receive({ t: 'input_status' });
+  assert.equal(timers.has(hint), false);
+  assert.ok(notice.classList.contains('hidden'));
+  assert.equal(model.phase, 'connected');
+  assert.equal(pc, model.pc);
+  assert.equal(element('stageNotice').textContent, '视频提示');
+  element('btnShowDesktop').click();
+  assert.equal(sent.length, 2);
+});
+
+test('blocked input never triggers elevation or a desktop action on its own or in a restricted session', () => {
+  for (const guard of [{viewOnly:true}, {hostLocked:true}, {controlDisabled:true}, {popout:true}, {phase:'reconnecting'}]) {
+    const { context, model, element, sent, receive } = voiceSession();
+    Object.assign(model, guard);
+    receive({ t: 'input_status', txt: 'blocked' });
+    assert.ok(element('inputNotice').classList.contains('hidden'));
+    context.requestRemoteDesktop();
+    assert.deepEqual(sent, []);
+  }
+  const { context, model, receive, element, sent, timers } = voiceSession();
+  receive({ t: 'input_status', txt: 'blocked' });
+  assert.match(element('inputNoticeTitle').textContent, /未接收/);
+  assert.deepEqual(sent, [{ t: 'release_all_keys' }]);
+  context.requestRemoteDesktop();
+  const hint = model.desktopHint;
+  context.releasePeer();
+  assert.equal(timers.has(hint), false);
+  assert.equal(model.inputIssue, '');
+  assert.ok(element('inputNotice').classList.contains('hidden'));
+  assert.equal(sent.length, 2);
+});
 
 test('dictation stays on the controller until copy, waits for the correct receipt and never pastes or presses Enter', async () => {
   const { context, modal, draft, element, actions, sent, local, notices, ack, timers, model } = voiceSession();

@@ -241,6 +241,7 @@ type Session struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	controlDC          *webrtc.DataChannel
+	lastDesktopRequest time.Time
 	cfg                protocol.StreamConfig
 	display            protocol.DisplayInfo
 	videoPipe          *capture.VideoPipeline
@@ -930,6 +931,7 @@ func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.Str
 	if s.cancelCursor == nil {
 		cursorCtx, stop := context.WithCancel(s.ctx)
 		s.cancelCursor = stop
+		go s.monitorInput(cursorCtx)
 		go winapi.WatchCursorShape(cursorCtx, func(css string) {
 			if cursorCtx.Err() == nil {
 				s.SendControl(protocol.ControlMessage{Type: "cursor", Text: css})
@@ -1081,6 +1083,10 @@ func (s *Session) handleDataMessage(raw []byte) {
 		}
 	case "release_all_keys":
 		s.injector.ReleaseAll()
+	case "show_desktop":
+		if allowControl && !winapi.SessionLocked() {
+			s.requestDesktop()
+		}
 	case "clipboard":
 		if s.IsClosed() {
 			return
@@ -1195,13 +1201,14 @@ func (s *Session) handleDataMessage(raw []byte) {
 }
 
 func (s *Session) sendPresetCombo(name string) {
-	pressCombo := func(vks ...uint16) {
-		for _, vk := range vks {
-			s.injector.KeyEvent(vk, 0, true, false)
-		}
-		time.Sleep(30 * time.Millisecond)
-		for i := len(vks) - 1; i >= 0; i-- {
-			s.injector.KeyEvent(vks[i], 0, false, false)
+	pressCombo := func(keys ...uint16) {
+		if !s.injector.Combo(keys...) && !winapi.SessionLocked() {
+			if name == "desktop" {
+				// Older viewers only know the Win+D preset.
+				s.requestDesktop()
+				return
+			}
+			s.SendControl(protocol.ControlMessage{Type: "error", Error: "Windows 未接收完整快捷键，请检查被控端的前台窗口权限"})
 		}
 	}
 	switch name {

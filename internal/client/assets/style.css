@@ -1592,6 +1592,28 @@ kbd {
   z-index: 20;
 }
 
+.input-notice {
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  padding: 10px 13px;
+  border-radius: 14px;
+  gap: 11px;
+  z-index: 56;
+  color: var(--text);
+  background: rgba(var(--glass-rgb), .96);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.input-notice svg { flex: none; color: var(--orange); }
+#inputNoticeHelp { color: var(--text-2); font-size: 12px; }
+#btnShowDesktop { flex: none; padding: 7px 12px; font-size: 12px; }
+
 /* Leave room for a floating input method panel at the bottom. */
 #btnVoice svg { color: var(--accent); }
 @media (max-width: 900px) { #btnVoice span { display: none; } }

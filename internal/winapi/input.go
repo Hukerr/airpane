@@ -5,6 +5,8 @@ package winapi
 import (
 	"math"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"airpane/internal/protocol"
@@ -82,19 +84,46 @@ type winKeybdInput struct {
 	Ki   keybdInput
 }
 
-// InputInjector safely injects mouse and keyboard events into Windows and tracks
-// held keys/buttons so ReleaseAll guarantees zero stuck keys on disconnect.
+// Track only events accepted by Windows. A failed release must survive until
+// we can send the matching up event again. Never queue blocked presses.
 type InputInjector struct {
-	mu          sync.Mutex
-	heldKeys    map[uint16]bool
-	heldButtons map[int]bool
+	mu           sync.Mutex
+	heldKeys     map[uint16]keybdInput
+	heldButtons  map[int]mouseInput
+	retryKeys    map[uint16]bool
+	retryButtons map[int]bool
+	writeKeys    func([]winKeybdInput) int
+	writeMouse   func(mouseInput) bool
+	lastFailure  atomic.Int64
 }
 
 func NewInputInjector() *InputInjector {
 	return &InputInjector{
-		heldKeys:    make(map[uint16]bool),
-		heldButtons: make(map[int]bool),
+		heldKeys:     make(map[uint16]keybdInput),
+		heldButtons:  make(map[int]mouseInput),
+		retryKeys:    make(map[uint16]bool),
+		retryButtons: make(map[int]bool),
+		writeKeys:    sendKeyboardInputs,
+		writeMouse:   sendMouseInputRaw,
 	}
+}
+
+func (inj *InputInjector) result(ok bool) bool {
+	if !ok {
+		inj.lastFailure.Store(time.Now().UnixMilli())
+	} else if inj.lastFailure.Load() != 0 {
+		inj.lastFailure.Store(0)
+	}
+	return ok
+}
+
+func (inj *InputInjector) sendMouse(mi mouseInput) bool {
+	ok := inj.writeMouse(mi)
+	if ok && mi.DwFlags&mouseEventfMove != 0 && mi.DwFlags & ^uint32(mouseEventfMove|mouseEventfAbsolute|mouseEventfVirtualDesk) == 0 {
+		// A move alone doesn't prove that a blocked click or key now works.
+		return true
+	}
+	return inj.result(ok)
 }
 
 func getSystemMetrics(idx int) int {
@@ -146,20 +175,21 @@ func mapDisplayNormToVirtual(disp protocol.DisplayInfo, nx, ny float64) (int32, 
 	return absX, absY
 }
 
-func sendMouseInputRaw(mi mouseInput) {
+func sendMouseInputRaw(mi mouseInput) bool {
 	in := winMouseInput{Type: inputMouse, Mi: mi}
-	_, _, _ = procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	n, _, _ := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	return n == 1
 }
 
-func sendKeybdInputRaw(ki keybdInput) {
-	in := winKeybdInput{Type: inputKeyboard, Ki: ki}
-	_, _, _ = procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+func sendKeyboardInputs(inputs []winKeybdInput) int {
+	n, _, _ := procSendInput.Call(uintptr(len(inputs)), uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(inputs[0]))
+	return int(n)
 }
 
 // MoveMouseAbsolute moves the cursor to normalized (nx, ny) within the given monitor.
 func (inj *InputInjector) MoveMouseAbsolute(disp protocol.DisplayInfo, nx, ny float64) {
 	absX, absY := mapDisplayNormToVirtual(disp, nx, ny)
-	sendMouseInputRaw(mouseInput{
+	inj.sendMouse(mouseInput{
 		Dx:      absX,
 		Dy:      absY,
 		DwFlags: mouseEventfMove | mouseEventfAbsolute | mouseEventfVirtualDesk,
@@ -171,7 +201,7 @@ func (inj *InputInjector) MoveMouseRelative(dx, dy int32) {
 	if dx == 0 && dy == 0 {
 		return
 	}
-	sendMouseInputRaw(mouseInput{
+	inj.sendMouse(mouseInput{
 		Dx:      dx,
 		Dy:      dy,
 		DwFlags: mouseEventfMove,
@@ -229,26 +259,32 @@ func (inj *InputInjector) MouseButton(disp protocol.DisplayInfo, button int, dow
 	}
 
 	inj.mu.Lock()
+	defer inj.mu.Unlock()
+	if !inj.sendMouse(mi) {
+		if _, held := inj.heldButtons[button]; held && !down {
+			inj.retryButtons[button] = true
+		}
+		return
+	}
+	delete(inj.retryButtons, button)
 	if down {
-		inj.heldButtons[button] = true
+		// All five DOWN flags are immediately followed by their UP bit.
+		inj.heldButtons[button] = mouseInput{MouseData: data, DwFlags: flags << 1}
 	} else {
 		delete(inj.heldButtons, button)
 	}
-	inj.mu.Unlock()
-
-	sendMouseInputRaw(mi)
 }
 
 // MouseWheel injects vertical (dy) and/or horizontal (dx) mouse wheel deltas.
 func (inj *InputInjector) MouseWheel(dx, dy int32) {
 	if dy != 0 {
-		sendMouseInputRaw(mouseInput{
+		inj.sendMouse(mouseInput{
 			MouseData: uint32(dy),
 			DwFlags:   mouseEventfWheel,
 		})
 	}
 	if dx != 0 {
-		sendMouseInputRaw(mouseInput{
+		inj.sendMouse(mouseInput{
 			MouseData: uint32(dx),
 			DwFlags:   mouseEventfHWheel,
 		})
@@ -269,11 +305,7 @@ func isExtendedVK(vk uint16) bool {
 	return false
 }
 
-// KeyEvent injects a keyboard press or release with both VK and ScanCode for game compatibility.
-func (inj *InputInjector) KeyEvent(vk, scan uint16, down, extended bool) {
-	if vk == 0 && scan == 0 {
-		return
-	}
+func keyInput(vk, scan uint16, down, extended bool) winKeybdInput {
 	if scan == 0 && vk != 0 {
 		r, _, _ := procMapVirtualKeyW.Call(uintptr(vk), mapvkVKToVSC)
 		scan = uint16(r)
@@ -286,76 +318,120 @@ func (inj *InputInjector) KeyEvent(vk, scan uint16, down, extended bool) {
 		flags |= keyEventfExtendedKey
 	}
 
-	inj.mu.Lock()
-	if vk != 0 {
-		if down {
-			inj.heldKeys[vk] = true
-		} else {
-			delete(inj.heldKeys, vk)
-		}
-	}
-	inj.mu.Unlock()
-
-	sendKeybdInputRaw(keybdInput{
-		WVk:     vk,
-		WScan:   scan,
-		DwFlags: flags,
-	})
+	return winKeybdInput{Type: inputKeyboard, Ki: keybdInput{WVk: vk, WScan: scan, DwFlags: flags}}
 }
 
-// SendUnicodeText types arbitrary Unicode text (e.g. Chinese characters from upstairs IME)
-// directly into the focused downstairs Windows control without IME state conflicts.
-func (inj *InputInjector) SendUnicodeText(text string) {
-	if text == "" {
-		return
+// SendInput returns the number of accepted records. Retain the exact scan code
+// and extended flag so a partially accepted shortcut can also be released.
+func (inj *InputInjector) keyboard(inputs []winKeybdInput) bool {
+	inj.mu.Lock()
+	defer inj.mu.Unlock()
+	n := inj.writeKeys(inputs)
+	for _, in := range inputs[:n] {
+		ki := in.Ki
+		if ki.WVk == 0 {
+			continue
+		}
+		delete(inj.retryKeys, ki.WVk)
+		if ki.DwFlags&keyEventfKeyUp != 0 {
+			delete(inj.heldKeys, ki.WVk)
+		} else {
+			ki.DwFlags |= keyEventfKeyUp
+			inj.heldKeys[ki.WVk] = ki
+		}
 	}
-	sendCode := func(code uint16) {
-		sendKeybdInputRaw(keybdInput{WScan: code, DwFlags: keyEventfUnicode})
-		sendKeybdInputRaw(keybdInput{WScan: code, DwFlags: keyEventfUnicode | keyEventfKeyUp})
+	for _, in := range inputs[n:] {
+		vk := in.Ki.WVk
+		if _, held := inj.heldKeys[vk]; held && in.Ki.DwFlags&keyEventfKeyUp != 0 {
+			inj.retryKeys[vk] = true
+		}
+	}
+	return inj.result(n == len(inputs))
+}
+
+func (inj *InputInjector) KeyEvent(vk, scan uint16, down, extended bool) {
+	if vk != 0 || scan != 0 {
+		inj.keyboard([]winKeybdInput{keyInput(vk, scan, down, extended)})
+	}
+}
+
+// Combo submits both halves in one Windows input batch. Ctrl+Shift+Esc
+// can otherwise transfer focus to Task Manager before the modifiers go up.
+func (inj *InputInjector) Combo(keys ...uint16) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	inputs := make([]winKeybdInput, 2*len(keys))
+	for i, vk := range keys {
+		key := keyInput(vk, 0, true, false)
+		inputs[i] = key
+		key.Ki.DwFlags |= keyEventfKeyUp
+		inputs[len(inputs)-1-i] = key
+	}
+	return inj.keyboard(inputs)
+}
+
+// Stop on the first failure instead of typing the remainder into a different
+// window if the local user changes focus.
+func (inj *InputInjector) SendUnicodeText(text string) {
+	sendCode := func(code uint16) bool {
+		return inj.keyboard([]winKeybdInput{
+			{Type: inputKeyboard, Ki: keybdInput{WScan: code, DwFlags: keyEventfUnicode}},
+			{Type: inputKeyboard, Ki: keybdInput{WScan: code, DwFlags: keyEventfUnicode | keyEventfKeyUp}},
+		})
 	}
 	for _, r := range text {
-		if r == '\r' {
+		switch {
+		case r == '\r':
 			continue
-		}
-		if r == '\n' {
-			inj.KeyEvent(0x0D, 0, true, false)
-			inj.KeyEvent(0x0D, 0, false, false)
-			continue
-		}
-		if r <= 0xFFFF {
-			sendCode(uint16(r))
-		} else {
+		case r == '\n':
+			if !inj.Combo(0x0D) {
+				return
+			}
+		case r <= 0xFFFF:
+			if !sendCode(uint16(r)) {
+				return
+			}
+		default:
 			r -= 0x10000
-			sendCode(uint16(0xD800 + (r >> 10)))
-			sendCode(uint16(0xDC00 + (r & 0x3FF)))
+			if !sendCode(uint16(0xD800+(r>>10))) || !sendCode(uint16(0xDC00+(r&0x3FF))) {
+				return
+			}
 		}
 	}
 }
 
-// ReleaseAll releases every currently pressed key and mouse button.
 func (inj *InputInjector) ReleaseAll() {
-	inj.mu.Lock()
-	keys := make([]uint16, 0, len(inj.heldKeys))
-	for vk := range inj.heldKeys {
-		keys = append(keys, vk)
-	}
-	buttons := make([]int, 0, len(inj.heldButtons))
-	for btn := range inj.heldButtons {
-		buttons = append(buttons, btn)
-	}
-	inj.heldKeys = make(map[uint16]bool)
-	inj.heldButtons = make(map[int]bool)
-	inj.mu.Unlock()
+	inj.release(false)
+}
 
-	for _, vk := range keys {
-		r, _, _ := procMapVirtualKeyW.Call(uintptr(vk), mapvkVKToVSC)
-		flags := uint32(keyEventfKeyUp)
-		if isExtendedVK(vk) {
-			flags |= keyEventfExtendedKey
+// Retry only failed releases. A new press of the same key cancels any old
+// retry, so resuming cannot tear down a new drag or a new shortcut.
+func (inj *InputInjector) release(retryOnly bool) {
+	inj.mu.Lock()
+	defer inj.mu.Unlock()
+	for vk, up := range inj.heldKeys {
+		if retryOnly && !inj.retryKeys[vk] {
+			continue
 		}
-		sendKeybdInputRaw(keybdInput{WVk: vk, WScan: uint16(r), DwFlags: flags})
+		if inj.writeKeys([]winKeybdInput{{Type: inputKeyboard, Ki: up}}) == 1 {
+			delete(inj.heldKeys, vk)
+			delete(inj.retryKeys, vk)
+		} else {
+			inj.retryKeys[vk] = true
+			inj.result(false)
+		}
 	}
-	for _, btn := range buttons {
-		inj.MouseButton(protocol.DisplayInfo{}, btn, false, false, 0, 0)
+	for btn, up := range inj.heldButtons {
+		if retryOnly && !inj.retryButtons[btn] {
+			continue
+		}
+		if inj.writeMouse(up) {
+			delete(inj.heldButtons, btn)
+			delete(inj.retryButtons, btn)
+		} else {
+			inj.retryButtons[btn] = true
+			inj.result(false)
+		}
 	}
 }

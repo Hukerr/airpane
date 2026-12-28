@@ -90,6 +90,7 @@ const state = {
   firstFrameMs: null,
   hostLocked: false,
   controlDisabled: false,
+  inputIssue: '',
   clipboardAck: null,
   voice: null,
   voiceSequence: 0,
@@ -1096,6 +1097,7 @@ function friendlyConnectError(err) {
 /* ================= WebRTC Connection Lifecycle ================= */
 function reportSession(phase) {
   state.phase = phase;
+  renderInputNotice();
   if (phase !== 'connected' || state.viewOnly) closeVoice();
   if (!state.managed) return;
   fetch('/api/session/status', {
@@ -1166,6 +1168,8 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
   state.firstFrameMs = null;
   state.hostLocked = false;
   state.controlDisabled = false;
+  state.inputIssue = '';
+  renderInputNotice();
   state.clipboardAck = null;
   clearStreamPatch();
   clearPendingInput();
@@ -1677,7 +1681,10 @@ function scheduleReconnect() {
 // Release the old tracks and their JS closures before any reconnect can
 // create another decoder. Never stop a track on a temporary minimize.
 function releasePeer() {
+  state.inputIssue = '';
+  renderInputNotice();
   clearTimeout(state.iceWatchdogTimer);
+  clearTimeout(state.desktopHint);
   state.iceWatchdogTimer = null;
   clearInterval(state.pingTimer);
   clearInterval(state.statsTimer);
@@ -2205,6 +2212,37 @@ function startTelemetryLoop() {
 }
 
 /* ================= Host Control Messages ================= */
+function canRecoverInput() {
+  return state.phase === 'connected' && !state.viewOnly && !state.popout &&
+    !state.hostLocked && !state.controlDisabled && !!state.inputIssue;
+}
+
+function renderInputNotice() {
+  const show = canRecoverInput();
+  $('inputNotice').classList.toggle('hidden', !show);
+  if (!show) return;
+  const higher = state.inputIssue === 'higher';
+  $('inputNoticeTitle').textContent = higher ? '当前窗口的权限高于 AirPane' : 'Windows 未接收部分键鼠操作';
+  $('inputNoticeHelp').textContent = higher
+    ? '可先显示桌面。要操控此窗口，请在被控电脑打开 AirPane → 设置 → 安全 → 以管理员身份重启。'
+    : '请尝试显示桌面，或在被控电脑按 Alt + Tab 切回普通窗口。';
+}
+
+function requestRemoteDesktop() {
+  if (!canRecoverInput() || state.ctrlDC?.readyState !== 'open') return;
+  clearPendingInput();
+  sendCtrl({ t: 'show_desktop' });
+  $('viewport').focus();
+  const notice = $('inputNoticeHelp');
+  const generation = state.connGen;
+  clearTimeout(state.desktopHint);
+  state.desktopHint = setTimeout(() => {
+    if (generation === state.connGen && canRecoverInput()) {
+      notice.textContent = '仍未恢复时，请在被控电脑按 Alt + Tab 切回普通窗口，或在 AirPane 的「设置 → 安全」中以管理员身份重启。';
+    }
+  }, 2200);
+}
+
 function handleHostControl(raw) {
   let msg;
   try { msg = JSON.parse(raw); } catch (_) { return; }
@@ -2217,6 +2255,17 @@ function handleHostControl(raw) {
       if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
       updateSignalIndicator(state.pc && state.pc.connectionState === 'connected');
       break;
+    case 'input_status': {
+      const prev = state.inputIssue;
+      state.inputIssue = ['higher', 'blocked'].includes(msg.txt) ? msg.txt : '';
+      if (!state.inputIssue) clearTimeout(state.desktopHint);
+      if (state.inputIssue && !prev && canRecoverInput()) {
+        if (state.gameMode) setGameMode(false);
+        else sendCtrl({ t: 'release_all_keys' });
+      }
+      renderInputNotice();
+      break;
+    }
     case 'status':
       if (msg.displays && msg.displays.length) state.displays = msg.displays;
       if (msg.caps) state.hostCaps = msg.caps;
@@ -2224,6 +2273,7 @@ function handleHostControl(raw) {
         state.hostLocked = !!msg.status.locked;
         state.controlDisabled = !!msg.status.control_disabled;
         state.clipboardAck = !!msg.status.clipboard_ack;
+        renderInputNotice();
         if (state.hostLocked || state.controlDisabled) closeVoice();
         state.displayId = msg.status.display_id;
         state.encoderText = msg.status.encoder || '--';
@@ -2851,6 +2901,7 @@ function updateViewOnlyBtn() {
   const txt = $('viewOnlyText');
   if (btn) btn.classList.toggle('active', state.viewOnly);
   if (txt) txt.textContent = state.viewOnly ? '观看中' : '仅观看';
+  renderInputNotice();
   updateHandleLabel();
   updateModeBadge();
 }
@@ -2908,6 +2959,7 @@ window.__onClipToast = (msg) => showToast(msg);
 
 /* ================= Stage Input Binding ================= */
 function bindStageInput() {
+  $('btnShowDesktop').addEventListener('click', requestRemoteDesktop);
   const vp = $('viewport');
   vp.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -2989,6 +3041,7 @@ function bindStageInput() {
   }, { passive: false });
 
   window.addEventListener('keydown', (e) => {
+    if (e.target === $('btnShowDesktop') && (e.code === 'Enter' || e.code === 'Space')) return;
     if (state.voice || !state.pc || state.phase !== 'connected' || e.isComposing || e.keyCode === 229) return;
     if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
 
@@ -3024,6 +3077,7 @@ function bindStageInput() {
   });
 
   window.addEventListener('keyup', (e) => {
+    if (e.target === $('btnShowDesktop') && (e.code === 'Enter' || e.code === 'Space')) return;
     if (e.code === 'KeyV' && state.handledPaste) {
       state.handledPaste = false;
       e.preventDefault();
@@ -3554,13 +3608,16 @@ async function init() {
 
   document.querySelectorAll('.combo-item').forEach(btn => {
     btn.addEventListener('click', () => {
-      if (state.viewOnly) {
-        closePopovers();
-        showToast('当前为仅观看模式，已禁止发送组合键');
+      closePopovers();
+      if (state.viewOnly || state.controlDisabled || state.hostLocked) {
+        showToast('当前无法发送组合键，请检查远端操控权限和锁屏状态');
+        return;
+      }
+      if (btn.dataset.combo === 'desktop' && canRecoverInput()) {
+        requestRemoteDesktop();
         return;
       }
       sendCtrl({ t: 'combo', txt: btn.dataset.combo });
-      closePopovers();
       showToast('已发送组合键到被控端');
     });
   });

@@ -57,6 +57,7 @@ func main() {
 	headless := flag.Bool("headless", false, "无界面纯命令行被控常驻模式")
 	tray := flag.Bool("tray", false, "开机静默隐入系统托盘（0 WebView2 内存常驻）")
 	waitPID := flag.Int("wait-pid", 0, "内部参数：更新重启时等待旧进程退出后再接管")
+	adminRestart := flag.Int("admin-restart", 0, "内部参数：经被控端本机确认后以管理员身份重启")
 	standbyService := flag.Bool("standby-service", false, "Windows 登录前保持唤醒服务")
 	standbyConfig := flag.String("configure-standby", "", "安装或移除登录前待机服务")
 
@@ -189,6 +190,15 @@ func main() {
 	}
 
 	// Role 4 (Default): Single-instance lightweight pure-Go daemon + Tray + On-demand Unified Hub
+	if *adminRestart != 0 {
+		if *configPath != "" || *waitPID != 0 || *headless || *tray || *port != 0 || *pin != "" {
+			return
+		}
+		if !hub.ConfirmAdminRestart(*adminRestart) {
+			return
+		}
+		*waitPID = *adminRestart
+	}
 	if *waitPID > 0 {
 		winapi.WaitForProcessExit(*waitPID, 12*time.Second)
 		time.Sleep(250 * time.Millisecond)
@@ -196,7 +206,7 @@ func main() {
 
 	var finishUpgrade func()
 	if *configPath == "" {
-		if !*headless && (!*tray || *waitPID > 0) {
+		if *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
 			upgradeGuard, first, err := winapi.AcquireSingleInstance(`Local\AirPaneUpgradePrompt`)
 			if err == nil && !first {
 				return
@@ -249,7 +259,7 @@ func main() {
 	}
 
 	// Child windows and independent test instances never touch updater files.
-	if *configPath == "" {
+	if *adminRestart == 0 && *configPath == "" {
 		updater.CleanupOldBinary()
 	}
 

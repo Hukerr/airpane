@@ -128,7 +128,7 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span id="verPill" class="ver-pill">v1.3.1</span></h1>
+            <h1>AirPane <span id="verPill" class="ver-pill">v1.3.2-beta</span></h1>
             <p class="subtitle">同一局域网内，连接并控制另一台电脑</p>
           </div>
         </div>
@@ -502,6 +502,14 @@
       <video id="remoteVideo" autoplay playsinline muted></video>
       <audio id="remoteAudio" autoplay></audio>
       <div id="stageNotice" class="stage-notice glass-surface hidden"></div>
+    </div>
+
+    <div id="inputNotice" class="input-notice glass-surface hidden" role="status">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 3 4 6v5c0 5.2 3.5 8.2 8 10 4.5-1.8 8-4.8 8-10V6zM12 8v4m0 3h.01"/>
+      </svg>
+      <div><strong id="inputNoticeTitle"></strong><div id="inputNoticeHelp"></div></div>
+      <button id="btnShowDesktop" type="button" class="btn btn-primary" title="尝试最小化被控电脑上的窗口，保留远程连接">显示桌面</button>
     </div>
 
     <dialog id="voiceDialog" class="voice-dialog" aria-labelledby="voiceTitle" aria-describedby="voiceTip">

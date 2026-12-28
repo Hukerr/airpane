@@ -58,6 +58,22 @@ func processImage(h windows.Handle, pid uint32) (oldProcess, bool) {
 
 const inspectProcess = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE
 
+// SameAppProcess validates the local handoff to an administrator instance.
+// processImage also checks the Windows user and interactive login session.
+func SameAppProcess(pid int) bool {
+	if pid <= 0 || pid == os.Getpid() || int(uint32(pid)) != pid {
+		return false
+	}
+	h, err := windows.OpenProcess(inspectProcess, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	app, ok := processImage(h, uint32(pid))
+	exe, err := os.Executable()
+	return ok && err == nil && strings.EqualFold(app.Path, filepath.Clean(exe))
+}
+
 func runningOldApps(p *upgradePlan) ([]oldProcess, error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {

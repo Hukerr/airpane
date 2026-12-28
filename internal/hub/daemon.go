@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,11 +93,13 @@ type daemonController struct {
 	pingCli    *http.Client
 	webViewEnv string
 
-	networkMu   sync.Mutex
-	hubLaunchMu sync.Mutex
-	hubMu       sync.Mutex
-	hubCmd      *exec.Cmd
-	hubPID      int
+	networkMu    sync.Mutex
+	adminMu      sync.Mutex
+	customConfig bool
+	hubLaunchMu  sync.Mutex
+	hubMu        sync.Mutex
+	hubCmd       *exec.Cmd
+	hubPID       int
 
 	launchMu   sync.Mutex // serializes session & files spawns to prevent duplicate race clicks
 	sessMu     sync.Mutex
@@ -1307,19 +1310,20 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
-		srv:        srv,
-		local:      srv.Identity(),
-		devices:    LoadDeviceStore(),
-		upd:        upd,
-		childJob:   job,
-		hubToken:   generateHubToken(),
-		webViewEnv: webViewEnv,
-		quitCh:     make(chan struct{}),
-		httpCli:    &http.Client{Timeout: 5500 * time.Millisecond, Transport: lanTr},
-		pingCli:    &http.Client{Timeout: 2500 * time.Millisecond, Transport: lanTr},
-		outgoing:   make(map[string]*OutgoingSession),
-		sessCmds:   make(map[string]*exec.Cmd),
-		filesProcs: make(map[string]*filesWindowEntry),
+		srv:          srv,
+		local:        srv.Identity(),
+		devices:      LoadDeviceStore(),
+		upd:          upd,
+		childJob:     job,
+		hubToken:     generateHubToken(),
+		webViewEnv:   webViewEnv,
+		quitCh:       make(chan struct{}),
+		customConfig: slices.Contains(relaunchArgs, "--config"),
+		httpCli:      &http.Client{Timeout: 5500 * time.Millisecond, Transport: lanTr},
+		pingCli:      &http.Client{Timeout: 2500 * time.Millisecond, Transport: lanTr},
+		outgoing:     make(map[string]*OutgoingSession),
+		sessCmds:     make(map[string]*exec.Cmd),
+		filesProcs:   make(map[string]*filesWindowEntry),
 	}
 	defer ctrl.gracefulCloseAllChildren()
 
@@ -2041,6 +2045,8 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		d.srv.DisconnectAll()
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(false)})
 	})
+
+	mux.HandleFunc("/api/hub/host/restart-admin", d.restartAdmin)
 
 	mux.HandleFunc("/api/hub/host/autostart", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
