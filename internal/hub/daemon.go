@@ -141,30 +141,48 @@ func writeDaemonIPCInfo(info daemonIPCInfo) {
 	}
 }
 
-// WakeExistingDaemon wakes an already-running AirPane daemon's Hub window using the authenticated
-// loopback IPC file (works reliably even when TCP port 9477 had a conflict!).
-func WakeExistingDaemon() bool {
+// WakeExistingDaemon uses only the per-run authenticated loopback channel.
+func WakeExistingDaemon() bool { return signalDaemon("wake", 0) }
+
+// QuitOldDaemon requires the PID independently verified by the upgrade plan.
+func QuitOldDaemon(pid int) bool { return pid > 0 && signalDaemon("quit", pid) }
+
+func signalDaemon(action string, expectedPID int) bool {
 	b, err := os.ReadFile(daemonIPCFilePath())
 	if err != nil {
 		return false
 	}
 	var info daemonIPCInfo
-	if json.Unmarshal(b, &info) != nil || info.URL == "" || !winapi.IsProcessAlive(info.PID) {
+	if json.Unmarshal(b, &info) != nil {
 		return false
 	}
-	req, err := http.NewRequest(http.MethodPost, info.URL+"/api/hub/wake", nil)
+	return sendDaemonSignal(info, action, expectedPID)
+}
+
+func sendDaemonSignal(info daemonIPCInfo, action string, expectedPID int) bool {
+	if info.PID <= 0 || info.Token == "" || !winapi.IsProcessAlive(info.PID) {
+		return false
+	}
+	if action != "wake" && (action != "quit" || info.PID != expectedPID) {
+		return false
+	}
+	u, err := url.Parse(info.URL)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	req, err := http.NewRequest(http.MethodPost, info.URL+"/api/hub/"+action, nil)
 	if err != nil {
 		return false
 	}
-	if info.Token != "" {
-		req.Header.Set("X-AirPane-Hub-Token", info.Token)
-	}
-	cli := &http.Client{Timeout: 800 * time.Millisecond, Transport: winapi.NewDirectLANTransport()}
+	req.Header.Set("X-AirPane-Hub-Token", info.Token)
+	tr := winapi.NewDirectLANTransport()
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Timeout: 800 * time.Millisecond, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return false
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
 }
 
@@ -1285,6 +1303,11 @@ func RunDaemon(srv *host.Server, startInTray bool) error {
 
 // RunDaemonEx starts the resident daemon and preserves relaunchArgs across in-app self-updates.
 func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) error {
+	return RunDaemonWithReady(srv, startInTray, relaunchArgs, nil)
+}
+
+// RunDaemonWithReady hands off updater cleanup once the host and IPC are ready.
+func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []string, onReady func()) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1351,20 +1374,21 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 		}
 	}()
 
-	// Duplicate AirPane.exe launch pokes host /api/local/show-panel -> opens/focuses unified Hub!
-	srv.SetOnShowPanel(ctrl.openOrFocusHub)
+	if onReady != nil {
+		onReady()
+	}
 
 	// Start pure-Go native Windows system tray icon
 	snap := srv.Snapshot(false)
-	trayTip := func(ip string) string {
+	trayTip := func(ip string, port int) string {
 		if ip == "" {
 			return "AirPane · 未连接局域网"
 		}
-		return "AirPane · " + net.JoinHostPort(ip, strconv.Itoa(snap.Port)) + " (后台轻量化运行)"
+		return "AirPane · " + net.JoinHostPort(ip, strconv.Itoa(port)) + " (后台轻量化运行)"
 	}
-	lastTipIP := snap.LANIP
+	lastTipIP, lastTipPort := snap.LANIP, snap.Port
 	tray := winapi.StartSystemTray(winapi.TrayCallbacks{
-		Tooltip: trayTip(lastTipIP),
+		Tooltip: trayTip(lastTipIP, lastTipPort),
 		OnOpen:  ctrl.openOrFocusHub,
 		OnCopy: func() {
 			s := srv.Snapshot(false)
@@ -1385,9 +1409,9 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 					return
 				case <-tk.C:
 					s := srv.Snapshot(false)
-					if s.LANIP != lastTipIP {
-						lastTipIP = s.LANIP
-						tray.UpdateTooltip(trayTip(lastTipIP))
+					if s.LANIP != lastTipIP || s.Port != lastTipPort {
+						lastTipIP, lastTipPort = s.LANIP, s.Port
+						tray.UpdateTooltip(trayTip(lastTipIP, lastTipPort))
 					}
 				}
 			}
@@ -2091,11 +2115,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/app/install-shortcuts", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			CopyToLocalAppData bool `json:"copy_to_local_appdata"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		st, err := winapi.InstallAppShortcuts(req.CopyToLocalAppData)
+		st, err := winapi.InstallAppShortcuts()
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": st})
 			return

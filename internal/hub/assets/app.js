@@ -1245,13 +1245,15 @@ function renderHostViews() {
   $('tpExtraIps').textContent = [localAddr, ...(h.lan_ips || [])
     .filter(ip => ip !== h.lan_ip).map(ip => formatHostPort(ip, h.port))].filter(Boolean).join(' · ') || '暂无局域网地址';
 
-  // Port conflict banner (crucial for diagnosing port jumps like 49307!)
   const portAlert = $('tpPortAlert');
-  if (h.port_conflict) {
-    portAlert.classList.remove('hidden');
-    $('tpPortAlertText').textContent = `默认端口 ${h.expected_port || 9477} 已被其他程序占用，当前临时监听端口 ${h.port}。请关闭旧版远程软件后重启 AirPane 以恢复固定端口与自动发现。`;
-  } else {
-    portAlert.classList.add('hidden');
+  const limited = h.discover_ok === false;
+  portAlert.classList.toggle('hidden', !h.port_conflict && !limited);
+  if (h.port_conflict || limited) {
+    const issues = [
+      h.port_conflict ? `端口 ${h.expected_port || 9477} 正被占用，暂用 ${h.port}。` : '',
+      limited ? '其他电脑暂时无法自动发现本机。' : '',
+    ];
+    $('tpPortAlertText').textContent = issues.join('') + '请退出旧版远控程序，端口释放后 AirPane 会自动恢复。';
   }
 
   if (document.activeElement !== $('tpPinInput')) {
@@ -1264,7 +1266,10 @@ function renderHostViews() {
   $('swAllowPreview').checked = !!h.allow_preview;
   $('swAutoPrivacy').checked = !!h.auto_privacy_screen;
   $('swAudio').checked = !!h.audio_enabled;
-  $('swElevatedTask').checked = !!h.elevated_task;
+  if (!$('swElevatedTask').disabled) $('swElevatedTask').checked = !!(h.elevated_task || h.autostart);
+  $('loginStartupDesc').textContent = h.autostart && !h.elevated_task
+    ? '已从旧版迁移，登录后以普通用户权限在托盘运行'
+    : '通过计划任务以管理员权限在托盘常驻';
   if (!$('swStandby').disabled) $('swStandby').checked = !!h.standby;
   $('swPreventSleep').checked = !!h.prevent_sleep;
 
@@ -1286,10 +1291,10 @@ function renderHostViews() {
     : '共享本机桌面需要 FFmpeg。可下载 Gyan Windows 版（约 114 MB），也可将 ffmpeg.exe 放在程序旁边后重新检测。';
 
   const inst = h.app_install || {};
-  const fully = inst.installed_in_local_appdata && inst.has_desktop_shortcut && inst.has_start_menu_shortcut;
-  $('installStatusText').textContent = fully
-    ? '已安装到 %LOCALAPPDATA%\\AirPane，并创建桌面与开始菜单图标'
-    : '绿色单文件运行中 · 可一键创建桌面与开始菜单图标（无需管理员权限）';
+  const linked = inst.has_desktop_shortcut && inst.has_start_menu_shortcut;
+  $('installStatusText').textContent = linked
+    ? '已创建桌面与开始菜单图标，请保留当前程序文件。'
+    : '图标将指向当前程序，移动程序后请重新创建。';
 }
 
 async function saveHostConfig(extraMsg) {
@@ -1463,6 +1468,7 @@ async function checkForUpdates(silent = false) {
 }
 
 async function startAutoUpdate() {
+  if (!window.confirm('更新后 AirPane 将自动重启，当前远控和文件传输会中断。更新时将清理可识别的旧版程序，保留设置和配对记录。现在更新吗？')) return;
   const res = await apiPost('/api/hub/update/apply', { force: false });
   if (!res.ok) {
     showToast('启动更新失败：' + (res.error || ''));
@@ -2028,14 +2034,26 @@ function bindEvents() {
     }
   });
   $('swElevatedTask').addEventListener('change', async (e) => {
-    const want = e.target.checked;
-    const r = await apiPost('/api/hub/host/elevated-task', { enable: want });
-    if (r.ok) {
-      showToast(want ? '已启用高权限常驻计划任务' : '已关闭高权限常驻计划任务');
-    } else {
-      showToast('设置失败：' + (r.error || ''));
+    const toggle = e.target;
+    const enable = toggle.checked;
+    const h = app.hostSnap || {};
+    toggle.disabled = true;
+    try {
+      const actions = [];
+      if (enable || h.elevated_task) actions.push('elevated-task');
+      if (!enable && h.autostart) actions.push('autostart');
+      for (const action of actions) {
+        const r = await apiPost('/api/hub/host/' + action, { enable });
+        if (!r.ok) throw new Error(r.error || '无法设置登录启动');
+      }
+      showToast(enable ? '已启用登录后自动启动' : '已关闭登录后自动启动');
+    } catch (err) {
+      toggle.checked = !enable;
+      showToast('设置失败：' + err.message);
+    } finally {
+      toggle.disabled = false;
+      refreshState(true);
     }
-    refreshState(true);
   });
 
   // Settings
@@ -2053,9 +2071,9 @@ function bindEvents() {
     apiPost('/api/hub/open-url', { url: u });
   });
   $('btnInstallFull').addEventListener('click', async () => {
-    const r = await apiPost('/api/hub/app/install-shortcuts', { copy_to_local_appdata: true });
+    const r = await apiPost('/api/hub/app/install-shortcuts', {});
     if (r.ok) {
-      showToast('已安装并创建桌面与开始菜单图标');
+      showToast('已创建桌面与开始菜单图标');
       refreshState(true);
     } else {
       showToast('安装失败：' + (r.error || ''));

@@ -153,38 +153,14 @@ func (m *Manager) setProgress(p ProgressState) {
 	m.mu.Unlock()
 }
 
-// CleanupOldBinary deletes leftover AirPane.exe.old / AirPane.exe.<pid>.old and stale update temps
-// from previous self-updates. Should ONLY be invoked by the single-instance daemon role after
-// acquiring Local\AirPaneAppSingleton so child window launches never race with active updates!
+// CleanupOldBinary runs after the daemon singleton is acquired. A matching
+// suffix alone is never enough to delete a user's backup or partial download.
 func CleanupOldBinary() {
 	exe, err := os.Executable()
-	if err != nil || exe == "" {
+	if err != nil {
 		return
 	}
-	dir := filepath.Dir(exe)
-	base := filepath.Base(exe)
-	removeRetry := func(p string) {
-		for i := 0; i < 4; i++ {
-			if err := os.Remove(p); err == nil || os.IsNotExist(err) {
-				return
-			}
-			time.Sleep(150 * time.Millisecond)
-		}
-	}
-	removeRetry(exe + ".old")
-	removeRetry(exe + ".update.tmp")
-	if entries, err := os.ReadDir(dir); err == nil {
-		prefix := strings.ToLower(base) + "."
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			low := strings.ToLower(ent.Name())
-			if strings.HasPrefix(low, prefix) && (strings.HasSuffix(low, ".old") || strings.HasSuffix(low, ".update.tmp")) {
-				removeRetry(filepath.Join(dir, ent.Name()))
-			}
-		}
-	}
+	cleanupArtifacts(exe)
 }
 
 // parseSemVer parses versions like "v0.2.0-beta", "0.2.1", "v1.0.0-rc.1".
@@ -663,9 +639,8 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			return
 		}
 
-		// Use PID-scoped temp and backup filenames so lingering children never block future swaps
+		// Reserve a unique download file without truncating existing files.
 		tmpPath := fmt.Sprintf("%s.%d.update.tmp", exePath, os.Getpid())
-		_ = os.Remove(tmpPath)
 
 		m.setProgress(ProgressState{
 			Stage:      "downloading",
@@ -697,9 +672,9 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 			total = info.AssetSize
 		}
 
-		out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
 		if err != nil {
-			m.setProgress(ProgressState{Stage: "error", Error: "当前目录不可写入，请先在设置中点击「一键安装到本机」: " + err.Error(), Message: "写入临时文件失败"})
+			m.setProgress(ProgressState{Stage: "error", Error: "请将程序放在可写目录，并检查是否已有同名更新文件：" + err.Error(), Message: "写入临时文件失败"})
 			return
 		}
 
@@ -794,7 +769,11 @@ func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
 		})
 
 		oldPath := fmt.Sprintf("%s.%d.old", exePath, os.Getpid())
-		_ = os.Remove(oldPath)
+		if _, statErr := os.Lstat(oldPath); !os.IsNotExist(statErr) {
+			_ = os.Remove(tmpPath)
+			m.setProgress(ProgressState{Stage: "error", Error: "更新备份已存在，请重新启动后再试", Message: "未替换当前程序"})
+			return
+		}
 		if err := os.Rename(exePath, oldPath); err != nil {
 			_ = os.Remove(tmpPath)
 			m.setProgress(ProgressState{Stage: "error", Error: "无法替换当前程序: " + err.Error(), Message: "替换失败"})

@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -78,11 +77,19 @@ func main() {
 	remoteDir := flag.String("dir", "", "双栏文件传输的远端初始目录")
 	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
 	sessionID := flag.String("session-id", "", "内部参数：远控窗口会话标识")
+	retireLegacy := flag.String("retire-legacy", "", "内部参数：确认后退出旧版和移除旧版常驻任务")
 	allowNetwork := flag.String("allow-lan-network", "", "内部参数：用户确认的本机网络标识")
 	applyFirewallTCP := flag.String("apply-firewall-tcp", "", "内部参数：提权配置本机 TCP 防火墙放行端口")
 	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
 
 	flag.Parse()
+	if *retireLegacy != "" {
+		if err := updater.RetireElevated(*retireLegacy); err != nil {
+			log.Print(err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *standbyService {
 		if err := winapi.RunStandby(); err != nil {
 			log.Fatal(err)
@@ -187,12 +194,33 @@ func main() {
 		time.Sleep(250 * time.Millisecond)
 	}
 
+	var finishUpgrade func()
 	if *configPath == "" {
+		if !*headless && (!*tray || *waitPID > 0) {
+			upgradeGuard, first, err := winapi.AcquireSingleInstance(`Local\AirPaneUpgradePrompt`)
+			if err == nil && !first {
+				return
+			}
+			defer upgradeGuard.Release()
+			cleanup, proceed := updater.PrepareUpgrade(hub.QuitOldDaemon)
+			// A self-update already replaced the old binary. Declining extra
+			// cleanup must not leave an unattended machine offline.
+			if !proceed && *waitPID == 0 {
+				return
+			}
+			finishUpgrade = func() {
+				defer upgradeGuard.Release()
+				cleanup.Finish()
+			}
+		}
 		var guard *winapi.SingleInstanceGuard
 		acquired := false
 		maxAttempts := 1
-		if *waitPID > 0 {
-			maxAttempts = 25 // up to 5s retry after self-update so old daemon teardown never leaves 0 instances!
+		if *waitPID > 0 || finishUpgrade != nil {
+			maxAttempts = 4
+			if *waitPID > 0 {
+				maxAttempts = 25
+			}
 		}
 		for i := 0; i < maxAttempts; i++ {
 			guard, acquired, _ = winapi.AcquireSingleInstance("Local\\AirPaneAppSingleton")
@@ -207,14 +235,12 @@ func main() {
 			// Another AirPane daemon is already running! Focus or reopen its Hub window immediately.
 			if !*tray && !*headless {
 				winapi.AllowAnyForegroundWindow()
-				if !hub.WakeExistingDaemon() {
-					cfgStore := host.LoadConfigStore("")
-					p := cfgStore.Get().Port
-					c := &http.Client{Timeout: 800 * time.Millisecond, Transport: winapi.NewDirectLANTransport()}
-					resp, err := c.Post(fmt.Sprintf("http://127.0.0.1:%d/api/local/show-panel", p), "application/json", nil)
-					if err == nil {
-						_ = resp.Body.Close()
+				if hub.WakeExistingDaemon() {
+					if finishUpgrade != nil {
+						finishUpgrade()
 					}
+				} else {
+					winapi.UpgradeNotice("AirPane 已在后台运行，暂时无法打开窗口。请右键托盘图标，选择“打开 AirPane 主窗口”。")
 				}
 			}
 			return
@@ -222,8 +248,10 @@ func main() {
 		defer guard.Release()
 	}
 
-	// Only clean up old self-update artifacts AFTER acquiring the daemon singleton lock!
-	updater.CleanupOldBinary()
+	// Child windows and independent test instances never touch updater files.
+	if *configPath == "" {
+		updater.CleanupOldBinary()
+	}
 
 	cfgStore := host.LoadConfigStore(*configPath)
 
@@ -267,7 +295,7 @@ func main() {
 	if *configPath != "" {
 		relaunchArgs = append(relaunchArgs, "--config", *configPath)
 	}
-	if err := hub.RunDaemonEx(srv, *tray, relaunchArgs); err != nil {
+	if err := hub.RunDaemonWithReady(srv, *tray, relaunchArgs, finishUpgrade); err != nil {
 		log.Fatalf("AirPane 启动失败: %v", err)
 	}
 }

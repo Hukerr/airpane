@@ -88,11 +88,10 @@ type Server struct {
 	clipSync *winapi.ClipboardSync
 	privacy  *winapi.PrivacyScreen
 
-	mu          sync.RWMutex
-	sessions    map[string]*Session
-	onChange    func()
-	onShowPanel func()
-	stopping    atomic.Bool
+	mu       sync.RWMutex
+	sessions map[string]*Session
+	onChange func()
+	stopping atomic.Bool
 
 	// PIN attempt limits per IPv4 address or IPv6 /64.
 	pinRateMu sync.Mutex
@@ -107,6 +106,7 @@ type Server struct {
 	cachedIPAt      time.Time
 	cachedEndpoints []protocol.NetworkEndpoint
 	cachedEndpAt    time.Time
+	cachedEndpPort  int
 	cachedTask      bool
 	cachedTaskAt    time.Time
 
@@ -122,7 +122,6 @@ type Server struct {
 	thumbAt     time.Time
 
 	httpServer    *http.Server
-	listener      net.Listener
 	boundPort     int
 	portConflict  bool
 	discoverOK    bool
@@ -152,12 +151,6 @@ func NewServer(cfgStore *ConfigStore) *Server {
 func (s *Server) SetOnChange(fn func()) {
 	s.mu.Lock()
 	s.onChange = fn
-	s.mu.Unlock()
-}
-
-func (s *Server) SetOnShowPanel(fn func()) {
-	s.mu.Lock()
-	s.onShowPanel = fn
 	s.mu.Unlock()
 }
 
@@ -250,7 +243,7 @@ func (s *Server) getEndpointsCached(force bool) []protocol.NetworkEndpoint {
 	port := s.activePort()
 	if !force {
 		s.cacheMu.RLock()
-		if len(s.cachedEndpoints) > 0 && time.Since(s.cachedEndpAt) < 8*time.Second {
+		if port == s.cachedEndpPort && len(s.cachedEndpoints) > 0 && time.Since(s.cachedEndpAt) < 8*time.Second {
 			out := make([]protocol.NetworkEndpoint, len(s.cachedEndpoints))
 			copy(out, s.cachedEndpoints)
 			s.cacheMu.RUnlock()
@@ -261,6 +254,7 @@ func (s *Server) getEndpointsCached(force bool) []protocol.NetworkEndpoint {
 	eps := discovery.GetAllNetworkEndpoints(port)
 	s.cacheMu.Lock()
 	s.cachedEndpoints = eps
+	s.cachedEndpPort = port
 	s.cachedEndpAt = time.Now()
 	s.cacheMu.Unlock()
 	out := make([]protocol.NetworkEndpoint, len(eps))
@@ -304,28 +298,19 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	cfg := s.cfgStore.Get()
 	winapi.SetPreventSystemSleep(cfg.PreventSleep)
 
-	conflict := false
-	// The peer listener checks client addresses before TLS or HTTP.
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
-	if err != nil {
-		ln, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
-	}
-	if err != nil {
-		// Fall back in-memory without corrupting the saved port in host.json,
-		// and record portConflict so the UI alerts the user immediately.
-		conflict = true
-		appendHostLog(fmt.Sprintf("TCP port %d already in use (%v); falling back to ephemeral port", cfg.Port, err))
-		ln, err = net.Listen("tcp", ":0")
-		if err != nil {
-			ln, err = net.Listen("tcp4", "0.0.0.0:0")
-		}
+	listeners, err := listenHost(cfg.Port)
+	conflict := err != nil
+	if conflict {
+		appendHostLog(fmt.Sprintf("TCP port %d unavailable (%v); using a temporary port", cfg.Port, err))
+		listeners, err = listenHost(0)
 		if err != nil {
 			cancel()
+			winapi.SetPreventSystemSleep(false)
 			return "", err
 		}
 	}
+	ln := listeners[0]
 	s.mu.Lock()
-	s.listener = ln
 	s.boundPort = ln.Addr().(*net.TCPAddr).Port
 	s.portConflict = conflict
 	s.mu.Unlock()
@@ -362,7 +347,6 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/pair", s.withRecovery(s.withNetworkPolicy(s.handlePair)))
 	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.handlePing))))
-	mux.HandleFunc("/api/local/show-panel", s.withRecovery(s.handleLocalShowPanel))
 	mux.HandleFunc("/api/info", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleInfo)))))
 	mux.HandleFunc("/api/thumbnail", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleThumbnail)))))
 	mux.HandleFunc("/api/privacy", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handlePrivacy)))))
@@ -378,32 +362,20 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	listener := peer.Listen(ln, identity.ServerTLS())
-	go func() { _ = s.httpServer.Serve(listener) }()
+	s.serveHost(listeners)
 	go s.watchDisplays(runCtx)
 
-	// Discovery must answer even while the display and encoder probes are busy.
-	// Hardware details are returned only by the authenticated info endpoint.
-	if err := discovery.StartResponder(runCtx, cfg.DiscoverPort, func() protocol.DiscoveryPacket {
-		hostname, _ := os.Hostname()
-		ip, mac := s.getLANInfoCached(false)
-		return protocol.DiscoveryPacket{
-			PeerID:   identity.ID,
-			Hostname: hostname,
-			IP:       ip,
-			MAC:      mac,
-			Port:     s.activePort(),
-			Version:  protocol.Version,
+	// LAN discovery does not wait for the GPU probe.
+	discErr := s.startDiscovery(runCtx, cfg.DiscoverPort)
+	if discErr != nil {
+		appendHostLog(fmt.Sprintf("UDP discovery port %d unavailable (%v), retrying", cfg.DiscoverPort, discErr))
+	}
+	if conflict || discErr != nil {
+		var temporary []net.Listener
+		if conflict {
+			temporary = listeners
 		}
-	}); err == nil {
-		s.mu.Lock()
-		s.discoverOK = true
-		s.mu.Unlock()
-	} else {
-		s.mu.Lock()
-		s.discoverOK = false
-		s.mu.Unlock()
-		appendHostLog(fmt.Sprintf("UDP discovery port %d unavailable (%v)", cfg.DiscoverPort, err))
+		go s.recoverPorts(runCtx, cfg, temporary, discErr != nil)
 	}
 
 	debug.SetGCPercent(50)
@@ -559,22 +531,6 @@ func (s *Server) withRecovery(next http.HandlerFunc) http.HandlerFunc {
 		}()
 		next(w, r)
 	}
-}
-
-func (s *Server) handleLocalShowPanel(w http.ResponseWriter, r *http.Request) {
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if host != "127.0.0.1" && host != "::1" && !strings.HasPrefix(host, "127.") {
-		http.Error(w, "loopback only", http.StatusForbidden)
-		return
-	}
-	s.mu.RLock()
-	fn := s.onShowPanel
-	s.mu.RUnlock()
-	if fn != nil {
-		go fn()
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
 func isAllowedLANOrigin(origin string, allowed func(net.IP) bool) bool {

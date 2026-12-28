@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 	"unsafe"
 
@@ -243,24 +242,15 @@ func createWindowsShortcutCOM(lnkPath, targetExe, workDir, desc string) error {
 	return nil
 }
 
-// InstallAppShortcuts installs AirPane to %LOCALAPPDATA%\AirPane\AirPane.exe (optional)
-// and creates native Windows .lnk shortcuts on Desktop and Start Menu via COM without UAC or PowerShell.
-func InstallAppShortcuts(copyToLocalAppData bool) (AppInstallStatus, error) {
+// InstallAppShortcuts links to the current binary so updating it cannot leave
+// an independent, outdated copy behind in LocalAppData.
+func InstallAppShortcuts() (AppInstallStatus, error) {
 	curExe, err := os.Executable()
 	if err != nil {
 		return GetAppInstallStatus(), err
 	}
-	localExe, deskLnk, startLnk := shortcutPaths()
+	_, deskLnk, startLnk := shortcutPaths()
 	targetExe := curExe
-
-	if copyToLocalAppData {
-		if !strings.EqualFold(filepath.Clean(curExe), filepath.Clean(localExe)) {
-			if err := copyFileAtomic(curExe, localExe); err != nil {
-				return GetAppInstallStatus(), fmt.Errorf("复制到应用目录失败: %w", err)
-			}
-		}
-		targetExe = localExe
-	}
 
 	workDir := filepath.Dir(targetExe)
 	const desc = "AirPane 局域网超低延迟远程桌面"

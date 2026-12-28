@@ -63,6 +63,48 @@ function hub() {
   return { ...fixture, calls, dev };
 }
 
+test('updating requires confirmation before any download or restart', async () => {
+  const { context, calls, element } = hub();
+  let prompt = '';
+  context.window.confirm = message => { prompt = message; return false; };
+  await element('btnApplyUpdate').click();
+  assert.match(prompt, /旧版程序/);
+  assert.match(prompt, /文件传输/);
+  assert.equal(calls.length, 0);
+  context.window.confirm = () => true;
+  await element('btnApplyUpdate').click();
+  assert.deepEqual(calls.map(c => c.route), ['/api/hub/update/apply']);
+  assert.equal(calls[0].request.force, false);
+});
+
+test('migrated login startup stays visible and can be disabled without requesting elevation', async () => {
+  for (const [regular, elevated, actions] of [
+    [true, false, ['autostart']],
+    [false, true, ['elevated-task']],
+    [true, true, ['elevated-task', 'autostart']],
+  ]) {
+    const { context, calls, model, element } = hub();
+    model.hostSnap = { autostart: regular, elevated_task: elevated };
+    context.refreshState = () => {};
+    context.renderHostViews();
+    const target = element('swElevatedTask');
+    assert.equal(target.checked, true);
+    if (regular && !elevated) assert.match(element('loginStartupDesc').textContent, /普通用户/);
+    target.checked = false;
+    await target.change({ target });
+    assert.deepEqual(calls.map(c => c.route), actions.map(a => '/api/hub/host/' + a));
+    assert.ok(calls.every(c => c.request.enable === false));
+  }
+});
+
+test('creating shortcuts does not request a second installation', async () => {
+  const { context, calls, element } = hub();
+  context.refreshState = () => {};
+  await element('btnInstallFull').click();
+  assert.equal(calls[0].route, '/api/hub/app/install-shortcuts');
+  assert.equal(Object.keys(calls[0].request).length, 0);
+});
+
 function networkFixture(category = 'public', firewall = false) {
   const fixture = hub();
   const { context, model, element } = fixture;
