@@ -30,6 +30,7 @@ type LANProfile struct {
 	Ready    bool         `json:"ready"`
 	Index    int          `json:"-"`
 	Nets     lan.Networks `json:"-"`
+	ruleErr  error        // Current inspection only. Never persisted or sent to the UI.
 }
 
 type physicalAdapter struct {

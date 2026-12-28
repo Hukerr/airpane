@@ -3,11 +3,11 @@
 package winapi
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,8 +39,15 @@ func (p LANPorts) Inspect() (LANAccess, error) {
 			return err
 		}
 		return p.withFirewall(func(rules *ole.IDispatch, exe string) error {
+			existing, err := readLANRules(rules)
+			if err != nil {
+				return err
+			}
+			defer existing.release()
 			for _, profile := range profiles {
-				profile.Ready = rulesReady(rules, p.rules(exe, profile))
+				plan, err := planLANRules(existing, p.rules(exe, profile))
+				profile.Ready = err == nil && plan.ready()
+				profile.ruleErr = err
 				result.Networks = append(result.Networks, profile)
 			}
 			return nil
@@ -94,6 +101,11 @@ func (p LANPorts) Request(token string) error {
 	if err != nil || selected.Ready {
 		return err
 	}
+	// Report the specific rule before asking for elevation. The helper
+	// still rechecks the full policy after UAC, in case it changed.
+	if selected.ruleErr != nil {
+		return selected.ruleErr
+	}
 	if IsCurrentProcessElevated() {
 		err = p.apply(selected.Token)
 	} else {
@@ -146,7 +158,7 @@ const (
 	RuleConflictExit   = 42
 )
 
-var ErrRuleConflict = errors.New("检测到重名或来源不明的 AirPane 防火墙规则，已停止配置。请管理员核对后重试")
+var ErrRuleConflict = errors.New("请管理员核对 Windows 防火墙中的 AirPane 入站规则，无需关闭防火墙。")
 
 // ApplyLANAccess runs in a single elevated helper. A legacy invocation with
 // ports alone has no network approval and must not make any changes.
@@ -185,17 +197,13 @@ func configureLAN(token string, read func() ([]LANProfile, error), firewall func
 }
 
 type lanRule struct {
-	name, program, port    string
-	protocol               int32
-	adapter, remote, token string
-	profile                int32
+	name, legacy, program, port string
+	protocol                    int32
+	adapter, remote, token      string
+	profile                     int32
 }
 
 const ruleDescription = "AirPane LAN v2 / "
-
-// Previous releases may have been recycled already, including browser copies
-// with a numeric suffix. A similarly named third-party executable is not ours.
-var previousAppName = regexp.MustCompile(`(?i)^airpane(-v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)(\.?[0-9]+)?)?)?( ?\([0-9]+\))?\.exe$`)
 
 func (p LANPorts) rules(exe string, profile LANProfile) []lanRule {
 	mask := map[string]int32{"domain": 1, "private": 2, "public": 4}[profile.Category]
@@ -203,8 +211,12 @@ func (p LANPorts) rules(exe string, profile LANProfile) []lanRule {
 	if !p.valid() || mask == 0 || remote == "" || profile.Adapter == "" || profile.Token == "" {
 		return nil
 	}
-	makeRule := func(name string, port int, proto int32) lanRule {
-		return lanRule{name: name, program: exe, port: strconv.Itoa(port), protocol: proto,
+	// A display name is not a unique Windows rule ID. Keep new rules in a
+	// separate namespace per executable, stable across DHCP and port changes.
+	pathID := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(exe))))
+	makeRule := func(legacy string, port int, proto int32) lanRule {
+		name := fmt.Sprintf("%s (LAN %x)", legacy, pathID[:8])
+		return lanRule{name: name, legacy: legacy, program: exe, port: strconv.Itoa(port), protocol: proto,
 			adapter: profile.Adapter, remote: remote, token: profile.Token, profile: mask}
 	}
 	return []lanRule{
@@ -263,12 +275,7 @@ func (r lanRule) properties() []struct {
 
 func (r lanRule) matches(obj *ole.IDispatch) bool {
 	for _, prop := range r.properties() {
-		v, err := obj.GetProperty(prop.name)
-		if err != nil {
-			return false
-		}
-		value := v.Value()
-		v.Clear()
+		value := ruleValue(obj, prop.name)
 		if prop.name == "RemoteAddresses" {
 			got, ok := value.(string)
 			if !ok || !sameSubnets(got, r.remote) {
@@ -298,133 +305,40 @@ func sameSubnets(a, b string) bool {
 	return slices.Equal(normalize(a), normalize(b))
 }
 
-func rulesReady(rules *ole.IDispatch, wanted []lanRule) bool {
-	if len(wanted) != 3 {
-		return false
-	}
-	for _, r := range wanted {
-		item, err := rules.CallMethod("Item", r.name)
-		if err != nil {
-			return false
-		}
-		matches := item.ToIDispatch() != nil && r.matches(item.ToIDispatch())
-		item.Clear()
-		if !matches {
-			return false
-		}
-	}
-	return true
-}
-
 func (r lanRule) build() (*ole.IDispatch, error) {
 	obj, err := createDispatch("HNetCfg.FWRule")
 	if err != nil {
 		return nil, err
 	}
-	for _, prop := range r.properties() {
-		value, err := obj.PutProperty(prop.name, prop.value)
-		if err != nil {
-			obj.Release()
-			return nil, fmt.Errorf("设置 %s: %w", prop.name, err)
-		}
-		value.Clear()
-	}
-	if err := setRuleInterface(obj, r.adapter); err != nil {
+	if err := r.configure(obj, false); err != nil {
 		obj.Release()
-		return nil, fmt.Errorf("无法限定 AirPane 网卡: %w", err)
+		return nil, err
 	}
 	return obj, nil
 }
 
-// A rule name alone is not proof of ownership. Check every matching entry
-// before writes, including duplicates created outside AirPane.
-func (r lanRule) owns(obj *ole.IDispatch) bool {
-	prop := func(key string) any {
-		v, err := obj.GetProperty(key)
-		if err != nil {
-			return nil
-		}
-		defer v.Clear()
-		return v.Value()
+func setRuleProperty(obj *ole.IDispatch, name string, value any) error {
+	v, err := obj.PutProperty(name, value)
+	if err != nil {
+		return fmt.Errorf("设置 %s: %w", name, err)
 	}
-	program, _ := prop("ApplicationName").(string)
-	if !filepath.IsAbs(program) || prop("Name") != r.name || prop("Protocol") != r.protocol ||
-		prop("Direction") != int32(1) || prop("Action") != int32(1) {
-		return false
-	}
-	desc, ok := prop("Description").(string)
-	if !ok {
-		return false
-	}
-	if !strings.EqualFold(program, r.program) && !previousAppName.MatchString(filepath.Base(program)) {
-		return false
-	}
-	if token, marked := strings.CutPrefix(desc, ruleDescription); marked {
-		return len(token) == 64 && strings.Trim(token, "0123456789abcdef") == ""
-	}
-	// v1.1 and v1.2 rules did not carry the ownership marker.
-	return desc == "" && prop("Profiles") == int32(3) && prop("RemoteAddresses") == "LocalSubnet"
-}
-
-func checkRuleOwners(rules *ole.IDispatch, wanted []lanRule) error {
-	seen := map[string]bool{}
-	return oleutil.ForEach(rules, func(item *ole.VARIANT) error {
-		defer item.Clear()
-		obj := item.ToIDispatch()
-		if obj == nil {
-			return errors.New("无法核对防火墙规则")
-		}
-		name, err := obj.GetProperty("Name")
-		if err != nil {
-			return err
-		}
-		defer name.Clear()
-		for _, r := range wanted {
-			if !strings.EqualFold(name.ToString(), r.name) {
-				continue
-			}
-			if seen[r.name] || !r.owns(obj) {
-				return fmt.Errorf("%s: %w", r.name, ErrRuleConflict)
-			}
-			seen[r.name] = true
-		}
-		return nil
-	})
-}
-
-func installRules(rules *ole.IDispatch, wanted []lanRule) error {
-	if len(wanted) != 3 {
-		return errors.New("未取得完整的 AirPane 网络范围和监听端口")
-	}
-	if rulesReady(rules, wanted) {
-		return nil
-	}
-	if err := checkRuleOwners(rules, wanted); err != nil {
-		return err
-	}
-	// Check all properties on detached COM objects before writing any rule.
-	var pending []*ole.IDispatch
-	for _, r := range wanted {
-		obj, err := r.build()
-		if err != nil {
-			return err
-		}
-		defer obj.Release()
-		if !r.matches(obj) {
-			return errors.New("无法确认 AirPane 防火墙规则的访问范围")
-		}
-		pending = append(pending, obj)
-	}
-	for _, obj := range pending {
-		// INetFwRules::Add replaces an existing rule with the same identifier.
-		added, err := rules.CallMethod("Add", obj)
-		if err != nil {
-			return err
-		}
-		added.Clear()
-	}
-	if !rulesReady(rules, wanted) {
-		return errors.New("无法确认 Windows 防火墙已启用 AirPane 规则")
-	}
+	v.Clear()
 	return nil
+}
+
+// An attached rule takes effect after each property assignment. Keep it
+// disabled until the adapter, subnet, ports and profile have all been set.
+func (r lanRule) configure(obj *ole.IDispatch, attached bool) error {
+	for _, prop := range r.properties() {
+		if prop.name == "Enabled" || (attached && ruleValue(obj, prop.name) == prop.value) {
+			continue
+		}
+		if err := setRuleProperty(obj, prop.name, prop.value); err != nil {
+			return err
+		}
+	}
+	if err := setRuleInterface(obj, r.adapter); err != nil {
+		return fmt.Errorf("无法限定 AirPane 网卡: %w", err)
+	}
+	return setRuleProperty(obj, "Enabled", true)
 }

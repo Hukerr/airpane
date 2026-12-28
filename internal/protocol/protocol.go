@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	Version              = "1.2.1"
+	Version              = "1.2.2-beta"
 	DefaultHTTPPort      = 9477
 	DefaultDiscoverPort  = 9478
 	DefaultWebRTCUDPPort = 9479
