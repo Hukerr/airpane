@@ -1593,7 +1593,7 @@ kbd {
   z-index: 20;
 }
 
-/* Keep the text editor above Windows' floating voice typing panel. */
+/* Leave room for a floating input method panel at the bottom. */
 #btnVoice svg { color: var(--accent); }
 @media (max-width: 900px) { #btnVoice span { display: none; } }
 @media (max-width: 800px) {
@@ -1648,6 +1648,7 @@ kbd {
 .voice-target strong { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
 .voice-dialog kbd { font: inherit; font-size: 11px; padding: 1px 4px; border-radius: 5px; background: var(--surface-hover); color: var(--text-2); }
 .voice-actions { justify-content: space-between; margin-top: 18px; }
+.voice-actions > span { color: var(--text-2); }
 .voice-actions button { min-height: 35px; }
 #voiceStatus:not(:empty) { color: var(--text-2); margin-top: 12px; line-height: 1.6; }
 #voiceStatus[data-error="true"] { color: var(--red); }

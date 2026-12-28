@@ -562,6 +562,13 @@ func (c *ClipboardSync) ApplyRemoteImage(pngBytes []byte) error {
 	return nil
 }
 
+// Recheck after reading the text or encoding a screenshot. A voice IME
+// may have replaced the clipboard since the poll began.
+func clipboardUnchanged(seq uint32) bool {
+	current, _, _ := procGetClipboardSequenceNumber.Call()
+	return uint32(current) == seq
+}
+
 // Watch polls clipboard sequence changes (single cheap Win32 integer check when idle).
 // If shouldSync is provided and returns false (e.g. 0 remote clients connected), it updates
 // lastSeq without opening the clipboard or allocating/encoding screenshots.
@@ -585,13 +592,13 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 			if !changed {
 				continue
 			}
-			if shouldSync != nil && !shouldSync() {
+			if (shouldSync != nil && !shouldSync()) || privateClipboard(draftScope, uint32(seq)) {
 				continue
 			}
 
 			// Check text first (fast path)
 			if onText != nil {
-				if txt, ok := readClipboardText(true); ok && txt != "" && len(txt) <= 512*1024 {
+				if txt, ok := readClipboardText(true); ok && txt != "" && len(txt) <= 512*1024 && clipboardUnchanged(uint32(seq)) {
 					h := sha256.Sum256([]byte(txt))
 					c.mu.Lock()
 					dup := h == c.lastTextHash
@@ -609,7 +616,7 @@ func (c *ClipboardSync) Watch(ctx context.Context, shouldSync func() bool, onTex
 
 			// Check image screenshot (CF_DIB)
 			if onImage != nil {
-				if pngData, pixelHash, ok := readClipboardImageDecoded(); ok && len(pngData) > 0 && len(pngData) <= 16*1024*1024 {
+				if pngData, pixelHash, ok := readClipboardImageDecoded(); ok && len(pngData) > 0 && len(pngData) <= 16*1024*1024 && clipboardUnchanged(uint32(seq)) {
 					c.mu.Lock()
 					dup := pixelHash == c.lastImgHash
 					if !dup {

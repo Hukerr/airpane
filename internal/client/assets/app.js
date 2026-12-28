@@ -2203,12 +2203,12 @@ function handleHostControl(raw) {
       receiveVoiceReceipt(msg);
       break;
     case 'clipboard':
-      if (!state.voice?.request && !state.voice?.copying && msg.txt && !state.popout && window.clientApplyClipboard) {
+      if (!state.voice && msg.txt && !state.popout && window.clientApplyClipboard) {
         window.clientApplyClipboard(msg.txt);
       }
       break;
     case 'clipboard_img':
-      if (!state.voice?.request && !state.voice?.copying && !state.popout && window.clientPullClipboardImage) {
+      if (!state.voice && !state.popout && window.clientPullClipboardImage) {
         window.clientPullClipboardImage(hostBaseURL(), state.pin);
       }
       break;
@@ -2405,7 +2405,7 @@ function toggleStatsOverlay() {
   setStatsOverlayVisible(!state.showStats, true);
 }
 
-/* Local Windows voice typing. The remote PC only receives clipboard text. */
+/* Local IME draft. Only an explicit copy sends text to the selected PC. */
 function voiceBlocked() {
   if (state.viewOnly) return '当前为仅观看模式，请先恢复操控';
   if (state.hostLocked) return '对方电脑已锁屏';
@@ -2419,34 +2419,20 @@ function voiceStatus(text = '', error = false) {
   $('voiceStatus').dataset.error = String(error);
   const busy = !!(state.voice?.request || state.voice?.copying);
   $('voiceDraft').readOnly = busy;
-  $('btnVoiceListen').disabled = busy;
-  $('btnVoiceCopy').disabled = busy || !$('voiceDraft').value.trim();
+  $('btnVoiceCopy').disabled = busy || !!state.voice?.composing || !$('voiceDraft').value.trim();
 }
 
 function closeVoice() {
   if (!state.voice) return;
   clearTimeout(state.voice.timer);
   state.voice = null;
-  $('voiceDraft').value = '';
   $('voiceDialog').close();
-  window.clientSetLocalInput?.(false);
+  $('voiceDraft').value = '';
+  window.clientSetLocalInput(false).catch(() => showToast('恢复远控快捷键失败，请重新连接'));
   $('viewport').focus();
 }
 
-async function startVoiceTyping() {
-  const editor = state.voice;
-  if (!editor || editor.request || editor.copying || voiceBlocked()) return;
-  const draft = $('voiceDraft');
-  draft.focus();
-  try {
-    await window.clientSetLocalInput(true);
-    if (editor !== state.voice || editor.request || editor.copying || document.activeElement !== draft || voiceBlocked()) return;
-    if (await window.clientStartVoiceTyping()) return;
-  } catch (_) {}
-  if (editor === state.voice && !editor.request && !editor.copying) voiceStatus('请在输入框里按 Win + H，也可以使用本机输入法。');
-}
-
-function openVoice() {
+async function openVoice() {
   const blocked = voiceBlocked();
   if (blocked) return showToast(blocked);
   if (state.voice) return;
@@ -2455,11 +2441,24 @@ function openVoice() {
   closeQuickText();
   sendCtrl({ t: 'release_all_keys' });
   $('toast').classList.remove('show');
-  state.voice = { request: 0, timer: null };
+  const editor = { request: 0, timer: null, composing: false };
+  state.voice = editor;
+  // Let the local IME receive even system shortcuts before focusing the field.
+  try {
+    await window.clientSetLocalInput(true);
+  } catch (_) {
+    if (state.voice === editor) {
+      state.voice = null;
+      showToast('无法切换为本机输入，请重试');
+    }
+    return;
+  }
+  if (state.voice !== editor) return;
+  if (voiceBlocked()) return closeVoice();
   $('voiceTarget').textContent = state.hostAlias || state.hostAddr || '对方电脑';
   voiceStatus();
   $('voiceDialog').showModal();
-  return startVoiceTyping();
+  $('voiceDraft').focus();
 }
 
 function voiceCopyFailed(message) {
@@ -2477,7 +2476,7 @@ function receiveVoiceReceipt(msg) {
 
 async function copyVoiceText(operation = 'sync') {
   const editor = state.voice;
-  if (!editor || editor.request || editor.copying) return;
+  if (!editor || editor.composing || editor.request || editor.copying) return;
   const blocked = voiceBlocked();
   if (blocked) return voiceStatus(blocked, true);
   // Keep partial copies and cuts local, including with other AirPane windows open.
@@ -2528,23 +2527,32 @@ async function copyVoiceText(operation = 'sync') {
 
 function bindVoiceInput() {
   $('btnVoice').addEventListener('click', openVoice);
-  $('btnVoiceListen').addEventListener('click', startVoiceTyping);
   $('btnVoiceClose').addEventListener('click', closeVoice);
   $('btnVoiceCopy').addEventListener('click', () => copyVoiceText());
-  $('voiceDraft').addEventListener('input', () => voiceStatus());
+  const draft = $('voiceDraft');
+  draft.addEventListener('input', () => voiceStatus());
+  for (const type of ['compositionstart', 'compositionend']) {
+    draft.addEventListener(type, () => {
+      if (!state.voice) return;
+      state.voice.composing = type === 'compositionstart';
+      voiceStatus();
+    });
+  }
   for (const type of ['copy', 'cut']) {
-    $('voiceDraft').addEventListener(type, e => {
+    draft.addEventListener(type, e => {
       e.preventDefault();
       return copyVoiceText(type);
     });
   }
-  $('voiceDraft').addEventListener('keydown', e => {
-    if (!e.ctrlKey || e.altKey || e.shiftKey || e.code !== 'KeyC' || e.isComposing || e.keyCode === 229) return;
+  draft.addEventListener('keydown', e => {
+    if (state.voice?.composing || e.isComposing || e.keyCode === 229) return;
+    if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.code !== 'KeyC') return;
     e.preventDefault();
     if (!e.repeat) return copyVoiceText('copy');
   });
   $('voiceDialog').addEventListener('cancel', e => {
     e.preventDefault();
+    if (state.voice?.composing) return;
     state.swallowEscUp = true;
     closeVoice();
   });

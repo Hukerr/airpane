@@ -61,7 +61,7 @@
     <div class="tb-spacer" data-drag="true"></div>
 
     <div id="tbSessionRight" class="tb-actions hidden">
-      <button id="btnVoice" class="tb-cc-btn" title="用本机麦克风开启 Windows 语音输入，确认后同步文字" aria-label="语音输入" aria-haspopup="dialog" aria-controls="voiceDialog">
+      <button id="btnVoice" class="tb-cc-btn" title="用本机输入法语音输入或打字，确认后再同步文字" aria-label="语音输入" aria-haspopup="dialog" aria-controls="voiceDialog">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
           <rect x="9" y="2" width="6" height="13" rx="3" />
           <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v4m-3 0h6"/>
@@ -128,7 +128,7 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span id="verPill" class="ver-pill">v1.3.0-beta</span></h1>
+            <h1>AirPane <span id="verPill" class="ver-pill">v1.3.0-beta.2</span></h1>
             <p class="subtitle">同一局域网内，连接并控制另一台电脑</p>
           </div>
         </div>
@@ -512,20 +512,17 @@
         </svg></span>
         <div>
           <h2 id="voiceTitle">本机语音输入</h2>
-          <div id="voiceTip">Windows 听写需要联网，AirPane 只同步文字。</div>
+          <div id="voiceTip">用微信输入法或其他本机输入法的语音快捷键开始说话。</div>
         </div>
         <button id="btnVoiceClose" class="tb-icon-btn" aria-label="关闭并清空草稿" title="关闭并清空草稿 (Esc)">
           <svg viewBox="0 0 16 16" width="14" height="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m3 3 10 10m0-10L3 13"/></svg>
         </button>
       </div>
-      <textarea id="voiceDraft" aria-label="听写草稿" autocomplete="off" spellcheck="false" autofocus
-        placeholder="请对着本机麦克风说话，识别后可在这里修改。&#10;没有弹出听写栏？按 Win + H 或直接打字。"></textarea>
+      <textarea id="voiceDraft" aria-label="本机文字草稿" aria-describedby="voiceTip" autocomplete="off" spellcheck="false" autofocus
+        placeholder="识别的文字会出现在这里，可以修改、换行或直接打字。"></textarea>
       <div class="voice-target">同步到 <strong id="voiceTarget"></strong> 的剪贴板，粘贴请按 <kbd>Ctrl + V</kbd></div>
       <div class="voice-actions">
-        <button id="btnVoiceListen" class="btn btn-glass" title="唤起 Windows 语音输入"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
-          <rect x="9" y="2" width="6" height="13" rx="3" />
-          <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v4m-3 0h6"/>
-        </svg>听写 <kbd>Win + H</kbd></button>
+        <span>整段复制并同步 <kbd>Ctrl + C</kbd></span>
         <button id="btnVoiceCopy" title="复制整段文字并同步 (Ctrl + C)" class="btn btn-primary" disabled>
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <rect x="8" y="8" width="13" height="13" rx="3"/><path d="M5 16a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></svg>

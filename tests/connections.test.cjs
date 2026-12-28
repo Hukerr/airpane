@@ -887,7 +887,6 @@ function voiceSession() {
   context.showToast = s => notices.push(s);
   Object.assign(context.window, {
     clientSetLocalInput: async on => { actions.push(on ? 'local' : 'remote'); },
-    clientStartVoiceTyping: async () => { actions.push('Win+H'); return true; },
     clientCopySessionText: async txt => { local.push(txt); },
   });
   context.bindVoiceInput();
@@ -899,7 +898,7 @@ function voiceSession() {
 test('dictation stays on the controller until copy, waits for the correct receipt and never pastes or presses Enter', async () => {
   const { context, modal, draft, element, actions, sent, local, notices, ack, timers, model } = voiceSession();
   await element('btnVoice').click();
-  assert.deepEqual(actions, ['local', 'Win+H']);
+  assert.deepEqual(actions, ['local']);
   assert.equal(context.document.activeElement, draft);
   assert.equal(element('voiceTarget').textContent, '工作电脑');
   assert.equal(element('btnVoiceCopy').disabled, true);
@@ -920,9 +919,70 @@ test('dictation stays on the controller until copy, waits for the correct receip
   ack(1);
   assert.equal(modal.open, false);
   assert.equal(draft.value, '');
-  assert.deepEqual(actions, ['local', 'Win+H', 'remote']);
+  assert.deepEqual(actions, ['local', 'remote']);
   assert.match(notices.at(-1), /Ctrl \+ V/);
   assert.equal(sent.length, 2);
+});
+
+test('third-party IME composition, shortcut keys and paste stay in the draft until confirmation', async () => {
+  const { context, draft, modal, element, sent, local, receive, actions } = voiceSession();
+  const listeners = {};
+  context.window.addEventListener = (type, handler) => { listeners[type] = handler; };
+  context.bindStageInput();
+  const applied = [];
+  context.window.clientApplyClipboard = text => applied.push(text);
+  context.window.clientPullClipboardImage = () => applied.push('image');
+  await context.openVoice();
+  const shortcut = code => ({ code, ctrlKey: true, preventDefault: () => assert.fail('captured local key') });
+  for (const code of ['ControlLeft', 'MetaLeft', 'Space', 'KeyV', 'Enter']) {
+    listeners.keydown(shortcut(code));
+    listeners.keyup(shortcut(code));
+  }
+  context.window.__onNativeKey(0x5B, 0, true, true);
+  context.window.__onLocalClipboard('input method paste');
+  receive({ t: 'clipboard', txt: 'remote' });
+  receive({ t: 'clipboard_img' });
+  assert.deepEqual(applied, []);
+  draft.compositionstart();
+  draft.value = '请帮我jian cha';
+  draft.input();
+  assert.equal(element('btnVoiceCopy').disabled, true);
+  await draft.keydown(shortcut('KeyC'));
+  await draft.copy({ preventDefault() {} });
+  await element('btnVoiceCopy').click();
+  modal.cancel({ preventDefault() {} });
+  assert.equal(modal.open, true);
+  assert.deepEqual(local, []);
+  assert.deepEqual(sent, [{ t: 'release_all_keys' }]);
+  draft.value = '请帮我检查这个项目。';
+  draft.compositionend();
+  assert.equal(element('btnVoiceCopy').disabled, false);
+  assert.deepEqual(actions, ['local']);
+  assert.deepEqual(local, []);
+  await element('btnVoiceCopy').click();
+  assert.deepEqual(local, [draft.value]);
+  assert.deepEqual(sent.slice(1), [{ t: 'clipboard', txt: draft.value, ts: 1 }]);
+});
+
+test('the IME is enabled before focus and a late native response cannot reopen a closed editor', async () => {
+  const { context, modal, actions, sent, notices } = voiceSession();
+  let resolve;
+  context.window.clientSetLocalInput = async active => {
+    if (active) await new Promise(done => { resolve = done; });
+    else actions.push('remote');
+  };
+  const ready = context.openVoice();
+  assert.ok(!modal.open);
+  context.closeVoice();
+  resolve();
+  await ready;
+  assert.equal(modal.open, false);
+  assert.deepEqual(actions, ['remote']);
+  context.window.clientSetLocalInput = async () => { throw Error('unavailable'); };
+  await context.openVoice();
+  assert.equal(modal.open, false);
+  assert.match(notices.at(-1), /本机输入/);
+  assert.deepEqual(sent.map(m => m.t), ['release_all_keys', 'release_all_keys']);
 });
 
 test('holding Ctrl from the local copy pastes exactly once on V, normal Ctrl presses keep their side', async () => {
@@ -979,9 +1039,8 @@ test('dictation handles permission changes, locked screen and disconnection with
 
 test('clipboard errors and delayed receipts retain an editable draft, legacy hosts never claim an ack', async () => {
   const { context, model, draft, element, sent, modal, ack, notices } = voiceSession();
-  context.window.clientStartVoiceTyping = () => false;
   await context.openVoice();
-  assert.match(element('voiceStatus').textContent, /Win \+ H/);
+  assert.equal(element('voiceStatus').textContent, '');
   draft.value = '测'.repeat(4097);
   await context.copyVoiceText();
   assert.match(element('voiceStatus').textContent, /12 KB/);

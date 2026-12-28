@@ -15,6 +15,46 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Use a unique namespace and simulated sequence numbers. Never touch the
+// real clipboard or interfere with a running AirPane session.
+func TestClipboardDraftIME(t *testing.T) {
+	scope := fmt.Sprintf(`Local\AirPane.TestDraft.%d.%d`, os.Getpid(), time.Now().UnixNano())
+	var a, b ClipboardDraft
+	defer a.Close()
+	defer b.Close()
+	set := func(d *ClipboardDraft, active bool, seq uint32) {
+		t.Helper()
+		if err := d.setActive(scope, active, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(seq uint32, want bool) {
+		t.Helper()
+		if got := privateClipboard(scope, seq); got != want {
+			t.Fatalf("seq %d private=%v, want %v", seq, got, want)
+		}
+	}
+	check(10, false)
+	set(&a, true, 10)
+	check(11, true)
+	set(&b, true, 11)
+	set(&a, false, 12)
+	check(13, true)
+	set(&b, false, 14)
+	check(14, true) // IME paste followed by immediate cancellation.
+	check(15, false)
+	set(&b, true, 14)
+	set(&b, false, 14)
+	check(14, true)
+	set(&b, true, 15)
+	set(&b, false, 16)
+	check(14, false)
+	check(16, true)
+	check(17, false)
+	b.Close()
+	check(16, false)
+}
+
 // A window station has its own clipboard. Switch only a short-lived child
 // process to a private, noninteractive station and verify it before any I/O.
 func TestClipboardSessionText(t *testing.T) {

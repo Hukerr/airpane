@@ -192,6 +192,8 @@ func Run(opts LaunchOptions) error {
 		safeEval(fmt.Sprintf("window.__onWindowState && window.__onWindowState(%t,%t)", maximized, fsCtrl.IsFullscreen()))
 	})
 	clipSync := winapi.NewClipboardSync()
+	var draft winapi.ClipboardDraft
+	defer draft.Close()
 
 	var connMu sync.RWMutex
 	activeHostURL := ""
@@ -420,11 +422,12 @@ func Run(opts LaunchOptions) error {
 		}()
 		return nil
 	})
-	_ = w.Bind("clientSetLocalInput", func(active bool) {
-		hook.SetLocalInput(active)
-	})
-	_ = w.Bind("clientStartVoiceTyping", func() bool {
-		return !viewOnlyFlag.Load() && hook.StartVoiceTyping()
+	_ = w.Bind("clientSetLocalInput", func(active bool) error {
+		err := draft.SetActive(active)
+		if !active || err == nil {
+			hook.SetLocalInput(active)
+		}
+		return err
 	})
 	_ = w.Bind("clientCopySessionText", func(text string) error {
 		if text == "" || len(text) > protocol.MaxSessionTextBytes || strings.ContainsRune(text, 0) {

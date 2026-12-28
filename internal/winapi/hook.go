@@ -198,7 +198,7 @@ func (h *HotkeyHook) SetGameMode(on bool) {
 	h.gameMode.Store(on)
 }
 
-// SetLocalInput keeps Win+H and other shortcuts on the controlling computer
+// SetLocalInput leaves IME shortcuts on the controlling computer
 // while the local draft editor is open, independent of remote hook preferences.
 func (h *HotkeyHook) SetLocalInput(active bool) {
 	h.localInput.Store(active)
