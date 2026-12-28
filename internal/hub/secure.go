@@ -150,13 +150,14 @@ func (d *daemonController) pairInvite(ctx context.Context, code string) (ProbeRe
 
 func (d *daemonController) registerPairing(mux *http.ServeMux) {
 	mux.HandleFunc("/api/hub/invite", func(w http.ResponseWriter, r *http.Request) {
-		snap := d.srv.Snapshot(true)
-		if len(snap.Endpoints) == 0 {
-			writeJSON(w, map[string]string{"error": "请先连接局域网"})
+		endpoints := d.srv.ShareEndpoints()
+		if len(endpoints) == 0 {
+			writeJSON(w, map[string]string{"error": "请先在这台电脑上点「允许连接」，再复制配对码"})
 			return
 		}
+		snap := d.srv.Snapshot(false)
 		invite := invitation{PeerID: snap.PeerID, Name: snap.Hostname, Token: d.srv.Identity().Invite()}
-		for _, ep := range snap.Endpoints {
+		for _, ep := range endpoints {
 			invite.Addresses = append(invite.Addresses, ep.Addr)
 		}
 		data, _ := json.Marshal(invite)

@@ -34,7 +34,10 @@ func GetAllLANIPs() []string {
 }
 
 func GetBestLANIPAndMAC() (string, string) {
-	nics := lan.Snapshot()
+	return PreferredAddress(lan.Snapshot())
+}
+
+func PreferredAddress(nics lan.Networks) (string, string) {
 	for _, nic := range nics {
 		if ip := nic.Network.IP.To4(); ip != nil && ip.IsPrivate() {
 			return ip.String(), nic.MAC
@@ -47,8 +50,12 @@ func GetBestLANIPAndMAC() (string, string) {
 }
 
 func GetAllNetworkEndpoints(port int) []protocol.NetworkEndpoint {
+	return Endpoints(lan.Snapshot(), port)
+}
+
+func Endpoints(nics lan.Networks, port int) []protocol.NetworkEndpoint {
 	var out []protocol.NetworkEndpoint
-	for _, nic := range lan.Snapshot() {
+	for _, nic := range nics {
 		ip := nic.Network.IP.String()
 		out = append(out, protocol.NetworkEndpoint{
 			Kind: "lan", Label: "局域网", Interface: nic.Name, IP: ip,
@@ -116,9 +123,13 @@ func SendWakeOnLAN(macStr string) error {
 }
 
 // StartResponder listens on UDP discoverPort and responds to LAN discovery probes.
-func StartResponder(ctx context.Context, discoverPort int, provider func() protocol.DiscoveryPacket) error {
+func StartResponder(ctx context.Context, discoverPort int, provider func(net.IP, int) (protocol.DiscoveryPacket, bool)) error {
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: discoverPort})
 	if err != nil {
+		return err
+	}
+	if err := enablePacketInfo(pc); err != nil {
+		pc.Close()
 		return err
 	}
 	go func() {
@@ -129,7 +140,8 @@ func StartResponder(ctx context.Context, discoverPort int, provider func() proto
 	go func() {
 		buf := make([]byte, 2048)
 		for {
-			n, remote, err := pc.ReadFromUDP(buf)
+			var info packetInfo
+			n, control, _, remote, err := pc.ReadMsgUDP(buf, info.bytes())
 			if err != nil {
 				return
 			}
@@ -137,14 +149,21 @@ func StartResponder(ctx context.Context, discoverPort int, provider func() proto
 			if !lan.LocalIP(remote.IP) || json.Unmarshal(buf[:n], &req) != nil || req.Magic != MagicProbe || !lan.Allowed(remote.IP) {
 				continue
 			}
-			resp := provider()
-			resp.Magic = MagicHost
-			if resp.IP == "" {
-				resp.IP = GetBestLANIP()
+			resp, allowed := provider(remote.IP, info.index(control))
+			if !allowed || resp.IP == "" {
+				continue
 			}
+			resp.Magic = MagicHost
 			data, err := json.Marshal(resp)
 			if err == nil {
-				_, _ = pc.WriteTo(data, remote)
+				// Select the same adapter for the response, never a different
+				// NIC that happens to have the preferred route to this peer.
+				if remote.IP.IsLoopback() {
+					_, _ = pc.WriteToUDP(data, remote)
+				} else {
+					copy(info.data.Addr[:], net.ParseIP(resp.IP).To4())
+					_, _, _ = pc.WriteMsgUDP(data, info.bytes(), remote)
+				}
 			}
 		}
 	}()

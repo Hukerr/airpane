@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -205,10 +206,11 @@ type SessionSnapshot struct {
 
 // Session manages a single WebRTC peer connection (one client window) on the host.
 type Session struct {
-	peerID      string
-	ID          string
-	RemoteAddr  string
-	ConnectedAt time.Time
+	peerID       string
+	networkToken string
+	ID           string
+	RemoteAddr   string
+	ConnectedAt  time.Time
 
 	server            *Server
 	pc                *webrtc.PeerConnection
@@ -254,6 +256,10 @@ func (s *Session) IsClosed() bool {
 }
 
 func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
+	return webRTCForLAN(udpMux, lan.Snapshot(), true)
+}
+
+func webRTCForLAN(udpMux ice.UDPMux, nets lan.Networks, includeLoopback bool) (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
 
 	videoFB := []webrtc.RTCPFeedback{
@@ -327,16 +333,26 @@ func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
 	}
 
 	se := webrtc.SettingEngine{}
-	se.SetIncludeLoopbackCandidate(true)
+	se.SetIncludeLoopbackCandidate(includeLoopback)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	// Apply the same policy to ICE as to the signalling connection.
-	nets := lan.Snapshot()
-	se.SetIPFilter(nets.Contains)
-	se.SetRemoteIPFilter(nets.Contains)
+	local := func(ip net.IP) bool {
+		if ip.IsLoopback() {
+			return includeLoopback
+		}
+		return localCandidate(nets, ip)
+	}
+	se.SetIPFilter(local)
+	se.SetRemoteIPFilter(func(ip net.IP) bool {
+		if ip.IsLoopback() {
+			return includeLoopback
+		}
+		return nets.Contains(ip)
+	})
 	se.SetHostAcceptanceMinWait(0)
 	se.SetSRTPReplayProtectionWindow(2048)
 	if udpMux != nil {
-		se.SetICEUDPMux(udpMux)
+		se.SetICEUDPMux(scopedMux{udpMux, local})
 	}
 	se.SetInterfaceFilter(func(iface string) bool {
 		return !discovery.IsVirtualAdapter(iface)
@@ -434,7 +450,7 @@ func readVideoRTCP(sender *webrtc.RTPSender, onPLI func()) {
 	}()
 }
 
-func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequest) (*Session, protocol.SignalOfferResponse, error) {
+func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequest, network winapi.LANProfile) (*Session, protocol.SignalOfferResponse, error) {
 	displays, err := srv.getDisplaysCached(true)
 	if err != nil || len(displays) == 0 {
 		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("未检测到可用显示器: %v", err)
@@ -456,7 +472,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	cfg.Codec = chooseVideoCodec(req.SDP, cfg.Codec, caps)
 	clampStreamConfig(selected, &cfg, caps)
 
-	api, err := newWebRTCAPI(srv.currentUDPMux())
+	api, err := webRTCForLAN(srv.currentUDPMux(), network.Nets, network.Token == "")
 	if err != nil {
 		return nil, protocol.SignalOfferResponse{}, err
 	}
@@ -505,6 +521,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	sess := &Session{
 		ID:                uuid.NewString()[:8],
 		RemoteAddr:        remoteAddr,
+		networkToken:      network.Token,
 		ConnectedAt:       time.Now(),
 		server:            srv,
 		pc:                pc,
@@ -616,7 +633,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		}
 	}
 
-	_, mac := srv.getLANInfoCached(false)
+	_, mac := discovery.PreferredAddress(network.Nets)
 	localDesc := pc.LocalDescription()
 	resp := protocol.SignalOfferResponse{
 		SessionID: sess.ID,

@@ -81,12 +81,14 @@ type pinAttemptState struct {
 
 // Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, privacy screen, and WebRTC sessions.
 type Server struct {
-	identity *peer.Identity
-	cfgStore *ConfigStore
-	transfer *transfer.Manager
-	audio    *capture.AudioBroadcaster
-	clipSync *winapi.ClipboardSync
-	privacy  *winapi.PrivacyScreen
+	identity   *peer.Identity
+	cfgStore   *ConfigStore
+	resolveLAN func(string) (winapi.LANProfile, error)
+	inbound    sync.Map // *sharedConn -> confirmed network token
+	transfer   *transfer.Manager
+	audio      *capture.AudioBroadcaster
+	clipSync   *winapi.ClipboardSync
+	privacy    *winapi.PrivacyScreen
 
 	mu       sync.RWMutex
 	sessions map[string]*Session
@@ -134,13 +136,14 @@ type Server struct {
 func NewServer(cfgStore *ConfigStore) *Server {
 	cfg := cfgStore.Get()
 	s := &Server{
-		cfgStore: cfgStore,
-		transfer: transfer.NewManager(cfg.ReceiveDir),
-		audio:    capture.NewAudioBroadcaster(),
-		clipSync: winapi.NewClipboardSync(),
-		privacy:  winapi.NewPrivacyScreen(),
-		sessions: make(map[string]*Session),
-		pinRates: make(map[string]*pinAttemptState),
+		cfgStore:   cfgStore,
+		resolveLAN: winapi.ApprovedLAN,
+		transfer:   transfer.NewManager(cfg.ReceiveDir),
+		audio:      capture.NewAudioBroadcaster(),
+		clipSync:   winapi.NewClipboardSync(),
+		privacy:    winapi.NewPrivacyScreen(),
+		sessions:   make(map[string]*Session),
+		pinRates:   make(map[string]*pinAttemptState),
 	}
 	s.privacy.SetOnEscape(func() {
 		s.broadcastPrivacyUpdate()
@@ -218,7 +221,12 @@ func (s *Server) getLANInfoCached(force bool) (string, string) {
 		}
 		s.cacheMu.RUnlock()
 	}
-	ip, mac := discovery.GetBestLANIPAndMAC()
+	var ip, mac string
+	if p, ok := s.sharedLAN(); ok {
+		ip, mac = discovery.PreferredAddress(p.Nets)
+	} else {
+		ip, mac = discovery.GetBestLANIPAndMAC()
+	}
 	s.cacheMu.Lock()
 	s.cachedIP = ip
 	s.cachedMAC = mac
@@ -319,14 +327,18 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	var udpConns []net.PacketConn
 	c4, err4 := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort})
 	if err4 != nil {
-		appendHostLog(fmt.Sprintf("WebRTC UDPv4 mux port %d unavailable (%v); using ephemeral UDP", protocol.DefaultWebRTCUDPPort, err4))
-	} else {
+		// Reserve a single fallback port before configuring the firewall.
+		appendHostLog(fmt.Sprintf("WebRTC UDPv4 port %d unavailable (%v), reserving another", protocol.DefaultWebRTCUDPPort, err4))
+		c4, err4 = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	}
+	if err4 == nil {
+		mediaPort := c4.LocalAddr().(*net.UDPAddr).Port
 		// Raise socket buffers above Windows' 64 KB default so IDR keyframe bursts never drop in kernel!
 		_ = c4.SetReadBuffer(4 * 1024 * 1024)
 		_ = c4.SetWriteBuffer(2 * 1024 * 1024)
 		udpConns = append(udpConns, c4)
 		var c6 net.PacketConn
-		if conn6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: protocol.DefaultWebRTCUDPPort}); err6 == nil {
+		if conn6, err6 := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: mediaPort}); err6 == nil {
 			_ = conn6.SetReadBuffer(4 * 1024 * 1024)
 			_ = conn6.SetWriteBuffer(2 * 1024 * 1024)
 			c6 = conn6
@@ -339,7 +351,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 			s.mu.Lock()
 			s.udpMuxConns = udpConns
 			s.udpMux = combined
-			s.webrtcUDPPort = protocol.DefaultWebRTCUDPPort
+			s.webrtcUDPPort = mediaPort
 			s.mu.Unlock()
 		}
 	}
@@ -364,6 +376,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	}
 	s.serveHost(listeners)
 	go s.watchDisplays(runCtx)
+	go s.watchNetwork(runCtx)
 
 	// LAN discovery does not wait for the GPU probe.
 	discErr := s.startDiscovery(runCtx, cfg.DiscoverPort)
@@ -599,18 +612,6 @@ func pinRateLimitKey(remoteAddr string) string {
 	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
-// Recheck on keep-alive requests in case the active network changed.
-func (s *Server) withNetworkPolicy(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ip := net.ParseIP(remoteIPKey(r.RemoteAddr))
-		if !lan.Allowed(ip) {
-			http.Error(w, "只允许当前局域网内的电脑连接", http.StatusForbidden)
-			return
-		}
-		next(w, r)
-	}
-}
-
 func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.authorizedID(r) != "" {
@@ -695,7 +696,8 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	hostname, _ := os.Hostname()
 	displays, _ := s.getDisplaysCached(false)
-	ip, mac := s.getLANInfoCached(false)
+	p, _ := r.Context().Value(requestLANKey{}).(winapi.LANProfile)
+	ip, mac := discovery.PreferredAddress(p.Nets)
 	caps := capture.DetectCapabilities()
 	cfg := s.cfgStore.Get()
 
@@ -710,7 +712,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		Displays:      displays,
 		Encoders:      caps.Encoders,
 		Caps:          caps.ToProtocol(),
-		Endpoints:     s.getEndpointsCached(false),
+		Endpoints:     discovery.Endpoints(p.Nets, s.activePort()),
 		AudioReady:    caps.HasOpus && cfg.AudioEnabled,
 		FFmpegFound:   caps.FFmpegPath != "",
 		AllowPreview:  cfg.AllowPreview,
@@ -815,12 +817,20 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	sess, resp, err := s.createSession(r.RemoteAddr, req)
+	network, _ := r.Context().Value(requestLANKey{}).(winapi.LANProfile)
+	sess, resp, err := s.createSession(r.RemoteAddr, req, network)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
+	if network.Token != "" {
+		if live, ok := s.sharedLAN(); !ok || network.Token != live.Token {
+			sess.Close()
+			http.Error(w, "网络已变化，请重新确认", http.StatusForbidden)
+			return
+		}
+	}
 	s.mu.Lock()
 	sess.peerID = s.authorizedID(r)
 	if r.TLS != nil && sess.peerID == "" {

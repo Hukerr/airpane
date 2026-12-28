@@ -45,14 +45,54 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 
 	srv := NewServer(store)
+	// Grant the real adapter only in this throwaway host configuration.
+	// The normal discovery, TLS and session gates below use the live NLM ID.
+	access, err := (winapi.LANPorts{TCP: 9477, Discovery: 19478, Media: 9479}).Inspect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var selected, lanIP string
+	for _, p := range access.Networks {
+		for _, nic := range p.Nets {
+			if nic.Network.IP.To4() != nil {
+				selected, lanIP = p.Token, nic.Network.IP.String()
+				break
+			}
+		}
+		if selected != "" {
+			break
+		}
+	}
+	if selected == "" {
+		t.Skip("no connected physical IPv4 LAN for broadcast test")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	_, err := srv.Start(ctx)
+	_, err = srv.Start(ctx)
 	if err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer srv.Stop()
+
+	// Before confirming sharing, even the LAN ping and discovery must be
+	// unavailable. The client still sends probes and can dial LAN peers.
+	for _, h := range discovery.DiscoverHosts(store.Get().DiscoverPort, 250*time.Millisecond) {
+		if h.PeerID == srv.IdentityID() {
+			t.Fatal("unapproved host answered discovery")
+		}
+	}
+	addr := net.JoinHostPort(lanIP, strconv.Itoa(srv.activePort()))
+	probe := &http.Client{Transport: winapi.NewDirectLANTransport(), Timeout: 2 * time.Second}
+	if response, err := probe.Get("http://" + addr + "/api/ping"); err == nil {
+		response.Body.Close()
+		t.Fatal("unapproved host accepted a LAN request")
+	}
+	probe.CloseIdleConnections()
+	if err := store.Update(func(c *Config) { c.SharedNetwork = selected }); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("unapproved LAN discovery and ping blocked, activated temporary grant without restart")
 
 	// Use the address and key received in a real UDP response, as the hub does.
 	var target protocol.DiscoveryPacket

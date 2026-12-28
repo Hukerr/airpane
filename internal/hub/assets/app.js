@@ -1565,27 +1565,32 @@ async function scanDevices(background) {
 
 // Only a click on the dialog's confirmation button can request elevation.
 // A network change invalidates the token, including while UAC is on screen.
-const network = { access: null, checking: null, busy: false, prompted: new Set() };
+const network = { access: null, checking: null, failed: false, busy: false, prompted: new Set() };
+const networkKinds = { public: '公用', private: '专用', domain: '域网络' };
 
 function networkReady(profile) {
-  return network.access?.firewall_ready && ['private', 'domain'].includes(profile.category);
+  return profile?.ready === true;
 }
 
 function renderNetworkStatus() {
   const h = app.hostSnap;
   if (!h) return;
   const profiles = network.access?.networks || [];
-  const ready = profiles.some(networkReady);
+  const ready = profiles.find(networkReady);
   const needsAccess = profiles.length > 0 && !ready;
   const connected = !!formatHostPort(h.lan_ip, h.port);
+  const unavailable = network.failed || (connected && network.access && !profiles.length);
   const status = $('localState');
-  status.textContent = h.sessions?.length ? '有设备连入' : needsAccess ? '允许连接'
-    : !connected ? '网络未连接' : h.discover_ok === false ? '发现受限' : '在线';
-  status.classList.toggle('needs-access', needsAccess);
-  status.classList.toggle('offline', !needsAccess && !connected);
-  status.classList.toggle('warn', !needsAccess && connected && h.discover_ok === false);
-  $('networkSummary').textContent = ready ? '已允许同一子网内的设备连接本机，首次连接仍需配对。'
-    : needsAccess ? '其他电脑可能找不到本机。请在可信网络上允许连接。'
+  status.textContent = h.sessions?.length ? '有设备连入' : unavailable ? '检查网络'
+    : needsAccess ? '允许连接' : !connected ? '网络未连接'
+    : h.discover_ok === false ? '发现受限' : '在线';
+  status.classList.toggle('needs-access', needsAccess || !!unavailable);
+  status.classList.toggle('offline', !needsAccess && !unavailable && !connected);
+  status.classList.toggle('warn', !needsAccess && !unavailable && connected && h.discover_ok === false);
+  $('networkSummary').textContent = ready
+    ? `已允许「${ready.name || ready.adapter}」内的设备连接本机（${ready.adapter} · ${networkKinds[ready.category]}）。新设备仍需配对。`
+    : unavailable ? '暂时无法确认本机的共享状态。可重新检查网络，或继续连接其他电脑。'
+    : needsAccess ? '如需共享本机桌面，请在可信网络上允许连接。只看其他电脑可跳过。'
     : '检查当前网络是否允许其他电脑连接本机。';
 }
 
@@ -1604,21 +1609,22 @@ function renderNetworkChoice() {
   const profile = selectedNetwork();
   if (!profile) return;
   const ready = networkReady(profile);
-  const kind = { public: '公用', private: '专用', domain: '域网络' }[profile.category];
+  const switching = !ready && network.access.networks.some(networkReady);
   $('networkName').textContent = profile.name || profile.adapter;
-  $('networkKind').textContent = profile.adapter + ' · ' + kind;
+  $('networkKind').textContent = profile.adapter + ' · ' + networkKinds[profile.category];
   $('networkTitle').textContent = ready ? '已允许局域网连接' : '允许其他电脑连接这台电脑？';
-  $('networkGuide').classList.toggle('hidden', !!ready);
-  $('networkExplanation').textContent = ready ? '这台电脑已配置局域网访问。请确认两台电脑都打开了 AirPane。'
-    : profile.category === 'public'
-      ? '仅在可信网络上允许。AirPane 会将此网络设为 Windows 专用网络，并在防火墙中放行同一子网的 AirPane 连接。其他应用的专用网络规则也可能生效。'
-      : 'AirPane 会保留当前网络类型，在 Windows 防火墙中放行同一子网的 AirPane 连接。'
+  $('networkGuide').classList.toggle('hidden', ready || switching);
+  $('networkExplanation').textContent = ready
+    ? '只允许所选网络同一子网内的设备连接。Windows 网络类型和其他应用的防火墙规则保持不变。'
+    : (profile.category === 'public' ? '请确认这是你信任的网络。' : '') +
+      '仅向本子网开放 AirPane。保留 Windows 当前网络类型，不改其他应用的防火墙规则。' +
+      (switching ? '切换后，原网络上的共享和传输会中断。' : '');
   $('networkPairing').textContent = (app.hostSnap?.paired_only
     ? '新设备仍需一次性配对码。' : '新设备仍需输入本机 PIN。') +
     (ready ? '' : '如果 Windows 弹出授权窗口，请点「是」。');
   $('btnNetworkAllow').classList.toggle('hidden', !!ready);
-  $('btnNetworkAllow').textContent = '允许连接';
-  $('btnNetworkLater').textContent = ready ? '完成' : '暂不允许';
+  $('btnNetworkAllow').textContent = switching ? '切换并允许' : '允许连接';
+  $('btnNetworkLater').textContent = ready ? '完成' : switching ? '取消' : '暂不允许';
   networkMessage();
 }
 
@@ -1630,7 +1636,10 @@ async function checkNetwork(manual = false) {
   }
   const response = await network.checking;
   if (network.busy || $('networkDialog').open || document.hidden) return;
-  if (!response?.ok || !response.access) {
+  network.failed = !response?.ok || !Array.isArray(response.access?.networks);
+  if (network.failed) {
+    network.access = null;
+    renderNetworkStatus();
     if (manual) showToast(response?.error || '暂时无法检查网络，请稍后重试');
     return;
   }
@@ -1641,9 +1650,8 @@ async function checkNetwork(manual = false) {
     if (manual) showToast('请先连接 Wi-Fi 或插入网线，再检查本机网络');
     return;
   }
-  // Prefer a network already trusted by Windows. Never prompt to switch
-  // a second public interface when the machine has a ready connection.
-  const choice = profiles.find(p => p.category !== 'public') || profiles[0];
+  // A confirmed public network is as ready as any other approved network.
+  const choice = profiles.find(networkReady) || profiles.find(p => p.category !== 'public') || profiles[0];
   if (!manual && (profiles.some(networkReady) || network.prompted.has(choice.token) ||
       app.view !== 'device' || app.cmOpen || app.hostSnap?.sessions?.length ||
       document.querySelector?.('.modal-backdrop:not(.hidden)') || $('inlinePinInput').value)) return;
@@ -1651,7 +1659,7 @@ async function checkNetwork(manual = false) {
   for (const p of profiles) network.prompted.add(p.token);
   const select = $('networkChoice');
   select.innerHTML = profiles.map(p =>
-    `<option value="${escHtml(p.token)}">${escHtml(p.name || p.adapter)}</option>`).join('');
+    `<option value="${escHtml(p.token)}">${escHtml(p.name || p.adapter)}${networkReady(p) ? ' · 已允许' : ''}</option>`).join('');
   select.value = choice.token;
   select.classList.toggle('hidden', profiles.length === 1);
   $('networkName').classList.toggle('hidden', profiles.length > 1);
@@ -1695,7 +1703,7 @@ async function allowNetwork() {
     return;
   }
   closeNetworkDialog();
-  showToast('已允许局域网连接，正在重新查找电脑');
+  showToast(`已允许「${selected.name || selected.adapter}」连接，Windows 网络类型保持不变`);
   await Promise.all([refreshState(true), checkNetwork(), runDiscover(true)]);
 }
 

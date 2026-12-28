@@ -2074,7 +2074,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/host/network", func(w http.ResponseWriter, r *http.Request) {
-		access, err := d.srv.LANPorts().Inspect()
+		access, err := d.srv.NetworkAccess()
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "无法检查 Windows 网络和防火墙，请稍后重试。"})
 			return
@@ -2097,7 +2097,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			return
 		}
 		defer d.networkMu.Unlock()
-		if err := d.srv.LANPorts().Request(req.Token); err != nil {
+		if err := d.srv.AllowNetwork(req.Token); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "changed": errors.Is(err, winapi.ErrNetworkChanged)})
 			return
 		}

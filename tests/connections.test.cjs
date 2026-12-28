@@ -105,11 +105,11 @@ test('creating shortcuts does not request a second installation', async () => {
   assert.equal(Object.keys(calls[0].request).length, 0);
 });
 
-function networkFixture(category = 'public', firewall = false) {
+function networkFixture(category = 'public', ready = false) {
   const fixture = hub();
   const { context, model, element } = fixture;
-  const profile = { name: '家庭网络', adapter: '以太网', token: 'a'.repeat(64), category };
-  const access = { networks: [profile], firewall_ready: firewall };
+  const profile = { name: '家庭网络', adapter: '以太网', token: 'a'.repeat(64), category, ready };
+  const access = { networks: [profile] };
   const dialog = element('networkDialog');
   const writes = [];
   const checks = [];
@@ -122,8 +122,7 @@ function networkFixture(category = 'public', firewall = false) {
     assert.equal(route, '/api/hub/host/firewall');
     writes.push(body);
     if (fixture.onApprove) return fixture.onApprove(body);
-    access.firewall_ready = true;
-    profile.category = 'private';
+    for (const p of access.networks) p.ready = p.token === body.token;
     return { ok: true };
   };
   context.refreshState = async force => checks.push(['state', force]);
@@ -136,7 +135,9 @@ test('LAN consent is optional and remains dismissed until requested or the netwo
   await context.checkNetwork();
   assert.equal(dialog.open, true);
   assert.equal(element('networkName').textContent, '家庭网络');
-  assert.match(element('networkExplanation').textContent, /Windows 专用网络/);
+  assert.match(element('networkExplanation').textContent, /信任的网络/);
+  assert.match(element('networkExplanation').textContent, /保留 Windows 当前网络类型，不改其他应用/);
+  assert.doesNotMatch(element('networkExplanation').textContent, /设为.*专用/);
   assert.match(element('networkPairing').textContent, /PIN/);
   element('btnNetworkLater').click();
   await context.checkNetwork();
@@ -155,9 +156,9 @@ test('LAN consent is optional and remains dismissed until requested or the netwo
 });
 
 test('an already configured PC, a disconnected PC and an active PIN entry do not trigger a prompt', async () => {
-  for (const category of ['private', 'domain']) {
+  for (const category of ['public', 'private', 'domain']) {
     const { context, element, dialog, writes, access } = networkFixture(category, true);
-    access.networks.unshift({ category: 'public', name: '访客 Wi-Fi', token: 'b'.repeat(64) });
+    access.networks.unshift({ category: 'private', name: '第二张网卡', adapter: 'Wi-Fi', token: 'b'.repeat(64), ready: false });
     await context.checkNetwork();
     assert.equal(dialog.open, false);
     assert.equal(element('localState').textContent, '在线');
@@ -199,6 +200,49 @@ test('one confirmation applies only to the selected network and triggers redisco
   assert.deepEqual(checks, [['state', true], ['discover', true]]);
   assert.equal(dialog.open, false);
   assert.equal(element('localState').textContent, '在线');
+  assert.equal(access.networks[0].category, 'public');
+  assert.equal(access.networks[0].ready, true);
+  assert.equal(access.networks[1].ready, false);
+  assert.match(element('networkSummary').textContent, /家庭网络.*以太网 · 公用/);
+});
+
+test('switching to another adapter requires a click, leaves Windows categories intact and warns about active sessions', async () => {
+  const { context, element, dialog, writes, access } = networkFixture('public', true);
+  access.networks.push({ name: '公司', category: 'domain', adapter: 'Wi-Fi', token: 'c'.repeat(64), ready: false });
+  await context.checkNetwork(true);
+  assert.equal(element('networkChoice').value, 'a'.repeat(64));
+  const switchToSecond = () => {
+    element('networkChoice').value = 'c'.repeat(64);
+    element('networkChoice').change();
+  };
+  switchToSecond();
+  assert.match(element('networkExplanation').textContent, /原网络.*中断/);
+  assert.equal(element('btnNetworkAllow').textContent, '切换并允许');
+  element('btnNetworkLater').click();
+  assert.equal(dialog.open, false);
+  assert.equal(writes.length, 0);
+  assert.equal(access.networks[0].ready, true);
+  await context.checkNetwork(true);
+  switchToSecond();
+  await element('btnNetworkAllow').click();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].token, 'c'.repeat(64));
+  assert.deepEqual(access.networks.map(p => [p.category, p.ready]), [['public', false], ['domain', true]]);
+  assert.match(element('networkSummary').textContent, /公司.*Wi-Fi · 域网络/);
+});
+
+test('missing network inspection clears the old ready state and never elevates', async () => {
+  const { context, element, dialog, writes } = networkFixture('public', true);
+  await context.checkNetwork();
+  assert.equal(element('localState').textContent, '在线');
+  context.apiPost = async path => {
+    assert.equal(path, '/api/hub/host/network');
+    throw new Error('offline');
+  };
+  await context.checkNetwork();
+  assert.equal(element('localState').textContent, '检查网络');
+  assert.equal(dialog.open, false);
+  assert.equal(writes.length, 0);
 });
 
 test('cancelled Windows authorization can be retried without automatic elevation', async () => {

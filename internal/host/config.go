@@ -24,6 +24,7 @@ type Config struct {
 	AudioEnabled      bool   `json:"audio_enabled"`
 	PreventSleep      bool   `json:"prevent_sleep"`
 	PairedOnly        bool   `json:"paired_only"`
+	SharedNetwork     string `json:"shared_network,omitempty"`
 }
 
 type rawConfigJSON struct {
@@ -37,6 +38,7 @@ type rawConfigJSON struct {
 	AudioEnabled      *bool  `json:"audio_enabled"`
 	PreventSleep      *bool  `json:"prevent_sleep"`
 	PairedOnly        bool   `json:"paired_only"`
+	SharedNetwork     string `json:"shared_network,omitempty"`
 }
 
 type ConfigStore struct {
@@ -90,6 +92,7 @@ func LoadConfigStore(customPath string) *ConfigStore {
 		var loaded rawConfigJSON
 		if json.Unmarshal(data, &loaded) == nil {
 			cfg.PairedOnly = loaded.PairedOnly
+			cfg.SharedNetwork = loaded.SharedNetwork
 			if loaded.Port > 0 {
 				cfg.Port = loaded.Port
 			}

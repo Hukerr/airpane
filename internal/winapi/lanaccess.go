@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,52 +23,76 @@ type LANPorts struct {
 }
 
 type LANAccess struct {
-	Networks      []LANProfile `json:"networks"`
-	FirewallReady bool         `json:"firewall_ready"`
+	Networks []LANProfile `json:"networks"`
 }
 
 func (p LANPorts) valid() bool {
 	return p.TCP > 0 && p.TCP <= 65535 && p.Discovery > 0 && p.Discovery <= 65535 &&
-		p.Media >= 0 && p.Media <= 65535
+		p.Media > 0 && p.Media != p.Discovery && p.Media <= 65535
 }
 
 func (p LANPorts) Inspect() (LANAccess, error) {
 	result := LANAccess{Networks: []LANProfile{}}
 	err := withNetworkCOM(func() error {
-		err := visitProfiles(func(profile LANProfile, _ func() error) error {
-			result.Networks = append(result.Networks, profile)
-			return nil
-		})
-		if err != nil || len(result.Networks) == 0 {
+		profiles, err := currentProfiles()
+		if err != nil || len(profiles) == 0 {
 			return err
 		}
-		return p.withFirewall(func(rules *ole.IDispatch, wanted []lanRule) error {
-			result.FirewallReady = rulesReady(rules, wanted)
+		return p.withFirewall(func(rules *ole.IDispatch, exe string) error {
+			for _, profile := range profiles {
+				profile.Ready = rulesReady(rules, p.rules(exe, profile))
+				result.Networks = append(result.Networks, profile)
+			}
 			return nil
 		})
 	})
 	return result, err
 }
 
+func findNetwork(token string, read func() ([]LANProfile, error)) (LANProfile, error) {
+	if token == "" {
+		return LANProfile{}, ErrNetworkChanged
+	}
+	profiles, err := read()
+	if err != nil {
+		return LANProfile{}, err
+	}
+	for _, profile := range profiles {
+		if profile.Token == token {
+			return profile, nil
+		}
+	}
+	return LANProfile{}, ErrNetworkChanged
+}
+
+// ApprovedLAN reads live NLM identity even when a Wi-Fi change reused the
+// exact same IP address. No network inspection ever writes Windows settings.
+func ApprovedLAN(token string) (profile LANProfile, err error) {
+	if token == "" {
+		return LANProfile{}, ErrNetworkChanged
+	}
+	err = withNetworkCOM(func() error {
+		var e error
+		profile, e = findNetwork(token, currentProfiles)
+		return e
+	})
+	return profile, err
+}
+
 func (p LANPorts) Request(token string) error {
-	if !p.valid() || token == "" {
+	if token == "" {
 		return ErrNetworkChanged
 	}
-	// Match the current OS-generated token before constructing any command line.
-	var selected LANProfile
-	err := withNetworkCOM(func() error {
-		return visitProfiles(func(profile LANProfile, _ func() error) error {
-			if profile.Token == token {
-				selected = profile
-			}
-			return nil
-		})
-	})
+	if !p.valid() {
+		return errors.New("AirPane 尚未取得可用的监听端口，请稍后重试")
+	}
+	access, err := p.Inspect()
 	if err != nil {
 		return err
 	}
-	if selected.Token == "" {
-		return ErrNetworkChanged
+	selected, err := findNetwork(token, func() ([]LANProfile, error) { return access.Networks, nil })
+	if err != nil || selected.Ready {
+		return err
 	}
 	if IsCurrentProcessElevated() {
 		err = p.apply(selected.Token)
@@ -75,26 +102,21 @@ func (p LANPorts) Request(token string) error {
 	if err != nil {
 		return err
 	}
-	// NLM may publish a category change just after the helper exits.
-	// Don't report success based on a different ready connection.
+	// Only the same network and all three exact rules count as success.
 	for attempt := 0; attempt < 8; attempt++ {
 		access, err := p.Inspect()
-		if err == nil && access.readyFor(selected) {
-			return nil
+		if err == nil {
+			live, lookupErr := findNetwork(token, func() ([]LANProfile, error) { return access.Networks, nil })
+			if lookupErr != nil {
+				return lookupErr
+			}
+			if live.Ready {
+				return nil
+			}
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return errors.New("暂时无法确认网络已就绪，请重新检查当前网络")
-}
-
-func (a LANAccess) readyFor(selected LANProfile) bool {
-	for _, profile := range a.Networks {
-		if a.FirewallReady && selected.readyToken != "" && selected.readyToken == profile.Token &&
-			(profile.Category == "private" || profile.Category == "domain") {
-			return true
-		}
-	}
-	return false
+	return errors.New("未能确认 AirPane 的防火墙规则，请重新检查当前网络")
 }
 
 func (p LANPorts) elevate(selected string) error {
@@ -110,8 +132,8 @@ func (p LANPorts) elevate(selected string) error {
 		switch exit {
 		case NetworkChangedExit:
 			return ErrNetworkChanged
-		case NetworkPolicyExit:
-			return errors.New("Windows 未允许将此网络设为专用，请检查管理员策略")
+		case RuleConflictExit:
+			return ErrRuleConflict
 		default:
 			return errors.New("未能配置 AirPane 防火墙规则，请检查 Windows 防火墙和管理员策略")
 		}
@@ -121,91 +143,74 @@ func (p LANPorts) elevate(selected string) error {
 
 const (
 	NetworkChangedExit = 41
-	NetworkPolicyExit  = 42
+	RuleConflictExit   = 42
 )
 
-var ErrNetworkPolicy = errors.New("Windows 拒绝修改网络类型")
+var ErrRuleConflict = errors.New("检测到重名或来源不明的 AirPane 防火墙规则，已停止配置。请管理员核对后重试")
 
 // ApplyLANAccess runs in a single elevated helper. A legacy invocation with
 // ports alone has no network approval and must not make any changes.
 func ApplyLANAccess(token, tcpCSV, udpCSV string) error {
 	tcp, errTCP := parsePortList(tcpCSV)
 	udp, errUDP := parsePortList(udpCSV)
-	if token == "" || errTCP != nil || errUDP != nil || len(tcp) != 1 || len(udp) < 1 || len(udp) > 2 {
+	if token == "" || errTCP != nil || errUDP != nil || len(tcp) != 1 || len(udp) != 2 {
 		return errors.New("缺少有效的网络或端口")
 	}
-	p := LANPorts{TCP: tcp[0], Discovery: udp[0]}
-	if len(udp) == 2 {
-		p.Media = udp[1]
-	}
+	p := LANPorts{TCP: tcp[0], Discovery: udp[0], Media: udp[1]}
 	return p.apply(token)
 }
 
 func (p LANPorts) apply(token string) error {
 	return withNetworkCOM(func() error {
-		return configureLAN(token, visitProfiles, func() error {
-			return p.withFirewall(installRules)
+		return configureLAN(token, currentProfiles, func(profile LANProfile) error {
+			return p.withFirewall(func(rules *ole.IDispatch, exe string) error {
+				return installRules(rules, p.rules(exe, profile))
+			})
 		})
 	})
 }
 
-// Reject a stale choice both after UAC and immediately before a category
-// change. A failed firewall setup must leave the public network public.
-func configureLAN(token string, enumerate func(profileVisitor) error, firewall func() error) error {
-	var target LANProfile
-	find := func(change bool) error {
-		matched := false
-		err := enumerate(func(profile LANProfile, makePrivate func() error) error {
-			if token == "" || token != profile.Token || matched {
-				return nil
-			}
-			matched = true
-			target = profile
-			if change && profile.Category == "public" {
-				if err := makePrivate(); err != nil {
-					if errors.Is(err, ErrNetworkChanged) {
-						return err
-					}
-					return fmt.Errorf("%w: %v", ErrNetworkPolicy, err)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if !matched {
-			return ErrNetworkChanged
-		}
-		return nil
-	}
-	if err := find(false); err != nil {
+// The elevated helper never accepts an interface, address or profile mask
+// from the caller. Derive all three from the selected, still-live network.
+func configureLAN(token string, read func() ([]LANProfile, error), firewall func(LANProfile) error) error {
+	profile, err := findNetwork(token, read)
+	if err != nil {
 		return err
 	}
-	if err := firewall(); err != nil {
+	if err := firewall(profile); err != nil {
 		return err
 	}
-	if target.Category == "public" {
-		return find(true)
-	}
-	return nil
+	_, err = findNetwork(token, read)
+	return err
 }
 
 type lanRule struct {
-	name, program, port string
-	protocol            int32
+	name, program, port    string
+	protocol               int32
+	adapter, remote, token string
+	profile                int32
 }
 
-func (p LANPorts) rules(exe string) []lanRule {
-	// If the WebRTC mux falls back to ephemeral UDP, scope by executable and subnet.
-	media := strconv.Itoa(p.Media)
-	if p.Media == 0 {
-		media = "*"
+const ruleDescription = "AirPane LAN v2 / "
+
+// Previous releases may have been recycled already, including browser copies
+// with a numeric suffix. A similarly named third-party executable is not ours.
+var previousAppName = regexp.MustCompile(`(?i)^airpane(-v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)(\.?[0-9]+)?)?)?( ?\([0-9]+\))?\.exe$`)
+
+func (p LANPorts) rules(exe string, profile LANProfile) []lanRule {
+	mask := map[string]int32{"domain": 1, "private": 2, "public": 4}[profile.Category]
+	remote := subnetList(profile.Nets)
+	if !p.valid() || mask == 0 || remote == "" || profile.Adapter == "" || profile.Token == "" {
+		return nil
+	}
+	makeRule := func(name string, port int, proto int32) lanRule {
+		return lanRule{name: name, program: exe, port: strconv.Itoa(port), protocol: proto,
+			adapter: profile.Adapter, remote: remote, token: profile.Token, profile: mask}
 	}
 	return []lanRule{
-		{"AirPane Host TCP", exe, strconv.Itoa(p.TCP), 6},
-		{"AirPane Host UDP Discover", exe, strconv.Itoa(p.Discovery), 17},
-		{"AirPane Host WebRTC", exe, media, 17},
+		makeRule("AirPane Host TCP", p.TCP, 6),
+		makeRule("AirPane Host UDP Discover", p.Discovery, 17),
+		makeRule("AirPane Host WebRTC", p.Media, 17),
 	}
 }
 
@@ -218,7 +223,7 @@ func createDispatch(progID string) (*ole.IDispatch, error) {
 	return obj.QueryInterface(ole.IID_IDispatch)
 }
 
-func (p LANPorts) withFirewall(fn func(*ole.IDispatch, []lanRule) error) error {
+func (p LANPorts) withFirewall(fn func(*ole.IDispatch, string) error) error {
 	if !p.valid() {
 		return errors.New("无效的本机端口")
 	}
@@ -236,11 +241,11 @@ func (p LANPorts) withFirewall(fn func(*ole.IDispatch, []lanRule) error) error {
 		return err
 	}
 	defer rules.Clear()
-	return fn(rules.ToIDispatch(), p.rules(exe))
+	return fn(rules.ToIDispatch(), exe)
 }
 
-// Keep the inspection and installation properties identical. Protocol must
-// precede LocalPorts. Profiles 1 | 2 = domain + private, never public (4).
+// Only the selected category, network, interface and subnet are eligible.
+// A rule installed for a different Wi-Fi network must not signal readiness.
 func (r lanRule) properties() []struct {
 	name  string
 	value any
@@ -250,7 +255,8 @@ func (r lanRule) properties() []struct {
 		value any
 	}{
 		{"Name", r.name}, {"ApplicationName", r.program}, {"Protocol", r.protocol},
-		{"LocalPorts", r.port}, {"RemoteAddresses", "LocalSubnet"}, {"Profiles", int32(3)},
+		{"Description", ruleDescription + r.token},
+		{"LocalPorts", r.port}, {"RemoteAddresses", r.remote}, {"Profiles", r.profile},
 		{"Direction", int32(1)}, {"Action", int32(1)}, {"Enabled", true},
 	}
 }
@@ -263,7 +269,12 @@ func (r lanRule) matches(obj *ole.IDispatch) bool {
 		}
 		value := v.Value()
 		v.Clear()
-		if s, ok := prop.value.(string); ok {
+		if prop.name == "RemoteAddresses" {
+			got, ok := value.(string)
+			if !ok || !sameSubnets(got, r.remote) {
+				return false
+			}
+		} else if s, ok := prop.value.(string); ok {
 			got, ok := value.(string)
 			if !ok || !strings.EqualFold(got, s) {
 				return false
@@ -272,10 +283,25 @@ func (r lanRule) matches(obj *ole.IDispatch) bool {
 			return false
 		}
 	}
-	return true
+	return ruleHasInterface(obj, r.adapter)
+}
+
+func sameSubnets(a, b string) bool {
+	normalize := func(value string) []string {
+		list := strings.Split(strings.ToLower(value), ",")
+		for i := range list {
+			list[i] = strings.TrimSpace(list[i])
+		}
+		slices.Sort(list)
+		return list
+	}
+	return slices.Equal(normalize(a), normalize(b))
 }
 
 func rulesReady(rules *ole.IDispatch, wanted []lanRule) bool {
+	if len(wanted) != 3 {
+		return false
+	}
 	for _, r := range wanted {
 		item, err := rules.CallMethod("Item", r.name)
 		if err != nil {
@@ -303,19 +329,93 @@ func (r lanRule) build() (*ole.IDispatch, error) {
 		}
 		value.Clear()
 	}
+	if err := setRuleInterface(obj, r.adapter); err != nil {
+		obj.Release()
+		return nil, fmt.Errorf("无法限定 AirPane 网卡: %w", err)
+	}
 	return obj, nil
 }
 
+// A rule name alone is not proof of ownership. Check every matching entry
+// before writes, including duplicates created outside AirPane.
+func (r lanRule) owns(obj *ole.IDispatch) bool {
+	prop := func(key string) any {
+		v, err := obj.GetProperty(key)
+		if err != nil {
+			return nil
+		}
+		defer v.Clear()
+		return v.Value()
+	}
+	program, _ := prop("ApplicationName").(string)
+	if !filepath.IsAbs(program) || prop("Name") != r.name || prop("Protocol") != r.protocol ||
+		prop("Direction") != int32(1) || prop("Action") != int32(1) {
+		return false
+	}
+	desc, ok := prop("Description").(string)
+	if !ok {
+		return false
+	}
+	if !strings.EqualFold(program, r.program) && !previousAppName.MatchString(filepath.Base(program)) {
+		return false
+	}
+	if token, marked := strings.CutPrefix(desc, ruleDescription); marked {
+		return len(token) == 64 && strings.Trim(token, "0123456789abcdef") == ""
+	}
+	// v1.1 and v1.2 rules did not carry the ownership marker.
+	return desc == "" && prop("Profiles") == int32(3) && prop("RemoteAddresses") == "LocalSubnet"
+}
+
+func checkRuleOwners(rules *ole.IDispatch, wanted []lanRule) error {
+	seen := map[string]bool{}
+	return oleutil.ForEach(rules, func(item *ole.VARIANT) error {
+		defer item.Clear()
+		obj := item.ToIDispatch()
+		if obj == nil {
+			return errors.New("无法核对防火墙规则")
+		}
+		name, err := obj.GetProperty("Name")
+		if err != nil {
+			return err
+		}
+		defer name.Clear()
+		for _, r := range wanted {
+			if !strings.EqualFold(name.ToString(), r.name) {
+				continue
+			}
+			if seen[r.name] || !r.owns(obj) {
+				return fmt.Errorf("%s: %w", r.name, ErrRuleConflict)
+			}
+			seen[r.name] = true
+		}
+		return nil
+	})
+}
+
 func installRules(rules *ole.IDispatch, wanted []lanRule) error {
+	if len(wanted) != 3 {
+		return errors.New("未取得完整的 AirPane 网络范围和监听端口")
+	}
 	if rulesReady(rules, wanted) {
 		return nil
 	}
+	if err := checkRuleOwners(rules, wanted); err != nil {
+		return err
+	}
+	// Check all properties on detached COM objects before writing any rule.
+	var pending []*ole.IDispatch
 	for _, r := range wanted {
 		obj, err := r.build()
 		if err != nil {
 			return err
 		}
 		defer obj.Release()
+		if !r.matches(obj) {
+			return errors.New("无法确认 AirPane 防火墙规则的访问范围")
+		}
+		pending = append(pending, obj)
+	}
+	for _, obj := range pending {
 		// INetFwRules::Add replaces an existing rule with the same identifier.
 		added, err := rules.CallMethod("Add", obj)
 		if err != nil {

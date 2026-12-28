@@ -7,12 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"time"
 
 	"airpane/internal/discovery"
 	"airpane/internal/peer"
-	"airpane/internal/protocol"
 	"golang.org/x/sys/windows"
 )
 
@@ -36,17 +34,13 @@ func listenHost(port int) ([]net.Listener, error) {
 
 func (s *Server) serveHost(listeners []net.Listener) {
 	for _, ln := range listeners {
-		checked := peer.Listen(ln, s.identity.ServerTLS())
+		checked := peer.Listen(networkListener{ln, s}, s.identity.ServerTLS())
 		go func() { _ = s.httpServer.Serve(checked) }()
 	}
 }
 
 func (s *Server) startDiscovery(ctx context.Context, port int) error {
-	err := discovery.StartResponder(ctx, port, func() protocol.DiscoveryPacket {
-		hostname, _ := os.Hostname()
-		ip, mac := s.getLANInfoCached(false)
-		return protocol.DiscoveryPacket{PeerID: s.IdentityID(), Hostname: hostname, IP: ip, MAC: mac, Port: s.activePort(), Version: protocol.Version}
-	})
+	err := discovery.StartResponder(ctx, port, s.discoveryReply)
 	s.mu.Lock()
 	s.discoverOK = err == nil
 	s.mu.Unlock()

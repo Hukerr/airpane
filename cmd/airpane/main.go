@@ -110,8 +110,8 @@ func main() {
 			switch {
 			case errors.Is(err, winapi.ErrNetworkChanged):
 				os.Exit(winapi.NetworkChangedExit)
-			case errors.Is(err, winapi.ErrNetworkPolicy):
-				os.Exit(winapi.NetworkPolicyExit)
+			case errors.Is(err, winapi.ErrRuleConflict):
+				os.Exit(winapi.RuleConflictExit)
 			default:
 				os.Exit(1)
 			}

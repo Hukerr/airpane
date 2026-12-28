@@ -1061,7 +1061,7 @@ function friendlyConnectError(err) {
   if (err && err.name === 'AbortError') {
     return {
       title: '连接超时',
-      desc: '请确认两台电脑在同一局域网，对方已打开 AirPane 并允许专用网络访问。',
+      desc: '请确认两台电脑在同一局域网，并在对方的 AirPane 中点「允许连接」。',
     };
   }
   if (low.includes('failed to fetch') || low.includes('networkerror') || low.includes('load failed')) {
@@ -1574,7 +1574,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
           showConnOverlay(
             'error',
             '视频直连通道超时',
-            '握手成功，但未能建立视频连接。请在对方电脑的设置中放行专用网络 UDP 9479，并检查 Wi-Fi 设备隔离。'
+            '握手成功，但未能建立视频连接。请在对方的 AirPane 中打开「软件设置 → 常规 → 检查网络」，并确认 Wi-Fi 允许设备互访。'
           );
         } else if (!state.manualDisconnect) {
           try { pc.close(); } catch (_) {}
