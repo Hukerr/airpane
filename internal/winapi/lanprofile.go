@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
+	"slices"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -16,30 +19,57 @@ import (
 	"airpane/internal/lan"
 )
 
-// The token describes what the user saw, including the Windows network identity.
-// Changing SSID on the same adapter or changing its category invalidates consent.
+// The same adapter, SSID or subnet can be used by unrelated networks.
+// Consent includes the Windows network and adapter IDs, display values,
+// category and directly connected prefixes, but survives DHCP host renewal.
 type LANProfile struct {
-	Token      string `json:"token"`
-	Name       string `json:"name"`
-	Adapter    string `json:"adapter"`
-	Category   string `json:"category"`
-	readyToken string // Expected identity after an approved public -> private change.
+	Token    string       `json:"token"`
+	Name     string       `json:"name"`
+	Adapter  string       `json:"adapter"`
+	Category string       `json:"category"`
+	Ready    bool         `json:"ready"`
+	Index    int          `json:"-"`
+	Nets     lan.Networks `json:"-"`
+}
+
+type physicalAdapter struct {
+	name  string
+	index int
+	nets  lan.Networks
+}
+
+func subnetList(nets lan.Networks) string {
+	var prefixes []string
+	for _, nic := range nets {
+		n := nic.Network
+		ones, bits := n.Mask.Size()
+		if ones == 0 || !lan.LocalIP(n.IP) || n.IP.IsLoopback() {
+			continue
+		}
+		mask := fmt.Sprint(ones)
+		if bits == 32 {
+			// INetFwRule returns IPv4 masks in dotted-decimal form.
+			mask = net.IP(n.Mask).String()
+		}
+		prefixes = append(prefixes, n.IP.Mask(n.Mask).String()+"/"+mask)
+	}
+	slices.Sort(prefixes)
+	return strings.Join(slices.Compact(prefixes), ",")
 }
 
 var ErrNetworkChanged = errors.New("当前网络已变化，请重新确认网络名称")
 
-func profileFor(id, adapter windows.GUID, name, alias string, category uint32) (LANProfile, bool) {
+func profileFor(id, adapter windows.GUID, name string, nic physicalAdapter, category uint32) (LANProfile, bool) {
 	categories := [...]string{"public", "private", "domain"}
-	if id == (windows.GUID{}) || adapter == (windows.GUID{}) || category >= uint32(len(categories)) {
+	prefixes := subnetList(nic.nets)
+	if id == (windows.GUID{}) || adapter == (windows.GUID{}) || category >= uint32(len(categories)) ||
+		nic.name == "" || nic.index <= 0 || prefixes == "" {
 		return LANProfile{}, false
 	}
-	token := func(category uint32) string {
-		data := fmt.Sprintf("%s/%s/%d/%q/%q", id.String(), adapter.String(), category, name, alias)
-		return fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
-	}
+	data := fmt.Sprintf("lan-v2/%s/%s/%d/%q/%q/%s", id.String(), adapter.String(), category, name, nic.name, prefixes)
 	return LANProfile{
-		Token: token(category), readyToken: token(max(1, category)),
-		Name: name, Adapter: alias, Category: categories[category],
+		Token: fmt.Sprintf("%x", sha256.Sum256([]byte(data))), Name: name, Adapter: nic.name,
+		Category: categories[category], Index: nic.index, Nets: nic.nets,
 	}, true
 }
 
@@ -57,25 +87,25 @@ func withNetworkCOM(fn func() error) error {
 	return fn()
 }
 
-func physicalLANAdapters() (map[windows.GUID]string, error) {
-	eligible := make(map[string]bool)
+func physicalLANAdapters() (map[windows.GUID]physicalAdapter, error) {
+	eligible := make(map[string]lan.Networks)
 	for _, iface := range lan.Snapshot() {
-		eligible[iface.Name] = true
+		eligible[iface.Name] = append(eligible[iface.Name], iface)
 	}
 	var table *windows.MibIfTable2
 	if err := windows.GetIfTable2Ex(windows.MibIfTableNormalWithoutStatistics, &table); err != nil {
 		return nil, err
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
-	adapters := make(map[windows.GUID]string)
+	adapters := make(map[windows.GUID]physicalAdapter)
 	rows := unsafe.Slice(&table.Table[0], table.NumEntries)
 	for i := range rows {
 		row := &rows[i]
 		alias := windows.UTF16ToString(row.Alias[:])
-		if eligible[alias] && row.OperStatus == windows.IfOperStatusUp &&
+		if len(eligible[alias]) > 0 && row.OperStatus == windows.IfOperStatusUp &&
 			(row.Type == windows.IF_TYPE_ETHERNET_CSMACD || row.Type == windows.IF_TYPE_IEEE80211) &&
 			row.InterfaceAndOperStatusFlags&1 != 0 && !lan.Virtual(windows.UTF16ToString(row.Description[:])) {
-			adapters[row.InterfaceGuid] = alias
+			adapters[row.InterfaceGuid] = physicalAdapter{alias, int(row.InterfaceIndex), eligible[alias]}
 		}
 	}
 	return adapters, nil
@@ -97,8 +127,8 @@ type connectionVTable struct {
 }
 type networkVTable struct {
 	ole.IDispatchVtbl
-	getName, setName, description, setDescription, networkID, domainType         uintptr
-	connections, times, internet, connected, connectivity, category, setCategory uintptr
+	getName, setName, description, setDescription, networkID, domainType uintptr
+	connections, times, internet, connected, connectivity, category      uintptr
 }
 
 func networkGet[T any](obj *ole.IUnknown, method uintptr) (result T, err error) {
@@ -109,11 +139,14 @@ func networkGet[T any](obj *ole.IUnknown, method uintptr) (result T, err error) 
 	return result, nil
 }
 
-type profileVisitor func(LANProfile, func() error) error
+// NLM is read-only. Never change an adapter's system-wide network category.
+func currentProfiles() ([]LANProfile, error) {
+	var profiles []LANProfile
+	err := visitProfiles(func(p LANProfile) { profiles = append(profiles, p) })
+	return profiles, err
+}
 
-// Visit only live physical LANs. The setter targets the exact INetwork object,
-// never the next network that happens to use the same interface index.
-func visitProfiles(visit profileVisitor) error {
+func visitProfiles(visit func(LANProfile)) error {
 	adapters, err := physicalLANAdapters()
 	if err != nil || len(adapters) == 0 {
 		return err
@@ -150,10 +183,10 @@ func visitProfiles(visit profileVisitor) error {
 	}
 }
 
-func visitConnection(conn *ole.IUnknown, adapters map[windows.GUID]string, visit profileVisitor) error {
+func visitConnection(conn *ole.IUnknown, adapters map[windows.GUID]physicalAdapter, visit func(LANProfile)) error {
 	cv := (*connectionVTable)(unsafe.Pointer(conn.RawVTable))
 	adapter, err := networkGet[windows.GUID](conn, cv.adapterID)
-	if err != nil || adapters[adapter] == "" {
+	if err != nil || adapters[adapter].name == "" {
 		return nil
 	}
 	connected, err := networkGet[int16](conn, cv.connected)
@@ -180,18 +213,8 @@ func visitConnection(conn *ole.IUnknown, adapters map[windows.GUID]string, visit
 	}
 	defer ole.SysFreeString((*int16)(unsafe.Pointer(name)))
 	profile, ok := profileFor(id, adapter, ole.BstrToString(name), adapters[adapter], category)
-	if !ok {
-		return nil
+	if ok {
+		visit(profile)
 	}
-	return visit(profile, func() error {
-		// NLM_NETWORK_CATEGORY_PUBLIC -> NLM_NETWORK_CATEGORY_PRIVATE only.
-		if current, err := networkGet[uint32](network, nv.category); err != nil || current != 0 {
-			return ErrNetworkChanged
-		}
-		hr, _, _ := syscall.SyscallN(nv.setCategory, uintptr(unsafe.Pointer(network)), 1)
-		if int32(hr) < 0 {
-			return fmt.Errorf("Windows 未允许把此网络设为专用，请检查管理员策略 (%#x)", uint32(hr))
-		}
-		return nil
-	})
+	return nil
 }

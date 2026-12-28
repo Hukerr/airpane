@@ -4,103 +4,144 @@ package winapi
 
 import (
 	"errors"
+	"net"
+	"strings"
 	"testing"
 
+	"github.com/go-ole/go-ole"
 	"golang.org/x/sys/windows"
+
+	"airpane/internal/lan"
 )
 
+func testAdapter(ip string) physicalAdapter {
+	nic := physicalAdapter{name: "Wi-Fi", index: 8}
+	nic.nets = lan.Networks{{Name: nic.name, Network: &net.IPNet{IP: net.ParseIP(ip).To4(), Mask: net.CIDRMask(24, 32)}}}
+	return nic
+}
+
 func TestLANProfileIdentity(t *testing.T) {
-	nic := windows.GUID{Data1: 1}
-	first, second := windows.GUID{Data1: 2}, windows.GUID{Data1: 3}
-	p, ok := profileFor(first, nic, "Home", "Wi-Fi", 0)
+	id, adapter := windows.GUID{Data1: 1}, windows.GUID{Data1: 2}
+	nic := testAdapter("192.168.77.8")
+	p, ok := profileFor(id, adapter, "Home", nic, 0)
 	if !ok || p.Category != "public" || len(p.Token) != 64 {
-		t.Fatalf("invalid profile %+v", p)
+		t.Fatal("invalid profile")
 	}
-	other, _ := profileFor(second, nic, "Home", "Wi-Fi", 0)
-	renamed, _ := profileFor(first, nic, "Cafe", "Wi-Fi", 0)
-	changed, _ := profileFor(first, nic, "Home", "Wi-Fi", 1)
-	for _, different := range []LANProfile{other, renamed, changed} {
-		if p.Token == different.Token {
+	other, _ := profileFor(windows.GUID{Data1: 3}, adapter, "Home", nic, 0)
+	renamed, _ := profileFor(id, adapter, "Cafe", nic, 0)
+	changed, _ := profileFor(id, adapter, "Home", nic, 1)
+	moved, _ := profileFor(id, windows.GUID{Data1: 4}, "Home", nic, 0)
+	subnet, _ := profileFor(id, adapter, "Home", testAdapter("192.168.78.8"), 0)
+	for _, alt := range []LANProfile{other, renamed, changed, moved, subnet} {
+		if p.Token == alt.Token {
 			t.Fatal("stale network consent was reused")
 		}
 	}
-	access := LANAccess{FirewallReady: true, Networks: []LANProfile{other, p}}
-	if access.readyFor(p) {
-		t.Fatal("public network reported as ready")
+	dhcp, _ := profileFor(id, adapter, "Home", testAdapter("192.168.77.9"), 0)
+	if dhcp.Token != p.Token {
+		t.Fatal("lease renewal invalidated consent on the same network")
 	}
-	otherPrivate, _ := profileFor(second, nic, "Home", "Wi-Fi", 1)
-	access.Networks = []LANProfile{otherPrivate}
-	if access.readyFor(p) {
-		t.Fatal("different network reported as ready")
+	if _, ok := profileFor(id, adapter, "Home", nic, 3); ok {
+		t.Fatal("unknown category")
 	}
-	access.Networks = []LANProfile{changed}
-	if !access.readyFor(p) || !access.readyFor(changed) {
-		t.Fatal("selected network was not recognized")
+	if _, ok := profileFor(id, adapter, "Home", physicalAdapter{}, 0); ok {
+		t.Fatal("accepted missing subnet")
 	}
-	access.FirewallReady = false
-	if access.readyFor(p) {
-		t.Fatal("network ready without firewall rules")
-	}
-	if _, ok := profileFor(first, nic, "Home", "Wi-Fi", 3); ok {
-		t.Fatal("unknown network category")
+	if _, err := ApprovedLAN(""); !errors.Is(err, ErrNetworkChanged) {
+		t.Fatal("empty approval")
 	}
 }
 
 func TestReadLANProfiles(t *testing.T) {
-	// Smoke test for native COM layouts. Never change the machine running the test.
-	var n int
-	err := withNetworkCOM(func() error {
-		return visitProfiles(func(p LANProfile, _ func() error) error {
-			n++
-			t.Logf("physical LAN %d, category=%s", n, p.Category)
-			return nil
-		})
-	})
-	if err != nil {
-		t.Fatalf("read Windows LAN profiles: %v", err)
-	}
-	t.Logf("connected physical LANs: %d", n)
-	access, err := (LANPorts{9477, 9478, 9479}).Inspect()
+	// Only reads NLM and firewall policy. Works offline and on CI VMs.
+	ports := LANPorts{TCP: 9477, Discovery: 9478, Media: 9479}
+	access, err := ports.Inspect()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("found %d networks, current executable configured: %v", len(access.Networks), access.FirewallReady)
+	t.Logf("found %d physical networks", len(access.Networks))
+	for _, p := range access.Networks {
+		live, err := ApprovedLAN(p.Token)
+		if err != nil || live.Index != p.Index || len(live.Nets) == 0 {
+			t.Fatalf("NLM lookup failed: %v", err)
+		}
+		if p.Ready {
+			t.Error("recognized a rule for an unrelated executable")
+		}
+	}
+	if len(access.Networks) > 0 {
+		err := withNetworkCOM(func() error {
+			return ports.withFirewall(func(rules *ole.IDispatch, exe string) error {
+				return checkRuleOwners(rules, ports.rules(exe, access.Networks[0]))
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestLANFirewallRuleProperties(t *testing.T) {
-	// Only create detached COM rule objects. No rule is added to the system.
+	// HNetCfg.FWRule only. No policy Add or Remove calls.
 	err := withNetworkCOM(func() error {
-		for _, media := range []int{9479, 0} {
-			specs := (LANPorts{9477, 9478, media}).rules(`C:\Test\AirPane.exe`)
-			for _, r := range specs {
+		nic := testAdapter("192.168.77.8")
+		// Windows validates interface aliases, use a real alias even on CI.
+		interfaces, err := net.Interfaces()
+		if err != nil {
+			return err
+		}
+		if len(interfaces) == 0 {
+			t.Fatal("missing loopback adapter")
+		}
+		nic.name = interfaces[0].Name
+		for _, i := range interfaces {
+			if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 {
+				nic.name = i.Name
+				break
+			}
+		}
+		nic.nets = append(nic.nets, lan.Interface{Network: &net.IPNet{IP: net.ParseIP("fd42:acab::4"), Mask: net.CIDRMask(64, 128)}})
+		ports := LANPorts{TCP: 9477, Discovery: 9478, Media: 9479}
+		const exe = "C:\\Test\\AirPane.exe"
+		for category, mask := range []int32{4, 2, 1} {
+			p, _ := profileFor(windows.GUID{Data1: 1}, windows.GUID{Data1: 2}, "Home", nic, uint32(category))
+			specs := ports.rules(exe, p)
+			if len(specs) != 3 {
+				t.Fatal("missing rule")
+			}
+			for i, r := range specs {
+				if r.profile != mask || r.adapter != nic.name || r.token != p.Token || r.program != exe ||
+					r.remote != "192.168.77.0/255.255.255.0,fd42:acab::/64" || r.port != []string{"9477", "9478", "9479"}[i] ||
+					r.protocol != []int32{6, 17, 17}[i] {
+					t.Fatalf("incorrect rule scope for %s", r.name)
+				}
 				obj, err := r.build()
 				if err != nil {
 					return err
 				}
 				defer obj.Release()
-				if !r.matches(obj) {
-					t.Errorf("rule not recognized: %+v", r)
+				if !r.matches(obj) || !r.owns(obj) {
+					t.Fatalf("Windows did not retain %s's exact scope", r.name)
 				}
-				other := r
-				other.program = `C:\Other\AirPane.exe`
-				if other.matches(obj) {
-					t.Fatal("accepted rule for a different executable")
-				}
-				for _, prop := range []struct {
-					key      string
-					expected any
-				}{
-					{"Profiles", int32(3)}, {"RemoteAddresses", "LocalSubnet"}, {"Enabled", true}, {"Action", int32(1)}, {"Direction", int32(1)},
+				for _, change := range []func(*lanRule){
+					func(r *lanRule) { r.program = "C:\\Other\\AirPane.exe" },
+					func(r *lanRule) { r.adapter += " 2" },
+					func(r *lanRule) { r.profile = 7 },
+					func(r *lanRule) { r.token = "other network" },
+					func(r *lanRule) { r.remote = "LocalSubnet" },
+					func(r *lanRule) { r.port = "*" },
 				} {
-					got, err := obj.GetProperty(prop.key)
-					if err != nil {
-						return err
+					other := r
+					change(&other)
+					if other.matches(obj) {
+						t.Fatal("accepted rule with changed scope")
 					}
-					if got.Value() != prop.expected {
-						t.Errorf("%s got %v, want %v", prop.key, got.Value(), prop.expected)
-					}
-					got.Clear()
 				}
+			}
+			unbound := ports
+			unbound.Media = 0
+			if len(unbound.rules(exe, p)) != 0 {
+				t.Fatal("wildcard UDP allowed")
 			}
 		}
 		return nil
@@ -110,55 +151,101 @@ func TestLANFirewallRuleProperties(t *testing.T) {
 	}
 }
 
+func TestLANFirewallRuleOwnership(t *testing.T) {
+	// Simulate a legacy allow rule and a third-party name collision without
+	// ever attaching the objects to the machine's firewall policy.
+	err := withNetworkCOM(func() error {
+		rule := lanRule{name: "AirPane Host TCP", program: `C:\Apps\AirPane.exe`, protocol: 6}
+		obj, err := createDispatch("HNetCfg.FWRule")
+		if err != nil {
+			return err
+		}
+		defer obj.Release()
+		put := func(key string, value any) {
+			result, err := obj.PutProperty(key, value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result.Clear()
+		}
+		put("Name", rule.name)
+		put("ApplicationName", `C:\Apps\Other.exe`)
+		put("Protocol", rule.protocol)
+		put("Direction", int32(1))
+		put("Action", int32(1))
+		put("Profiles", int32(3))
+		put("RemoteAddresses", "LocalSubnet")
+		if rule.owns(obj) {
+			t.Fatal("would replace a third-party firewall entry")
+		}
+		put("Description", ruleDescription+strings.Repeat("a", 64))
+		if rule.owns(obj) {
+			t.Fatal("an AirPane marker cannot transfer ownership of a third-party rule")
+		}
+		put("Description", "")
+		put("ApplicationName", `C:\Old\AirPane-viewer.exe`)
+		if rule.owns(obj) {
+			t.Fatal("accepted a lookalike application")
+		}
+		for _, name := range []string{"AirPane.exe", "AirPane (1).exe", "AirPane-v1.2.1-beta.2.exe"} {
+			put("ApplicationName", `C:\Old\`+name)
+			if !rule.owns(obj) {
+				t.Fatalf("failed to recognize legacy rule for %s", name)
+			}
+		}
+		put("Description", ruleDescription+strings.Repeat("x", 64))
+		if rule.owns(obj) {
+			t.Fatal("recognized malformed rule marker")
+		}
+		put("Description", "")
+		put("Action", int32(0))
+		if rule.owns(obj) {
+			t.Fatal("would overwrite an administrator block rule")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConfigureLAN(t *testing.T) {
-	failed := errors.New("permission denied")
+	failed := errors.New("policy denied")
 	for _, tc := range []struct {
-		name, category, selected               string
-		switched, firewallFailed, policyFailed bool
-		wantFirewall, wantPrivate              int
-		wantErr                                error
+		name, category, selected string
+		switched, firewallFailed bool
+		writes                   int
+		wantErr                  error
 	}{
-		{"consent", "public", "A", false, false, false, 1, 1, nil},
-		{"private", "private", "A", false, false, false, 1, 0, nil},
-		{"domain", "domain", "A", false, false, false, 1, 0, nil},
-		{"empty", "public", "", false, false, false, 0, 0, ErrNetworkChanged},
-		{"changed during UAC", "public", "X", false, false, false, 0, 0, ErrNetworkChanged},
-		{"changed after firewall", "public", "A", true, false, false, 1, 0, ErrNetworkChanged},
-		{"firewall failure", "public", "A", false, true, false, 1, 0, failed},
-		{"group policy", "public", "A", false, false, true, 1, 1, ErrNetworkPolicy},
+		{"public", "public", "A", false, false, 1, nil},
+		{"private", "private", "A", false, false, 1, nil},
+		{"domain", "domain", "A", false, false, 1, nil},
+		{"no confirmation", "public", "", false, false, 0, ErrNetworkChanged},
+		{"changed during UAC", "public", "X", false, false, 0, ErrNetworkChanged},
+		{"changed during firewall setup", "public", "A", true, false, 1, ErrNetworkChanged},
+		{"firewall failure", "public", "A", false, true, 1, failed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var firewall, changes int
-			enumerate := func(visit profileVisitor) error {
-				if err := visit(LANProfile{Token: "B", Category: "public"}, func() error {
-					t.Fatal("touched an unselected network")
-					return nil
-				}); err != nil {
-					return err
+			writes := 0
+			read := func() ([]LANProfile, error) {
+				profiles := []LANProfile{{Token: "B", Category: "private"}}
+				if !tc.switched || writes == 0 {
+					profiles = append(profiles, LANProfile{Token: "A", Category: tc.category})
 				}
-				if tc.switched && firewall > 0 {
-					return nil
-				}
-				return visit(LANProfile{Token: "A", Category: tc.category}, func() error {
-					if firewall == 0 {
-						t.Fatal("changed profile before firewall was ready")
-					}
-					changes++
-					if tc.policyFailed {
-						return failed
-					}
-					return nil
-				})
+				return profiles, nil
 			}
-			err := configureLAN(tc.selected, enumerate, func() error {
-				firewall++
+			err := configureLAN(tc.selected, read, func(p LANProfile) error {
+				writes++
+				if p.Token != "A" || p.Category != tc.category {
+					t.Fatal("wrong network or changed category")
+				}
 				if tc.firewallFailed {
 					return failed
 				}
 				return nil
 			})
-			if !errors.Is(err, tc.wantErr) || changes != tc.wantPrivate || firewall != tc.wantFirewall {
-				t.Fatalf("err=%v changes=%d firewall=%d", err, changes, firewall)
+			if !errors.Is(err, tc.wantErr) || writes != tc.writes {
+				t.Fatalf("got %v, %d firewall writes", err, writes)
 			}
 		})
 	}
