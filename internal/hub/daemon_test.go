@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"airpane/internal/discovery"
 	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
@@ -127,7 +126,7 @@ func TestProbeHostAndAutoEnrichDeviceStore(t *testing.T) {
 func TestLaunchSessionDeduplicatesActiveWindow(t *testing.T) {
 	// Register a synthetic live entry using current test process PID (which is guaranteed alive)
 	// and verify launchSession reuses it instead of spawning a second control window!
-	addr := "192.168.31.13:9477"
+	addr := "127.0.0.1:9477"
 	key := sessionWindowKey(addr, false, 1)
 	ctrl := &daemonController{
 		devices: &DeviceStore{
@@ -149,7 +148,7 @@ func TestLaunchSessionDeduplicatesActiveWindow(t *testing.T) {
 	}
 
 	sess, reused, err := ctrl.launchSession(launchSessionReq{
-		Addr:      "http://192.168.31.13",
+		Addr:      "http://127.0.0.1",
 		PIN:       "123456",
 		DisplayID: 1,
 	})
@@ -206,7 +205,7 @@ func TestSessionProgressAndReconnection(t *testing.T) {
 	device := SavedDevice{
 		Addr: lan, Hostname: "studio", PIN: "123456", MAC: "11:22:33:44:55:66",
 		Endpoints: []protocol.NetworkEndpoint{
-			{Addr: lan, Kind: "lan"}, {Addr: other, Kind: "lan"}, {Addr: remote, Kind: "vpn"},
+			{Addr: lan, Kind: "lan"}, {Addr: other, Kind: "lan"}, {Addr: remote, Kind: "lan"},
 		},
 	}
 	body, err := json.Marshal(device)
@@ -250,7 +249,6 @@ func TestRediscoveryRetainsFallbackAndSkipsOtherDevices(t *testing.T) {
 		{Hostname: "studio", IP: "192.168.1.15", Port: 8080, MAC: saved.MAC},
 		{Hostname: "studio", IP: "192.168.1.16", MAC: "11:22:33:44:55:77"},
 		{Hostname: "studio", IP: "192.168.1.7", MAC: saved.MAC},
-	}, []discovery.MeshPeer{
 		{Hostname: "studio", IP: "10.126.126.9"},
 		{Hostname: "different", IP: "10.126.126.10"},
 	})
@@ -379,8 +377,44 @@ func TestDaemonMalformedAddrNoPINAndTokenAuth(t *testing.T) {
 	}
 }
 
-func TestVerifyDiscoveredHostNATIsolationAndFallback(t *testing.T) {
-	// Start a live AirPane mock host on loopback to test routed cross-subnet fallback
+func TestNetworkAccessRequiresConsent(t *testing.T) {
+	// Leave srv unset. Rejections must precede even reading the host ports.
+	d := &daemonController{hubToken: "local-hub"}
+	mux := http.NewServeMux()
+	d.registerAPI(mux)
+	handler := d.wrapIPC(mux)
+	tok := strings.Repeat("c", 64)
+	valid := `{"confirm":true,"token":"` + tok + `"}`
+	for _, tc := range []struct {
+		method, secret, body string
+		want                 int
+	}{
+		{"POST", "", valid, http.StatusForbidden},
+		{"GET", "local-hub", valid, http.StatusMethodNotAllowed},
+		{"POST", "local-hub", "{}", http.StatusBadRequest},
+		{"POST", "local-hub", `{"token":"` + tok + `"}`, http.StatusBadRequest},
+		{"POST", "local-hub", `{"confirm":true}`, http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(tc.method, "/api/hub/host/firewall", strings.NewReader(tc.body))
+		req.Header.Set("X-AirPane-Hub-Token", tc.secret)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s returned HTTP %d, want %d", tc.method, tc.body, rec.Code, tc.want)
+		}
+	}
+	d.networkMu.Lock()
+	defer d.networkMu.Unlock()
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/host/firewall", strings.NewReader(valid))
+	req.Header.Set("X-AirPane-Hub-Token", "local-hub")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "请勿重复操作") {
+		t.Fatalf("duplicate approval not blocked: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestVerifyDiscoveryRequiresLiveSource(t *testing.T) {
 	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/ping":
@@ -421,61 +455,21 @@ func TestVerifyDiscoveredHostNATIsolationAndFallback(t *testing.T) {
 		filesProcs: make(map[string]*filesWindowEntry),
 	}
 
-	// 1. NAT-isolated host: router WAN IP (127.0.0.1) refuses connection, host real IP (127.0.0.2) also refuses on deadPort
-	savedCorrupted := &SavedDevice{
-		ID:       "addr:127.0.0.2:" + deadPortStr,
-		Hostname: "DESKTOP-EMF4EP8",
-		Addr:     "127.0.0.1:" + deadPortStr, // previously clobbered with router WAN IP
+	_, bad, addr := ctrl.verifyDiscoveredHost(context.Background(), protocol.DiscoveryPacket{IP: "127.0.0.1", Port: deadPort}, nil)
+	if bad.Online || addr != "" {
+		t.Fatalf("persisted unverified address %q: %+v", addr, bad)
 	}
-	pkt := protocol.DiscoveryPacket{
-		Hostname:   "DESKTOP-EMF4EP8",
-		IP:         "127.0.0.1",
-		ReportedIP: "127.0.0.2",
-		Port:       deadPort,
-		Version:    protocol.Version,
-	}
-	resolved, res, saveAddr := ctrl.verifyDiscoveredHost(context.Background(), pkt, savedCorrupted)
-	if res.Online {
-		t.Fatalf("NAT-isolated host must NOT report Online=true: %+v", res)
-	}
-	if res.ErrorCode != "nat_isolated" || res.ReportedIP != "127.0.0.2" || res.NATGatewayIP != "127.0.0.1" {
-		t.Fatalf("expected nat_isolated probe metadata, got %+v", res)
-	}
-	if !strings.Contains(res.ErrorHint, "副路由器") || !strings.Contains(res.ErrorHint, "跨网组网") || !strings.Contains(res.ErrorHint, "127.0.0.2") || !strings.Contains(res.ErrorHint, "127.0.0.1") {
-		t.Fatalf("expected actionable NAT hint with both IPs, got %q", res.ErrorHint)
-	}
-	if resolved.IP != "127.0.0.2" {
-		t.Fatalf("expected resolved.IP to restore real host IP 127.0.0.2, got %q", resolved.IP)
-	}
-	if saveAddr != "127.0.0.2:"+deadPortStr {
-		t.Fatalf("expected saveAddr to self-heal corrupted router IP, got %q", saveAddr)
-	}
-
-	// Follow-up direct probeHost on the healed IP must retain nat_isolated diagnosis via natHints
-	follow := ctrl.probeHost(context.Background(), saveAddr, "", true)
-	if follow.Online || follow.ErrorCode != "nat_isolated" {
-		t.Fatalf("expected follow-up probeHost to preserve nat_isolated hint, got %+v", follow)
-	}
-
-	// 2. Routed cross-subnet fallback: UDP source IP (127.0.0.2) fails, ReportedIP (127.0.0.1) succeeds on livePort
 	liveHostPort := strings.TrimPrefix(liveSrv.URL, "http://")
 	_, livePortStr, _ := strings.Cut(liveHostPort, ":")
 	livePort, _ := strconv.Atoi(livePortStr)
-	routedPkt := protocol.DiscoveryPacket{
-		Hostname:   "HOST-VLAN",
-		IP:         "127.0.0.2",
-		ReportedIP: "127.0.0.1",
-		Port:       livePort,
-		Version:    protocol.Version,
-	}
-	resolved2, res2, saveAddr2 := ctrl.verifyDiscoveredHost(context.Background(), routedPkt, nil)
-	if !res2.Online || resolved2.IP != "127.0.0.1" || saveAddr2 != liveHostPort {
-		t.Fatalf("expected fallback to reachable ReportedIP, got resolved=%+v res=%+v saveAddr=%q", resolved2, res2, saveAddr2)
+	_, good, addr := ctrl.verifyDiscoveredHost(context.Background(), protocol.DiscoveryPacket{IP: "127.0.0.1", Port: livePort}, nil)
+	if !good.Online || addr != liveHostPort {
+		t.Fatalf("missing live source %q: %+v", addr, good)
 	}
 }
 
 func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
-	liveMeshSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	alternateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/ping":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -495,8 +489,8 @@ func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer liveMeshSrv.Close()
-	liveMeshAddr := strings.TrimPrefix(liveMeshSrv.URL, "http://")
+	defer alternateSrv.Close()
+	alternateAddr := strings.TrimPrefix(alternateSrv.URL, "http://")
 
 	liveLANSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -526,7 +520,7 @@ func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
 	deadSrv.Close()
 
 	blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "被控端已开启「仅限局域网与虚拟组网接入」，已拒绝公网直连", http.StatusForbidden)
+		http.Error(w, "仅限局域网连接", http.StatusForbidden)
 	}))
 	defer blockedSrv.Close()
 	blockedAddr := strings.TrimPrefix(blockedSrv.URL, "http://")
@@ -542,7 +536,7 @@ func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
 		Addr:     deadLANAddr,
 		Endpoints: []protocol.NetworkEndpoint{
 			{Kind: "lan", Label: "局域网", Addr: deadLANAddr, Priority: 10},
-			{Kind: "tailscale", Label: "Tailscale", Addr: liveMeshAddr, Encrypted: true, Priority: 20},
+			{Kind: "lan", Label: "局域网", Addr: alternateAddr},
 		},
 	})
 
@@ -555,31 +549,23 @@ func TestProbeSavedDeviceMultiRouteFailover(t *testing.T) {
 		filesProcs: make(map[string]*filesWindowEntry),
 	}
 
-	// 1. Primary LAN dead -> automatically fails over to working Tailscale endpoint while preserving LAN endpoint
+	// An unreachable saved address must not delay a valid alternative.
 	res := ctrl.probeSavedDevice(context.Background(), saved, true)
-	if !res.Online || res.ActiveAddr != liveMeshAddr || res.NetworkKind != "tailscale" || res.NetworkLabel != "Tailscale" {
-		t.Fatalf("expected Tailscale failover success, got %+v", res)
+	if !res.Online || res.ActiveAddr != alternateAddr || res.NetworkKind != "lan" {
+		t.Fatalf("expected LAN failover, got %+v", res)
 	}
 	list := store.List()
 	if len(list) != 1 || len(list[0].Endpoints) < 2 {
-		t.Fatalf("expected both LAN and Tailscale endpoints preserved after failover, got %+v", list)
+		t.Fatalf("both LAN addresses should survive failover, got %+v", list)
 	}
 
-	// 2. When BOTH LAN and Tailscale are reachable, LAN MUST win priority over Tailscale!
-	bothDev := SavedDevice{
-		ID:       saved.ID,
-		Hostname: "REMOTE-DESKTOP",
-		Addr:     liveMeshAddr,
-		Endpoints: []protocol.NetworkEndpoint{
-			{Kind: "lan", Label: "局域网", Addr: liveLANAddr, Priority: 10},
-			{Kind: "tailscale", Label: "Tailscale", Addr: liveMeshAddr, Encrypted: true, Priority: 20},
-		},
+	// Discard old virtual addresses even when still reachable.
+	candidates := mergeDeviceEndpoints(nil, []protocol.NetworkEndpoint{
+		{Addr: liveLANAddr, Kind: "lan"}, {Addr: alternateAddr, Kind: "tailscale"},
+	}, liveLANAddr)
+	if len(candidates) != 1 || candidates[0].Addr != liveLANAddr {
+		t.Fatalf("unexpected routes %v", candidates)
 	}
-	resBoth := ctrl.probeSavedDevice(context.Background(), bothDev, false)
-	if !resBoth.Online || resBoth.ActiveAddr != liveLANAddr || resBoth.NetworkKind != "lan" {
-		t.Fatalf("expected LAN route to win when both LAN and Tailscale are online, got %+v", resBoth)
-	}
-
 	// 3. HTTP 403 policy rejection must surface cleanly as policy_blocked with host message
 	resBlk := ctrl.probeHost(context.Background(), blockedAddr, "", false)
 	if resBlk.Online || resBlk.ErrorCode != "policy_blocked" || !strings.Contains(resBlk.ErrorHint, "仅限局域网") {
@@ -591,32 +577,30 @@ func TestMergeDeviceEndpointsPrunesStaleDHCP(t *testing.T) {
 	existing := []protocol.NetworkEndpoint{
 		{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.13", Addr: "192.168.31.13:9477", Priority: 5},
 		{Kind: "lan", Label: "局域网", Interface: "WLAN", IP: "192.168.31.88", Addr: "192.168.31.88:9477", Priority: 10},
-		{Kind: "ipv6", Label: "IPv6", Interface: "以太网", IP: "240e::1", Addr: "[240e::1]:9477", Priority: 60},
-		{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", IP: "10.126.126.1", Addr: "10.126.126.1:9477", Encrypted: true, Priority: 24},
-		{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", IP: "fd00::1", Addr: "[fd00::1]:9477", Encrypted: true, Priority: 24},
+		{Kind: "ipv6", Addr: "[2001:db8::1]:9477"},
+		{Kind: "vpn", Addr: "10.126.126.1:9477"},
 	}
 	incoming := []protocol.NetworkEndpoint{
 		{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.99", Addr: "192.168.31.99:9477", Priority: 5},
-		{Kind: "easytier", Label: "EasyTier", Interface: "", IP: "10.126.126.2", Addr: "10.126.126.2:9477", Encrypted: true, Priority: 24},
 	}
-	merged := mergeDeviceEndpoints(existing, incoming, "10.126.126.1:9477")
+	merged := mergeDeviceEndpoints(existing, incoming, "192.168.31.13:9477")
 	has := make(map[string]bool, len(merged))
 	for _, ep := range merged {
 		has[ep.Addr] = true
 	}
-	if has["10.126.126.1:9477"] {
-		t.Fatalf("stale EasyTier IPv4 must be pruned and not re-added via primaryAddr: %+v", merged)
+	if len(merged) != 2 {
+		t.Fatalf("retained a non-LAN route: %v", merged)
 	}
 	if has["192.168.31.13:9477"] {
 		t.Fatalf("stale Ethernet IPv4 must be replaced by fresh address on same interface: %+v", merged)
 	}
-	for _, want := range []string{"192.168.31.99:9477", "192.168.31.88:9477", "[240e::1]:9477", "10.126.126.2:9477", "[fd00::1]:9477"} {
+	for _, want := range []string{"192.168.31.99:9477", "192.168.31.88:9477"} {
 		if !has[want] {
 			t.Fatalf("expected %s to remain after merge, got %+v", want, merged)
 		}
 	}
 
-	// Upsert without explicit in.Addr must advance cur.Addr when the old EasyTier DHCP IP is pruned,
+	// Updating DHCP data without an explicit primary address must advance cur.Addr
 	// and must NEVER merge two distinct machines that happen to share a recycled DHCP IP.
 	store := &DeviceStore{
 		path:    filepath.Join(t.TempDir(), "devices.json"),
@@ -628,17 +612,20 @@ func TestMergeDeviceEndpointsPrunesStaleDHCP(t *testing.T) {
 		Addr:     "10.126.126.1:9477",
 		Endpoints: []protocol.NetworkEndpoint{
 			{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.13", Addr: "192.168.31.13:9477", Priority: 5},
-			{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", IP: "10.126.126.1", Addr: "10.126.126.1:9477", Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Interface: "Ethernet 2", IP: "10.126.126.1", Addr: "10.126.126.1:9477"},
 		},
 	})
 	updatedA := store.Upsert(SavedDevice{
 		ID: devA.ID,
 		Endpoints: []protocol.NetworkEndpoint{
-			{Kind: "easytier", Label: "EasyTier", IP: "10.126.126.2", Addr: "10.126.126.2:9477", Encrypted: true, Priority: 24},
+			// Both adapters renewed at once. The first IPv4 address belongs to another NIC.
+			{Kind: "lan", Interface: "以太网", Addr: "192.168.31.99:9477"},
+			{Kind: "lan", Interface: "Ethernet 2", Addr: "[fd12::2]:9477"},
+			{Kind: "lan", Interface: "Ethernet 2", Addr: "10.126.126.2:9477"},
 		},
 	})
 	if updatedA.Addr != "10.126.126.2:9477" {
-		t.Fatalf("expected cur.Addr to follow replacement EasyTier endpoint, got %q", updatedA.Addr)
+		t.Fatalf("expected replacement LAN address, got %q", updatedA.Addr)
 	}
 	store.Upsert(SavedDevice{
 		Hostname: "LAPTOP-OTHER",
@@ -704,7 +691,7 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 				Displays: []protocol.DisplayInfo{{ID: 1, Width: 1920, Height: 1080}},
 				Endpoints: []protocol.NetworkEndpoint{
 					{Kind: "lan", Label: "局域网", Interface: "以太网", IP: "192.168.31.13", Addr: "192.168.31.13:9477", Priority: 5},
-					{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", Addr: remoteAddr, Encrypted: true, Priority: 24},
+					{Kind: "lan", Label: "局域网", Interface: "Ethernet 2", Addr: remoteAddr},
 				},
 			})
 		default:
@@ -755,8 +742,8 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 		Addr:     selfAddr,
 		Endpoints: []protocol.NetworkEndpoint{
 			{Kind: "lan", Label: "局域网", Interface: "以太网", Addr: deadLANAddr, Priority: 5},
-			{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", Addr: selfAddr, Encrypted: true, Priority: 24},
-			{Kind: "easytier", Label: "EasyTier", Interface: "easytier-ap", Addr: remoteAddr, Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Interface: "Ethernet 2", Addr: selfAddr},
+			{Kind: "lan", Label: "局域网", Interface: "Ethernet 2", Addr: remoteAddr},
 		},
 	})
 	ctrl := &daemonController{
@@ -796,7 +783,7 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 		PIN:      remotePIN,
 		Addr:     selfAddr,
 		Endpoints: []protocol.NetworkEndpoint{
-			{Kind: "easytier", Label: "EasyTier", Addr: selfAddr, Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Addr: selfAddr},
 		},
 	}
 	resSelfOnly := ctrl.probeSavedDevice(context.Background(), onlySelf, true)
@@ -816,8 +803,8 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 		PIN:      remotePIN,
 		Addr:     otherAddr,
 		Endpoints: []protocol.NetworkEndpoint{
-			{Kind: "easytier", Label: "EasyTier", Addr: otherAddr, Encrypted: true, Priority: 24},
-			{Kind: "easytier", Label: "EasyTier", Addr: remoteAddr, Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Addr: otherAddr},
+			{Kind: "lan", Label: "局域网", Addr: remoteAddr},
 		},
 	})
 	ctrl3 := &daemonController{
@@ -846,7 +833,7 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 		Addr:     otherAddr,
 		Endpoints: []protocol.NetworkEndpoint{
 			{Kind: "lan", Label: "局域网", Addr: deadLANAddr, Priority: 5},
-			{Kind: "easytier", Label: "EasyTier", Addr: otherAddr, Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Addr: otherAddr},
 		},
 	}
 	resMis := ctrl3.probeSavedDevice(context.Background(), offlineSaved, true)
@@ -884,8 +871,8 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 		MAC:      "99:88:77:66:55:44",
 		Addr:     clonedAddr,
 		Endpoints: []protocol.NetworkEndpoint{
-			{Kind: "easytier", Label: "EasyTier", Addr: selfAddr, Encrypted: true, Priority: 24},
-			{Kind: "easytier", Label: "EasyTier", Addr: clonedAddr, Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Addr: selfAddr},
+			{Kind: "lan", Label: "局域网", Addr: clonedAddr},
 		},
 	}
 	resCloned := ctrl.probeSavedDevice(context.Background(), clonedSaved, false)
@@ -918,8 +905,8 @@ func TestProbeSavedDeviceDHCPSwapAndIdentity(t *testing.T) {
 		PIN:      remotePIN,
 		Addr:     unauthSameAddr,
 		Endpoints: []protocol.NetworkEndpoint{
-			{Kind: "easytier", Label: "EasyTier", Addr: unauthSameAddr, Encrypted: true, Priority: 24},
-			{Kind: "easytier", Label: "EasyTier", Addr: remoteAddr, Encrypted: true, Priority: 24},
+			{Kind: "lan", Label: "局域网", Addr: unauthSameAddr},
+			{Kind: "lan", Label: "局域网", Addr: remoteAddr},
 		},
 	}
 	resAuthPref := ctrl3.probeSavedDevice(context.Background(), authPrefSaved, true)

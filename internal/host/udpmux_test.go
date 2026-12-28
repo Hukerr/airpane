@@ -57,7 +57,7 @@ func TestDynamicDualStackUDPMuxHotAddAndFilter(t *testing.T) {
 			Addrs: []net.IP{
 				net.ParseIP("192.168.31.13"),
 				net.ParseIP("169.254.1.2"),
-				net.ParseIP("240e:3b4:1234::5"),
+				net.ParseIP("fd42:1::15"), net.ParseIP("2001:db8::8"), net.ParseIP("203.0.113.4"),
 				net.ParseIP("fe80::1"),
 				net.ParseIP("::192.0.2.1"),
 				net.ParseIP("fec0::1"),
@@ -110,7 +110,7 @@ func TestDynamicDualStackUDPMuxHotAddAndFilter(t *testing.T) {
 	}
 
 	initial := toSet(dm.GetListenAddresses())
-	for _, want := range []string{"192.168.31.13:9479", "[240e:3b4:1234::5]:9479", "127.0.0.1:9479", "[::1]:9479"} {
+	for _, want := range []string{"192.168.31.13:9479", "169.254.1.2:9479", "[fd42:1::15]:9479", "127.0.0.1:9479", "[::1]:9479"} {
 		if !initial[want] {
 			t.Fatalf("missing expected initial listen addr %s; got %v", want, initial)
 		}
@@ -118,7 +118,7 @@ func TestDynamicDualStackUDPMuxHotAddAndFilter(t *testing.T) {
 	for _, forbid := range []string{
 		"172.18.0.1:9479",
 		"192.168.32.1:9479",
-		"169.254.1.2:9479",
+		"203.0.113.4:9479", "[2001:db8::8]:9479",
 		"192.168.99.9:9479",
 		"[fe80::1]:9479",
 		"[::192.0.2.1]:9479",
@@ -129,10 +129,10 @@ func TestDynamicDualStackUDPMuxHotAddAndFilter(t *testing.T) {
 		}
 	}
 
-	// Simulate starting built-in EasyTier AFTER host startup
+	// Simulate plugging in a second physical LAN adapter.
 	mu.Lock()
 	ifaces = append(ifaces, ifaceSnapshot{
-		Name:  "easytier-ap",
+		Name:  "Ethernet 2",
 		Flags: net.FlagUp,
 		Addrs: []net.IP{net.ParseIP("10.126.126.1")},
 	})
@@ -140,7 +140,7 @@ func TestDynamicDualStackUDPMuxHotAddAndFilter(t *testing.T) {
 
 	after := toSet(dm.GetListenAddresses())
 	if !after["10.126.126.1:9479"] {
-		t.Fatalf("hot-added easytier-ap IP missing from GetListenAddresses: %v", after)
+		t.Fatalf("new Ethernet address missing from GetListenAddresses: %v", after)
 	}
 
 	// Verify strict family dispatch (IPv4 -> mux4, IPv6 -> mux6) including hot-added IPv4
@@ -149,7 +149,7 @@ func TestDynamicDualStackUDPMuxHotAddAndFilter(t *testing.T) {
 			t.Fatalf("GetConn(%s) failed: %v", ip4, err)
 		}
 	}
-	for _, ip6 := range []string{"240e:3b4:1234::5", "::1"} {
+	for _, ip6 := range []string{"fd42:1::15", "::1"} {
 		if _, err := dm.GetConn("ufrag1", &net.UDPAddr{IP: net.ParseIP(ip6), Port: 9479}); err != nil {
 			t.Fatalf("GetConn(%s) failed: %v", ip6, err)
 		}
@@ -357,7 +357,7 @@ func TestDynamicDualStackUDPMuxRealWebRTC(t *testing.T) {
 					if isVirt && present {
 						t.Errorf("virtual adapter %q IP %s leaked into SDP answer", ifc.Name, ip4.String())
 					}
-					if !isVirt && !present {
+					if !isVirt && ip4.IsPrivate() && ifc.Flags&net.FlagPointToPoint == 0 && !present {
 						t.Errorf("active adapter %q IP %s missing from SDP answer", ifc.Name, ip4.String())
 					}
 				}

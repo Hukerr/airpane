@@ -11,12 +11,12 @@ import (
 type ClientConfig struct {
 	HostAddr       string `json:"host_addr"`
 	HostMAC        string `json:"host_mac"`
-	PIN            string `json:"pin"`
+	PeerID         string `json:"peer_id,omitempty"`
 	FPS            int    `json:"fps"`
 	BitrateKbps    int    `json:"bitrate_kbps"`
 	MaxHeight      int    `json:"max_height"`
-	Codec          string `json:"codec"`           // "auto" (prefer H.265), "h264"
-	Profile        string `json:"profile"`         // "office" (event-driven VBR) or "game" (constant FPS CBR)
+	Codec          string `json:"codec"`   // "auto" (prefer H.265), "h264"
+	Profile        string `json:"profile"` // "office" (event-driven VBR) or "game" (constant FPS CBR)
 	HookHotkeys    bool   `json:"hook_hotkeys"`
 	HardwareCursor bool   `json:"hardware_cursor"` // true = 0ms native local cursor + host draw_mouse=0 + shape sync
 	AutoConnect    bool   `json:"auto_connect"`
@@ -25,7 +25,7 @@ type ClientConfig struct {
 type rawClientConfigJSON struct {
 	HostAddr       string `json:"host_addr"`
 	HostMAC        string `json:"host_mac"`
-	PIN            string `json:"pin"`
+	PeerID         string `json:"peer_id"`
 	FPS            int    `json:"fps"`
 	BitrateKbps    int    `json:"bitrate_kbps"`
 	MaxHeight      int    `json:"max_height"`
@@ -72,7 +72,6 @@ func LoadConfigStore() *ConfigStore {
 	p := defaultClientConfigPath()
 	cfg := ClientConfig{
 		HostAddr:       "",
-		PIN:            "",
 		FPS:            60,
 		BitrateKbps:    25000,
 		MaxHeight:      0,
@@ -86,7 +85,7 @@ func LoadConfigStore() *ConfigStore {
 		if json.Unmarshal(data, &loaded) == nil {
 			cfg.HostAddr = loaded.HostAddr
 			cfg.HostMAC = loaded.HostMAC
-			cfg.PIN = loaded.PIN
+			cfg.PeerID = loaded.PeerID
 			if loaded.FPS > 0 {
 				cfg.FPS = loaded.FPS
 			}

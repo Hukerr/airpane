@@ -19,6 +19,8 @@ import (
 	"time"
 )
 
+var ErrIdentityChanged = errors.New("对方设备身份已改变")
+
 type Grant struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -114,7 +116,7 @@ func (i *Identity) ClientTLS(expected string) *tls.Config {
 		InsecureSkipVerify: true,
 		VerifyConnection: func(c tls.ConnectionState) error {
 			if len(c.PeerCertificates) != 1 || Fingerprint(c.PeerCertificates[0]) != expected {
-				return errors.New("对方设备身份已改变")
+				return ErrIdentityChanged
 			}
 			return nil
 		},

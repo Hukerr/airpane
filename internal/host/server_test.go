@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"image/jpeg"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,8 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"airpane/internal/discovery"
+	"airpane/internal/lan"
+	"airpane/internal/peer"
 	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
@@ -35,7 +39,6 @@ func TestHostEndToEnd(t *testing.T) {
 	if err := store.Update(func(c *Config) {
 		c.Port = 0 // OS assigns free port
 		c.DiscoverPort = 19478
-		c.PIN = "888666"
 		c.ReceiveDir = recvDir
 	}); err != nil {
 		t.Fatal(err)
@@ -45,53 +48,92 @@ func TestHostEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	addr, err := srv.Start(ctx)
+	_, err := srv.Start(ctx)
 	if err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
 	defer srv.Stop()
 
-	baseURL := "http://" + addr
-
-	// 1. Unauthorized PIN must return 401
-	resp, err := http.Get(baseURL + "/api/info")
-	if err != nil {
-		t.Fatalf("GET /api/info: %v", err)
+	// Use the address and key received in a real UDP response, as the hub does.
+	var target protocol.DiscoveryPacket
+	for _, h := range discovery.DiscoverHosts(store.Get().DiscoverPort, 800*time.Millisecond) {
+		if h.PeerID == srv.IdentityID() {
+			target = h
+			break
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without PIN, got %d", resp.StatusCode)
+	if target.IP == "" || net.ParseIP(target.IP).IsLoopback() || target.PeerID == "" {
+		t.Fatal("expected discovery to return this host's LAN address and public identity")
 	}
-
-	// 2. Authorized /api/info returns displays + NVENC
-	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/info", nil)
-	req.Header.Set("X-AirPane-PIN", "888666")
-	resp, err = http.DefaultClient.Do(req)
+	if target.GPU != "" || target.BackendLabel != "" || target.DisplayCount != 0 {
+		t.Fatal("discovery exposed hardware details before pairing")
+	}
+	baseURL := "https://" + net.JoinHostPort(target.IP, strconv.Itoa(target.Port))
+	t.Log("UDP discovery found the running host on a LAN interface")
+	identity, err := peer.Open(t.TempDir())
 	if err != nil {
-		t.Fatalf("authorized /api/info: %v", err)
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: identity.Transport(target.PeerID), Timeout: 10 * time.Second}
+	defer client.CloseIdleConnections()
+	check := func(c *http.Client, method, path, pin string, want int) {
+		t.Helper()
+		req, err := http.NewRequest(method, baseURL+path, strings.NewReader(`{"name":"Test PC"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pin != "" {
+			req.Header.Set("X-AirPane-PIN", pin)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s returned %d, want %d", method, path, resp.StatusCode, want)
+		}
+	}
+	check(client, "GET", "/api/ping", "", http.StatusOK)
+	for _, path := range []string{"/api/info", "/api/thumbnail", "/api/files/list", "/api/clipboard/image", "/api/signal/offer"} {
+		check(client, "POST", path, "", http.StatusUnauthorized)
+	}
+	pin := store.Get().PIN
+	check(client, "GET", "/api/info", pin, http.StatusUnauthorized)
+	check(client, "POST", "/api/pair", "", http.StatusUnauthorized)
+	check(client, "POST", "/api/pair", "000000", http.StatusUnauthorized)
+	if srv.Identity().Allowed(identity.ID) {
+		t.Fatal("missing or wrong PIN granted access")
+	}
+	check(client, "POST", "/api/pair", pin, http.StatusOK)
+	client.CloseIdleConnections()
+	resp, err := client.Get(baseURL + "/api/info")
+	if err != nil {
+		t.Fatal(err)
 	}
 	var info protocol.HostInfo
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || len(info.Displays) == 0 {
-		t.Fatalf("unexpected info: status=%d displays=%d", resp.StatusCode, len(info.Displays))
+	if resp.StatusCode != http.StatusOK || info.PeerID != target.PeerID || len(info.Displays) == 0 {
+		t.Fatalf("unexpected info after pairing: status=%d displays=%d", resp.StatusCode, len(info.Displays))
 	}
-	t.Logf("HostInfo OK: %s (%s:%d), %d displays, encoders=%v", info.Hostname, info.IP, info.Port, len(info.Displays), info.Encoders)
+	t.Logf("paired host reports %s, available encoders: %v", info.Caps.Backend, info.Encoders)
 
-	// 3. LAN UDP Discovery responds
-	found := discovery.DiscoverHosts(19478, 800*time.Millisecond)
-	if len(found) == 0 {
-		t.Fatalf("expected UDP discovery to find running host")
+	stranger, err := peer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("UDP Discovery OK: found %+v", found[0])
+	other := &http.Client{Transport: stranger.Transport(target.PeerID), Timeout: 5 * time.Second}
+	defer other.CloseIdleConnections()
+	check(other, "GET", "/api/files/list", "", http.StatusUnauthorized)
+	t.Log("PIN pairing and certificate reconnect OK, unpaired device rejected")
 
 	// 4. Streaming file upload -> list -> download roundtrip
 	payload := bytes.Repeat([]byte("AirPane-LAN-Speed-Test-2026!"), 4096) // ~110 KB
 	upReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/files/upload?name=hello.bin", bytes.NewReader(payload))
-	upReq.Header.Set("X-AirPane-PIN", "888666")
-	upResp, err := http.DefaultClient.Do(upReq)
+	upResp, err := client.Do(upReq)
 	if err != nil {
 		t.Fatalf("upload failed: %v", err)
 	}
@@ -108,7 +150,7 @@ func TestHostEndToEnd(t *testing.T) {
 		t.Fatalf("upload mismatch: %+v", upRes)
 	}
 
-	dlResp, err := http.Get(baseURL + "/api/files/download?path=" + url.QueryEscape(upRes.SavedPath) + "&pin=888666")
+	dlResp, err := client.Get(baseURL + "/api/files/download?path=" + url.QueryEscape(upRes.SavedPath))
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -129,6 +171,22 @@ func TestHostEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer clientPC.Close()
+	video := make(chan struct{}, 1)
+	clientPC.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if track.Kind() != webrtc.RTPCodecTypeVideo {
+			return
+		}
+		for {
+			packet, _, err := track.ReadRTP()
+			if err != nil {
+				return
+			}
+			if packet.Marker && len(packet.Payload) > 0 {
+				video <- struct{}{}
+				return
+			}
+		}
+	})
 
 	if _, err := clientPC.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 		t.Fatal(err)
@@ -192,8 +250,7 @@ func TestHostEndToEnd(t *testing.T) {
 	})
 	sigReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/signal/offer", bytes.NewReader(sigBody))
 	sigReq.Header.Set("Content-Type", "application/json")
-	sigReq.Header.Set("X-AirPane-PIN", "888666")
-	sigResp, err := http.DefaultClient.Do(sigReq)
+	sigResp, err := client.Do(sigReq)
 	if err != nil {
 		t.Fatalf("POST /api/signal/offer: %v", err)
 	}
@@ -241,10 +298,18 @@ func TestHostEndToEnd(t *testing.T) {
 		t.Fatal("timed out waiting for host status push")
 	}
 
+	if info.FFmpegFound && !info.Locked {
+		select {
+		case <-video:
+			t.Log("WebRTC received a video frame boundary")
+		case <-time.After(12 * time.Second):
+			t.Fatal("paired session received no video")
+		}
+	}
+
 	// 6. Chinese filename RFC 5987 download header + Windows __drives__ listing
 	cnReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/files/upload?name="+url.QueryEscape("测试报告.txt"), bytes.NewReader([]byte("中文内容OK")))
-	cnReq.Header.Set("X-AirPane-PIN", "888666")
-	cnResp, err := http.DefaultClient.Do(cnReq)
+	cnResp, err := client.Do(cnReq)
 	if err != nil {
 		t.Fatalf("chinese upload failed: %v", err)
 	}
@@ -257,7 +322,7 @@ func TestHostEndToEnd(t *testing.T) {
 	if !cnUp.OK {
 		t.Fatalf("chinese upload not ok")
 	}
-	cnDL, err := http.Get(baseURL + "/api/files/download?path=" + url.QueryEscape(cnUp.SavedPath) + "&pin=888666")
+	cnDL, err := client.Get(baseURL + "/api/files/download?path=" + url.QueryEscape(cnUp.SavedPath))
 	if err != nil {
 		t.Fatalf("chinese download failed: %v", err)
 	}
@@ -268,8 +333,7 @@ func TestHostEndToEnd(t *testing.T) {
 	}
 
 	drvReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/files/list?dir=__drives__", nil)
-	drvReq.Header.Set("X-AirPane-PIN", "888666")
-	drvResp, err := http.DefaultClient.Do(drvReq)
+	drvResp, err := client.Do(drvReq)
 	if err != nil {
 		t.Fatalf("list __drives__ failed: %v", err)
 	}
@@ -282,6 +346,15 @@ func TestHostEndToEnd(t *testing.T) {
 		t.Fatal("expected at least 1 Windows drive root from __drives__")
 	}
 	t.Logf("Chinese RFC5987 (%s) & Windows drives (%d drives) OK!", cd, len(drvList.Entries))
+	if err := srv.Revoke(identity.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(client, "GET", "/api/info", "", http.StatusUnauthorized)
+	check(client, "POST", "/api/signal/offer", "", http.StatusUnauthorized)
+	if srv.hasActiveSessions() {
+		t.Fatal("revoked device still has an active session")
+	}
+	t.Log("Revocation closed the session and blocked reconnect")
 }
 
 func TestRTPNormalizerContinuity(t *testing.T) {
@@ -438,6 +511,25 @@ func TestPrivacyScreenAndThumbnailE2E(t *testing.T) {
 	}
 }
 
+func TestLANPolicyOrigins(t *testing.T) {
+	_, subnet, _ := net.ParseCIDR("192.168.10.0/24")
+	_, ula, _ := net.ParseCIDR("fd12:34::/64")
+	nets := lan.Networks{{Network: subnet}, {Network: ula}}
+	for origin, want := range map[string]bool{
+		"http://192.168.10.2:9477":         true,
+		"http://192.168.11.2:9477":         false,
+		"https://[fd12:34::2]":             true,
+		"https://[fd12:35::2]":             false,
+		"https://example.com@192.168.10.2": false,
+		"http://localhost.evil.example":    false,
+		"file://192.168.10.2":              false,
+	} {
+		if got := isAllowedLANOrigin(origin, nets.Contains); got != want {
+			t.Errorf("Origin %q allowed=%t, want %t", origin, got, want)
+		}
+	}
+}
+
 func TestHostSecurityRateLimitCORSAndAllowControl(t *testing.T) {
 	tmp := t.TempDir()
 	cfgStore := LoadConfigStore(filepath.Join(tmp, "host.json"))
@@ -461,14 +553,15 @@ func TestHostSecurityRateLimitCORSAndAllowControl(t *testing.T) {
 	defer srv.Stop()
 	baseURL := "http://" + addr
 
-	// 1. CORS must reject public internet origins and allow loopback/LAN origins
+	// Exercise the HTTP headers independently of the build machine’s subnets.
 	for _, tc := range []struct {
 		origin string
 		want   string
 	}{
 		{"https://evil.example", ""},
 		{"http://127.0.0.1:51234", "http://127.0.0.1:51234"},
-		{"http://192.168.10.2:9477", "http://192.168.10.2:9477"},
+		{"http://[::1]:9477", "http://[::1]:9477"},
+		{"http://203.0.113.20:9477", ""},
 	} {
 		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/ping", nil)
 		req.Header.Set("Origin", tc.origin)
@@ -545,12 +638,11 @@ func TestHostSecurityRateLimitCORSAndAllowControl(t *testing.T) {
 	}
 }
 
-func TestWANPolicyAndIPv6RateLimit(t *testing.T) {
+func TestLANPolicyAndIPv6RateLimit(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "host.json")
 	cfgStore := LoadConfigStore(cfgPath)
 	if err := cfgStore.Update(func(c *Config) {
 		c.PIN = "246810"
-		c.LANAndVPNOnly = true
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -571,41 +663,23 @@ func TestWANPolicyAndIPv6RateLimit(t *testing.T) {
 		return rec.Code
 	}
 
-	// 1. LANAndVPNOnly=true blocks public IPv6 & public IPv4 while allowing LAN & Tailscale CGNAT
-	if code := call("[240e:3b4:1234:5678::1]:54321", "246810"); code != http.StatusForbidden {
-		t.Fatalf("expected 403 for public IPv6 when LANAndVPNOnly=true, got %d", code)
+	for _, addr := range []string{"[2001:db8::1]:54321", "203.0.113.8:54321", "100.88.12.34:54321", "[::ffff:203.0.113.8]:9477", "not-an-ip"} {
+		if code := call(addr, "246810"); code != http.StatusForbidden {
+			t.Errorf("%s got %d, want 403 even with correct PIN", addr, code)
+		}
 	}
-	if code := call("100.88.12.34:54321", "246810"); code != http.StatusOK {
-		t.Fatalf("expected 200 for Tailscale CGNAT when LANAndVPNOnly=true, got %d", code)
+	if code := call("127.0.0.1:54321", "246810"); code != http.StatusOK {
+		t.Fatalf("loopback: %d", code)
 	}
-	if code := call("192.168.50.10:54321", "246810"); code != http.StatusOK {
-		t.Fatalf("expected 200 for LAN when LANAndVPNOnly=true, got %d", code)
-	}
-
-	// 2. Empty PIN on public IPv6 MUST be rejected with 403 even when LANAndVPNOnly=false
-	_ = cfgStore.Update(func(c *Config) {
-		c.LANAndVPNOnly = false
-		c.PIN = ""
-	})
-	if code := call("[240e:3b4:1234:5678::1]:54321", ""); code != http.StatusForbidden {
-		t.Fatalf("expected 403 for public IPv6 with empty PIN, got %d", code)
-	}
-	if code := call("100.88.12.34:54321", ""); code != http.StatusOK {
-		t.Fatalf("expected 200 for Tailscale CGNAT with empty PIN, got %d", code)
-	}
-
-	// 3. IPv6 /64 prefix rate-limiting: rotating /128 suffixes under the same /64 MUST still trigger 429
-	_ = cfgStore.Update(func(c *Config) {
-		c.PIN = "246810"
-		c.LANAndVPNOnly = false
-	})
+	// Exercise the limiter independently of the test machine's IPv6 prefixes.
+	policyGuarded = srv.withPIN(okHandler)
 	for i := 1; i <= 5; i++ {
-		addr := "[240e:3b4:1234:5678::" + string(rune('0'+i)) + "]:50000"
+		addr := "[fd42:1::" + string(rune('0'+i)) + "]:50000"
 		if code := call(addr, "000000"); code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d expected 401, got %d", i, code)
 		}
 	}
-	if code := call("[240e:3b4:1234:5678::99]:50001", "246810"); code != http.StatusTooManyRequests {
+	if code := call("[fd42:1::77]:50001", "246810"); code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 for rotated /128 address in locked /64 prefix, got %d", code)
 	}
 }

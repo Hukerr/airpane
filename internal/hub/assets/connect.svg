@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 248 108" fill="none">
+  <defs>
+    <linearGradient id="sky" x2=".92" y2="1"><stop stop-color="#a2eaff"/><stop offset=".68" stop-color="#3e89ff"/><stop offset="1" stop-color="#2569d7"/></linearGradient>
+    <linearGradient id="dawn" x2=".7" y2="1"><stop stop-color="#ffd8af"/><stop offset=".47" stop-color="#b4aaff"/><stop offset="1" stop-color="#7560d7"/></linearGradient>
+    <linearGradient id="frame" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#c8d8ee"/></linearGradient>
+    <g id="base"><path fill="#92aacc" d="M0 0H18L20 14H-2Z"/><rect x="-10" y="12" width="38" height="4" rx="2" fill="url(#frame)" stroke="#849dc5"/></g>
+  </defs>
+  <ellipse cx="124" cy="59" rx="113" ry="42" fill="#5faaff" opacity=".09"/>
+  <g fill="#5388bb" opacity=".17"><ellipse cx="56" cy="92" rx="50" ry="6"/><ellipse cx="194" cy="92" rx="50" ry="6"/></g>
+  <path d="M89 53H174" stroke="#489aed" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 6"/>
+  <use href="#base" x="46" y="75"/><use href="#base" x="186" y="75"/>
+  <g stroke="#5178ac" stroke-opacity=".65" fill="url(#frame)"><rect x="10" y="17" width="90" height="61" rx="8"/><rect x="150" y="17" width="90" height="61" rx="8"/></g>
+  <rect x="15" y="22" width="80" height="48" rx="4" fill="url(#sky)"/><rect x="155" y="22" width="80" height="48" rx="4" fill="url(#dawn)"/>
+  <path fill="#d5fcff" opacity=".55" d="M15 56Q32 62 45 44T95 36V53Q66 42 47 59T15 66Z"/>
+  <path fill="#225ac6" opacity=".55" d="M15 64Q25 72 58 52T95 49V66Q95 70 91 70H19Q15 70 15 66Z"/>
+  <circle cx="211" cy="39" r="9" fill="#fff1c1"/><path fill="#7466ce" d="M155 61 183 38 206 58 216 49 235 61V66H155Z"/>
+  <path fill="#5649ad" d="M155 59 176 47 205 62 227 47 235 54V66Q235 70 231 70H159Q155 70 155 66Z"/>
+  <circle cx="125" cy="53" r="15" fill="#087beb" stroke="#d5eeff" stroke-width="2"/>
+  <path stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M118 50H132L128 46M132 56H118L122 60"/>
+  <g fill="#64a7f7"><circle cx="110" cy="23" r="2"/><circle cx="135" cy="85" r="2"/><path d="M139 8Q139 14 145 14Q139 14 139 20Q139 14 133 14Q139 14 139 8M102 78Q102 84 108 84Q102 84 102 90Q102 84 96 84Q102 84 102 78"/></g>
+</svg>

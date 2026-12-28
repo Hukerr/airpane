@@ -1,5 +1,3 @@
-param([switch]$IncludeRelay)
-
 $ErrorActionPreference = "Stop"
 
 $env:CGO_ENABLED = "0"
@@ -21,21 +19,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "go build failed with exit code $LASTEXITCODE"
 }
 if (-not (Test-Path -LiteralPath $versionedExe)) {
-    throw "dist\AirPane.exe was not produced"
+    throw "$versionedExe was not produced"
 }
 Copy-Item -Force -LiteralPath $versionedExe -Destination "dist\AirPane.exe"
 
-if ($IncludeRelay) {
-    go build -trimpath -o "dist\AirPaneRelay-windows-amd64.exe" .\cmd\airpane-relay
-    if ($LASTEXITCODE -ne 0) { throw "Windows relay build failed" }
-    try {
-        $env:GOOS = "linux"
-        go build -trimpath -o "dist\AirPaneRelay-linux-amd64" .\cmd\airpane-relay
-        if ($LASTEXITCODE -ne 0) { throw "Linux relay build failed" }
-    } finally {
-        $env:GOOS = "windows"
-    }
-}
-
 Write-Host "`nBuild succeeded:" -ForegroundColor Green
-Get-ChildItem dist\AirPane*.exe | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}, LastWriteTime | Format-Table -AutoSize
+Get-Item -LiteralPath "dist\AirPane.exe", $versionedExe | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}, LastWriteTime | Format-Table -AutoSize

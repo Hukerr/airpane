@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"airpane/internal/discovery"
 	"airpane/internal/hub"
 	"airpane/internal/protocol"
+	"airpane/internal/ui"
 	"airpane/internal/winapi"
 )
 
@@ -38,9 +40,7 @@ var clientAssets embed.FS
 // Run starts the native Windows AirPane client with slimmed WebView2 flags, low-level hotkey hook,
 // native borderless fullscreen, bidirectional text+image clipboard sync, and multi-window spawning.
 func Run(opts LaunchOptions) error {
-	// Trim unused Edge background features, bypass Windows system proxy, expose real LAN ICE candidates
-	// (so double-NAT hosts can UDP-punch directly without mDNS lookup failure), and promote <video> to
-	// Windows DirectComposition hardware overlays to save a full compositor frame (~8-16ms).
+	// Keep host candidates visible on the LAN and use hardware overlays for playback.
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
 		"--no-proxy-server --disable-extensions --disable-background-networking --disable-component-update --disable-sync "+
 			"--disable-features=Translate,OptimizationHints,MediaRouter,WebRtcHideLocalIpsWithMdns "+
@@ -79,14 +79,17 @@ func Run(opts LaunchOptions) error {
 			}
 		}()
 		uiMux.HandleFunc("POST /api/direct", func(w http.ResponseWriter, r *http.Request) {
-			var req struct{ Addr, PIN string }
+			var req struct {
+				Addr, PIN string
+				PeerID    string `json:"peer_id"`
+			}
 			if r.Host != uiLn.Addr().String() || r.Header.Get("Origin") != "http://"+r.Host || json.NewDecoder(r.Body).Decode(&req) != nil {
 				http.Error(w, "invalid direct request", http.StatusForbidden)
 				return
 			}
 			directMu.Lock()
 			defer directMu.Unlock()
-			base, closeBridge, err := hub.StandaloneBridge(r.Context(), req.Addr, req.PIN)
+			base, id, closeBridge, err := hub.StandaloneBridge(r.Context(), req.Addr, req.PIN, req.PeerID)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -95,10 +98,10 @@ func Run(opts LaunchOptions) error {
 				closeDirect()
 			}
 			closeDirect = closeBridge
-			_ = json.NewEncoder(w).Encode(map[string]string{"bridge": base})
+			_ = json.NewEncoder(w).Encode(map[string]string{"bridge": base, "peer_id": id})
 		})
 	}
-	uiMux.Handle("/", http.FileServer(http.FS(subFS)))
+	uiMux.Handle("/", ui.Assets(subFS))
 	uiSrv := &http.Server{Handler: uiMux}
 	go func() { _ = uiSrv.Serve(uiLn) }()
 	defer uiSrv.Close()
@@ -296,11 +299,11 @@ func Run(opts LaunchOptions) error {
 			})
 		}()
 	})
-	_ = w.Bind("clientSaveConfig", func(hostAddr, hostMAC, pin string, fps, bitrateKbps, maxHeight int, codec, profile string, hookHotkeys, hardwareCursor, autoConnect bool) error {
+	_ = w.Bind("clientSaveConfig", func(hostAddr, hostMAC, peerID string, fps, bitrateKbps, maxHeight int, codec, profile string, hookHotkeys, hardwareCursor, autoConnect bool) error {
 		return cfgStore.Save(ClientConfig{
 			HostAddr:       hostAddr,
 			HostMAC:        hostMAC,
-			PIN:            pin,
+			PeerID:         peerID,
 			FPS:            fps,
 			BitrateKbps:    bitrateKbps,
 			MaxHeight:      maxHeight,
@@ -325,6 +328,10 @@ func Run(opts LaunchOptions) error {
 	_ = w.Bind("clientDiscoverHostsAsync", func() {
 		go func() {
 			hosts := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 900*time.Millisecond)
+			local := discovery.GetAllLANIPs()
+			hosts = slices.DeleteFunc(hosts, func(h protocol.DiscoveryPacket) bool {
+				return slices.Contains(local, h.IP)
+			})
 			if hosts == nil {
 				hosts = []protocol.DiscoveryPacket{}
 			}

@@ -20,6 +20,7 @@ import (
 
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
+	"airpane/internal/lan"
 	"airpane/internal/protocol"
 	"airpane/internal/winapi"
 )
@@ -328,14 +329,15 @@ func newWebRTCAPI(udpMux ice.UDPMux) (*webrtc.API, error) {
 	se := webrtc.SettingEngine{}
 	se.SetIncludeLoopbackCandidate(true)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
-	se.SetSTUNGatherTimeout(450 * time.Millisecond)
+	// Apply the same policy to ICE as to the signalling connection.
+	nets := lan.Snapshot()
+	se.SetIPFilter(nets.Contains)
+	se.SetRemoteIPFilter(nets.Contains)
 	se.SetHostAcceptanceMinWait(0)
-	se.SetSrflxAcceptanceMinWait(50 * time.Millisecond)
 	se.SetSRTPReplayProtectionWindow(2048)
 	if udpMux != nil {
 		se.SetICEUDPMux(udpMux)
 	}
-	// Exclude proxy TUN / VM adapters while keeping physical LAN & Mesh VPN adapters (Tailscale/ZeroTier/EasyTier/WireGuard)
 	se.SetInterfaceFilter(func(iface string) bool {
 		return !discovery.IsVirtualAdapter(iface)
 	})
@@ -459,17 +461,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		return nil, protocol.SignalOfferResponse{}, err
 	}
 
-	remoteSignal := isRemoteSignalAddr(remoteAddr)
-	rtcCfg := webrtc.Configuration{}
-	if remoteSignal {
-		rtcCfg.ICEServers = []webrtc.ICEServer{{URLs: defaultRemoteSTUNServers}}
-		if relay := srv.cfgStore.Get().Relay.ICE(); relay != nil {
-			rtcCfg.ICEServers = append(rtcCfg.ICEServers, webrtc.ICEServer{
-				URLs: relay.URLs, Username: relay.Username, Credential: relay.Credential,
-			})
-		}
-	}
-	pc, err := api.NewPeerConnection(rtcCfg)
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return nil, protocol.SignalOfferResponse{}, err
 	}
@@ -588,7 +580,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  deprioritizeOverlayCandidatesSDP(req.SDP),
+		SDP:  req.SDP,
 	}
 	if err := pc.SetRemoteDescription(offer); err != nil {
 		sess.Close()
@@ -606,13 +598,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 		sess.Close()
 		return nil, protocol.SignalOfferResponse{}, fmt.Errorf("SetLocalDescription: %w", err)
 	}
-	gatherCap := 650 * time.Millisecond
-	if len(rtcCfg.ICEServers) > 1 {
-		gatherCap = 2500 * time.Millisecond
-	}
-	if !remoteSignal {
-		gatherCap = 450 * time.Millisecond
-	}
+	const gatherCap = 450 * time.Millisecond
 	select {
 	case <-gatherDone:
 	case <-time.After(gatherCap):
@@ -634,7 +620,7 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	localDesc := pc.LocalDescription()
 	resp := protocol.SignalOfferResponse{
 		SessionID: sess.ID,
-		SDP:       deprioritizeOverlayCandidatesSDP(localDesc.SDP),
+		SDP:       localDesc.SDP,
 		Type:      localDesc.Type.String(),
 		HostMAC:   mac,
 		Caps:      caps.ToProtocol(),

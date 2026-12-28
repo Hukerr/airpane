@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AirPane 控制端 · 超低延迟远程桌面</title>
+  <link rel="stylesheet" href="theme.css" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -109,8 +110,6 @@
 
   <!-- Launcher / Connect Screen -->
   <div id="connectView" class="connect-view">
-    <div class="ambient-glow glow-1"></div>
-    <div class="ambient-glow glow-2"></div>
 
     <div class="launcher-card glass-surface">
       <div class="launcher-head">
@@ -122,8 +121,8 @@
             </svg>
           </div>
           <div>
-            <h1>AirPane <span id="verPill" class="ver-pill">v1.0.0</span></h1>
-            <p class="subtitle">局域网 · 虚拟组网 · IPv6 超低延迟远程桌面 · 零延迟本地光标</p>
+            <h1>AirPane <span id="verPill" class="ver-pill">v1.1.0</span></h1>
+            <p class="subtitle">同一局域网内，连接并控制另一台电脑</p>
           </div>
         </div>
         <div class="head-actions">
@@ -138,31 +137,33 @@
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
               <polyline points="21 3 21 9 15 9" />
             </svg>
-            <span>重新扫描</span>
+            <span>重新查找</span>
           </button>
         </div>
       </div>
 
-      <div class="section-cap">局域网在线被控端</div>
+      <div class="section-cap">局域网内的电脑</div>
       <div id="discoveredList" class="discovered-list">
-        <div class="empty-hint">正在扫描同一局域网内的 AirPane 被控端...</div>
+        <div class="empty-hint">正在查找电脑…</div>
       </div>
 
-      <div class="form-grid">
+      <details class="launcher-options" id="manualHost">
+        <summary>手动输入地址</summary>
         <div class="field">
-          <label for="inputHost">被控端地址（局域网 / 组网 / IPv6）</label>
-          <input id="inputHost" type="text" placeholder="192.168.1.100:9477、100.88.1.2 或 [240e::1]:9477" />
+          <label for="inputHost">局域网地址</label>
+          <input id="inputHost" type="text" placeholder="192.168.1.100" autocomplete="off" />
         </div>
-        <div class="field">
-          <label for="inputPin">连接 PIN 码</label>
-          <input id="inputPin" type="password" placeholder="输入 6 位连接密码" />
-        </div>
+      </details>
+      <div class="field">
+        <label for="inputPin" id="directPinLabel">对方 PIN · 在对方电脑上点击「本机 PIN」查看</label>
+        <input id="inputPin" type="password" placeholder="首次连接时输入，已配对可留空" autocomplete="off" maxlength="12" />
       </div>
-
-      <div class="section-cap">快速预设（连上后仍可随时按硬件自动调整）</div>
+      <details class="launcher-options">
+        <summary>更多设置</summary>
+        <div class="section-cap">画面模式</div>
       <div class="presets">
         <button class="preset-btn active" data-profile="office" data-fps="60" data-br="25000" data-mh="0">
-          <span class="preset-title">办公省电超清</span>
+          <span class="preset-title">办公超清</span>
           <span class="preset-desc">静止零占用 · 文字锐利</span>
         </button>
         <button class="preset-btn" data-profile="game" data-fps="60" data-br="30000" data-mh="0">
@@ -174,8 +175,8 @@
           <span class="preset-desc">最高 120 帧 · 1080p 低延迟</span>
         </button>
         <button class="preset-btn" data-profile="remote" data-fps="60" data-br="8000" data-mh="1080">
-          <span class="preset-title">异地跨网省流</span>
-          <span class="preset-desc">Tailscale / IPv6 推荐 · 8M 流畅</span>
+          <span class="preset-title">省流流畅</span>
+          <span class="preset-desc">Wi-Fi · 8 Mbps · 1080p</span>
         </button>
       </div>
 
@@ -212,7 +213,6 @@
         </div>
       </div>
 
-      <div class="connect-actions">
         <div class="codec-pick">
           <span class="muted">视频编码偏好</span>
           <select id="selInitCodec" class="apple-select">
@@ -220,6 +220,9 @@
             <option value="h264">强制 H.264（兼容性最强）</option>
           </select>
         </div>
+      </details>
+      <div class="connect-actions">
+        <span id="directTarget" class="muted">请选择要连接的电脑</span>
         <div class="action-btns">
           <button id="btnWakeHost" class="btn btn-glass hidden" title="向被控端网卡发送局域网唤醒包 (WOL)">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -228,7 +231,7 @@
             </svg>
             <span>唤醒开机</span>
           </button>
-          <button id="btnConnect" class="btn btn-primary btn-lg">立即连接</button>
+          <button id="btnConnect" class="btn btn-primary btn-lg">连接桌面</button>
         </div>
       </div>
       <div id="connectError" class="error-box hidden"></div>
@@ -319,9 +322,9 @@
           <span id="ccStreamHint" class="cc-sec-val">--</span>
         </div>
         <div class="mini-seg cc-seg" id="ccProfileSeg">
-          <button data-val="office" class="active">办公省电</button>
-          <button data-val="remote">跨网省流</button>
-          <button data-val="game">游戏极速</button>
+          <button data-val="office" class="active">办公超清</button>
+          <button data-val="remote">省流流畅</button>
+          <button data-val="game">游戏高刷</button>
         </div>
         <div class="cc-select-row">
           <label class="cc-select-item">
@@ -478,7 +481,7 @@
         <h2 id="connOverlayTitle">正在连接被控端...</h2>
         <p id="connOverlayDesc" class="conn-desc">正在建立局域网超低延迟直连</p>
         <div id="connPinRow" class="conn-pin-row hidden">
-          <input id="connPinInput" type="password" placeholder="输入被控端 6 位 PIN 码" autocomplete="off" />
+          <input id="connPinInput" type="password" placeholder="输入对方 PIN" autocomplete="off" />
         </div>
         <div id="connOverlayActions" class="conn-actions hidden">
           <button id="btnConnRetry" class="btn btn-primary">重试连接</button>
@@ -562,12 +565,12 @@
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-name">使用模式</div>
-                <div class="setting-desc">办公模式静止零占用；跨网模式低带宽更稳；游戏模式锁定稳帧</div>
+                <div class="setting-desc">办公模式按需刷新，省流模式适合 Wi-Fi，游戏模式优先保持帧率</div>
               </div>
               <div class="mini-seg" id="segProfile">
-                <button data-val="office" class="active">办公省电</button>
-                <button data-val="remote">跨网省流</button>
-                <button data-val="game">游戏极速</button>
+                <button data-val="office" class="active">办公超清</button>
+                <button data-val="remote">省流流畅</button>
+                <button data-val="game">游戏高刷</button>
               </div>
               <select id="selProfile" class="hidden">
                 <option value="office" selected>office</option>
@@ -868,6 +871,7 @@
   </div>
 
   <div id="toast" class="toast glass-surface"></div>
+  <script src="lan.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

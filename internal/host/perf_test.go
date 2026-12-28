@@ -4,7 +4,6 @@ package host
 
 import (
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -24,81 +23,6 @@ func TestResolveDisplay(t *testing.T) {
 	}
 	if resolveDisplay(now[:1], old) != now[0] || resolveDisplay(nil, old) != old {
 		t.Fatal("unplug or temporary loss selected the wrong display")
-	}
-}
-
-func TestOverlayIPAndRemoteSignalClassification(t *testing.T) {
-	overlayIPs := []string{"10.126.126.1", "10.126.126.254", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::12"}
-	for _, s := range overlayIPs {
-		if !isOverlayTunnelIP(net.ParseIP(s)) {
-			t.Fatalf("expected %s to be overlay tunnel IP", s)
-		}
-		addr := net.JoinHostPort(s, "54321")
-		if !isRemoteSignalAddr(addr) {
-			t.Fatalf("expected %s to count as remote signal addr", addr)
-		}
-	}
-
-	directLAN := []string{"192.168.50.202", "192.168.31.13", "10.0.0.5", "172.16.1.9", "127.0.0.1", "::1"}
-	for _, s := range directLAN {
-		if isOverlayTunnelIP(net.ParseIP(s)) {
-			t.Fatalf("did not expect %s to be overlay tunnel IP", s)
-		}
-		addr := net.JoinHostPort(s, "54321")
-		if isRemoteSignalAddr(addr) {
-			t.Fatalf("did not expect LAN/loopback %s to be remote signal addr", addr)
-		}
-	}
-
-	if !isRemoteSignalAddr("240e:3b4:1234::5") {
-		t.Fatal("expected public IPv6 to be remote signal addr")
-	}
-	if !isRemoteSignalAddr("1.2.3.4:12345") {
-		t.Fatal("expected public IPv4 to be remote signal addr")
-	}
-}
-
-func TestDeprioritizeOverlayCandidatesSDP(t *testing.T) {
-	raw := strings.Join([]string{
-		"v=0",
-		"a=candidate:1 1 udp 2122260223 192.168.50.202 9479 typ host generation 0",
-		"a=candidate:2 1 udp 2122194687 10.126.126.2 9479 typ host generation 0",
-		"a=candidate:3 1 udp 2122129151 100.88.1.5 9479 typ host generation 0",
-		"a=candidate:4 1 udp 1686052607 1.2.3.4 45678 typ srflx raddr 192.168.50.202 rport 9479",
-		"a=candidate:5 1 udp 2122063615 fd7a:115c:a1e0::2 9479 typ host generation 0",
-		"a=candidate:6 1 tcp 1518280447 10.126.126.2 9 typ host tcptype active",
-		"",
-	}, "\r\n")
-
-	out := deprioritizeOverlayCandidatesSDP(raw)
-	if !strings.Contains(out, "\r\n") {
-		t.Fatal("expected CRLF line endings to be preserved")
-	}
-	if !strings.Contains(out, "a=candidate:1 1 udp 2122260223 192.168.50.202 9479 typ host") {
-		t.Fatalf("physical LAN host priority must stay untouched:\n%s", out)
-	}
-	if !strings.Contains(out, "a=candidate:4 1 udp 1686052607 1.2.3.4 45678 typ srflx") {
-		t.Fatalf("srflx candidate must stay untouched:\n%s", out)
-	}
-	if !strings.Contains(out, "a=candidate:6 1 tcp 1518280447 10.126.126.2 9 typ host") {
-		t.Fatalf("tcp candidate must stay untouched:\n%s", out)
-	}
-
-	for _, line := range strings.Split(out, "\r\n") {
-		if strings.Contains(line, " 10.126.126.2 9479 ") || strings.Contains(line, " 100.88.1.5 9479 ") || strings.Contains(line, " fd7a:115c:a1e0::2 9479 ") {
-			f := strings.Fields(line)
-			if f[3] == "2122194687" || f[3] == "2122129151" || f[3] == "2122063615" {
-				t.Fatalf("overlay candidate priority was not lowered: %s", line)
-			}
-			if !strings.HasPrefix(f[3], "84") && !strings.HasPrefix(f[3], "83") {
-				t.Fatalf("expected type_pref=50 (~840M), got %s in %s", f[3], line)
-			}
-		}
-	}
-
-	// Idempotent when applied twice.
-	if again := deprioritizeOverlayCandidatesSDP(out); again != out {
-		t.Fatal("deprioritizeOverlayCandidatesSDP must be idempotent")
 	}
 }
 
@@ -233,7 +157,7 @@ func BenchmarkRTPBurstPacerPacket(b *testing.B) {
 	}
 }
 
-func TestUDPMuxOrdersPhysicalBeforeOverlay(t *testing.T) {
+func TestUDPMuxExcludesOverlay(t *testing.T) {
 	c4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -251,11 +175,11 @@ func TestUDPMuxOrdersPhysicalBeforeOverlay(t *testing.T) {
 	}
 
 	addrs := m.GetListenAddresses()
-	if len(addrs) != 3 {
-		t.Fatalf("expected 3 addrs, got %v", addrs)
+	if len(addrs) != 1 {
+		t.Fatalf("expected one LAN address, got %v", addrs)
 	}
 	first := addrs[0].(*net.UDPAddr).IP.String()
 	if first != "192.168.31.13" {
-		t.Fatalf("expected physical LAN IP first before overlay tunnels, got order: %v", addrs)
+		t.Fatalf("unexpected address: %v", addrs)
 	}
 }

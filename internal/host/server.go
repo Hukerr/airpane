@@ -27,6 +27,7 @@ import (
 
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
+	"airpane/internal/lan"
 	"airpane/internal/peer"
 	"airpane/internal/protocol"
 	"airpane/internal/transfer"
@@ -35,42 +36,41 @@ import (
 
 // DashboardSnapshot represents the full host status displayed in AirPane's Host view.
 type DashboardSnapshot struct {
-	Standby           bool                      `json:"standby"`
-	PeerID            string                    `json:"peer_id,omitempty"`
-	Grants            []peer.Grant              `json:"grants,omitempty"`
-	Relay             peer.Relay                `json:"relay"`
-	PairedOnly        bool                      `json:"paired_only"`
-	Hostname          string                    `json:"hostname"`
-	LANIP             string                    `json:"lan_ip"`
-	LANIPs            []string                  `json:"lan_ips,omitempty"`
+	Standby           bool                       `json:"standby"`
+	PeerID            string                     `json:"peer_id,omitempty"`
+	Grants            []peer.Grant               `json:"grants,omitempty"`
+	PairedOnly        bool                       `json:"paired_only"`
+	Hostname          string                     `json:"hostname"`
+	LANIP             string                     `json:"lan_ip"`
+	LANIPs            []string                   `json:"lan_ips,omitempty"`
 	Endpoints         []protocol.NetworkEndpoint `json:"endpoints,omitempty"`
-	LANMAC            string                    `json:"lan_mac"`
-	Port              int                       `json:"port"`
-	ExpectedPort      int                       `json:"expected_port"`
-	PortConflict      bool                      `json:"port_conflict"`
-	DiscoverOK        bool                      `json:"discover_ok"`
-	WebRTCUDPPort     int                       `json:"webrtc_udp_port,omitempty"`
-	PIN               string                    `json:"pin"`
-	ReceiveDir        string                    `json:"receive_dir"`
-	AllowControl      bool                      `json:"allow_control"`
-	AllowPreview      bool                      `json:"allow_preview"`
-	AutoPrivacyScreen bool                      `json:"auto_privacy_screen"`
-	AudioEnabled      bool                      `json:"audio_enabled"`
-	PreventSleep      bool                      `json:"prevent_sleep"`
-	LANAndVPNOnly     bool                      `json:"lan_and_vpn_only"`
-	PrivacyScreen     bool                      `json:"privacy_screen"`
-	FFmpegPath        string                    `json:"ffmpeg_path"`
-	Encoders          []string                  `json:"encoders"`
-	Caps              protocol.HostCapabilities `json:"caps"`
-	HasNVENC          bool                      `json:"has_nvenc"`
-	HasHEVC           bool                      `json:"has_hevc"`
-	HasOpus           bool                      `json:"has_opus"`
-	Autostart         bool                      `json:"autostart"`
-	ElevatedTask      bool                      `json:"elevated_task"`
-	AppInstall        winapi.AppInstallStatus   `json:"app_install"`
-	HostMemMB         float64                   `json:"host_mem_mb"`
-	Displays          []protocol.DisplayInfo    `json:"displays"`
-	Sessions          []SessionSnapshot         `json:"sessions"`
+	LANMAC            string                     `json:"lan_mac"`
+	Port              int                        `json:"port"`
+	ExpectedPort      int                        `json:"expected_port"`
+	PortConflict      bool                       `json:"port_conflict"`
+	DiscoverOK        bool                       `json:"discover_ok"`
+	WebRTCUDPPort     int                        `json:"webrtc_udp_port,omitempty"`
+	PIN               string                     `json:"pin"`
+	ReceiveDir        string                     `json:"receive_dir"`
+	AllowControl      bool                       `json:"allow_control"`
+	AllowPreview      bool                       `json:"allow_preview"`
+	AutoPrivacyScreen bool                       `json:"auto_privacy_screen"`
+	AudioEnabled      bool                       `json:"audio_enabled"`
+	PreventSleep      bool                       `json:"prevent_sleep"`
+	PrivacyScreen     bool                       `json:"privacy_screen"`
+	DetectingEncoder  bool                       `json:"detecting_encoder"`
+	FFmpegPath        string                     `json:"ffmpeg_path"`
+	Encoders          []string                   `json:"encoders"`
+	Caps              protocol.HostCapabilities  `json:"caps"`
+	HasNVENC          bool                       `json:"has_nvenc"`
+	HasHEVC           bool                       `json:"has_hevc"`
+	HasOpus           bool                       `json:"has_opus"`
+	Autostart         bool                       `json:"autostart"`
+	ElevatedTask      bool                       `json:"elevated_task"`
+	AppInstall        winapi.AppInstallStatus    `json:"app_install"`
+	HostMemMB         float64                    `json:"host_mem_mb"`
+	Displays          []protocol.DisplayInfo     `json:"displays"`
+	Sessions          []SessionSnapshot          `json:"sessions"`
 }
 
 type pinAttemptState struct {
@@ -82,10 +82,6 @@ type pinAttemptState struct {
 // Server hosts signaling, file transfer, LAN discovery, text+image clipboard sync, privacy screen, and WebRTC sessions.
 type Server struct {
 	identity *peer.Identity
-	peerListener *peer.Listener
-	relayMu sync.Mutex
-	stopRelay context.CancelFunc
-	serviceCtx context.Context
 	cfgStore *ConfigStore
 	transfer *transfer.Manager
 	audio    *capture.AudioBroadcaster
@@ -98,12 +94,9 @@ type Server struct {
 	onShowPanel func()
 	stopping    atomic.Bool
 
-	// Per-IP / IPv6-/64 PIN brute-force protection + global public-IP burst shield
-	pinRateMu      sync.Mutex
-	pinRates       map[string]*pinAttemptState
-	pubFailCount   int
-	pubFirstFailAt time.Time
-	pubLockedUntil time.Time
+	// PIN attempt limits per IPv4 address or IPv6 /64.
+	pinRateMu sync.Mutex
+	pinRates  map[string]*pinAttemptState
 
 	// Cached hardware discovery to eliminate idle DXGI/NIC/schtasks polling
 	cacheMu         sync.RWMutex
@@ -224,8 +217,8 @@ func (s *Server) getDisplaysCached(force bool) ([]protocol.DisplayInfo, error) {
 func (s *Server) getLANInfoCached(force bool) (string, string) {
 	if !force {
 		s.cacheMu.RLock()
-		// Never cache 127.0.0.1 for 10s so boot-before-DHCP self-heals immediately once Ethernet comes up!
-		if s.cachedIP != "" && s.cachedIP != "127.0.0.1" && time.Since(s.cachedIPAt) < 10*time.Second {
+		// Retry immediately if the machine booted before it received a LAN address.
+		if s.cachedIP != "" && time.Since(s.cachedIPAt) < 10*time.Second {
 			ip, mac := s.cachedIP, s.cachedMAC
 			s.cacheMu.RUnlock()
 			return ip, mac
@@ -306,15 +299,13 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	}
 	s.identity = identity
 	runCtx, cancel := context.WithCancel(ctx)
-	s.serviceCtx = runCtx
 	s.cancel = cancel
 
 	cfg := s.cfgStore.Get()
 	winapi.SetPreventSystemSleep(cfg.PreventSleep)
 
 	conflict := false
-	// Dual-stack TCP listener (accepts IPv4 LAN, Mesh VPNs, AND global IPv6 on one socket),
-	// falling back to IPv4-only if IPv6 is disabled in OS networking.
+	// The peer listener checks client addresses before TLS or HTTP.
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
 	if err != nil {
 		ln, err = net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", cfg.Port))
@@ -339,10 +330,7 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	s.portConflict = conflict
 	s.mu.Unlock()
 
-	// Bind separate IPv4 (0.0.0.0:9479) and IPv6 ([::]:9479) wildcard sockets combined via
-	// dynamicDualStackUDPMux so IPv4 always routes strictly to the IPv4 socket, NICs added
-	// after startup (e.g. turning on built-in EasyTier / Tailscale later) are picked up
-	// immediately, and proxy TUN / VM adapters are excluded from ICE host candidates.
+	// Refresh LAN candidates when a session starts, including after Wi-Fi changes.
 	var udpConns []net.PacketConn
 	c4, err4 := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: protocol.DefaultWebRTCUDPPort})
 	if err4 != nil {
@@ -373,13 +361,6 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/pair", s.withRecovery(s.withNetworkPolicy(s.handlePair)))
-	mux.HandleFunc("/api/ice", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(func(w http.ResponseWriter, r *http.Request) {
-		if s.authorizedID(r) == "" {
-			http.Error(w, "需要已配对的电脑", http.StatusForbidden)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(s.cfgStore.Get().Relay.ICE())
-	})))))
 	mux.HandleFunc("/api/ping", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.handlePing))))
 	mux.HandleFunc("/api/local/show-panel", s.withRecovery(s.handleLocalShowPanel))
 	mux.HandleFunc("/api/info", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleInfo)))))
@@ -397,43 +378,22 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	s.peerListener = peer.Listen(ln, identity.ServerTLS())
-	go func() { _ = s.httpServer.Serve(s.peerListener) }()
-	s.RefreshRelay()
+	listener := peer.Listen(ln, identity.ServerTLS())
+	go func() { _ = s.httpServer.Serve(listener) }()
 	go s.watchDisplays(runCtx)
 
-	// Warm display, LAN, and real hardware encoder probe caches once at startup
-	_, _ = s.getDisplaysCached(true)
-	_ = s.getLANIPCached(true)
-	go func() {
-		_ = capture.DetectCapabilities()
-		time.Sleep(600 * time.Millisecond)
-		runtime.GC()
-		debug.FreeOSMemory()
-		winapi.TrimWorkingSet()
-	}()
-	debug.SetGCPercent(50)
-
-	// Start LAN UDP discovery responder
+	// Discovery must answer even while the display and encoder probes are busy.
+	// Hardware details are returned only by the authenticated info endpoint.
 	if err := discovery.StartResponder(runCtx, cfg.DiscoverPort, func() protocol.DiscoveryPacket {
 		hostname, _ := os.Hostname()
-		displays, _ := s.getDisplaysCached(false)
 		ip, mac := s.getLANInfoCached(false)
-		caps := capture.DetectCapabilities().ToProtocol()
-		gpu := ""
-		if len(displays) > 0 {
-			gpu = displays[0].AdapterName
-		}
 		return protocol.DiscoveryPacket{
-			PeerID:       s.identity.ID,
-			Hostname:     hostname,
-			IP:           ip,
-			MAC:          mac,
-			Port:         s.activePort(),
-			DisplayCount: len(displays),
-			GPU:          gpu,
-			BackendLabel: caps.BackendLabel,
-			Version:      protocol.Version,
+			PeerID:   identity.ID,
+			Hostname: hostname,
+			IP:       ip,
+			MAC:      mac,
+			Port:     s.activePort(),
+			Version:  protocol.Version,
 		}
 	}); err == nil {
 		s.mu.Lock()
@@ -445,6 +405,17 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 		s.mu.Unlock()
 		appendHostLog(fmt.Sprintf("UDP discovery port %d unavailable (%v)", cfg.DiscoverPort, err))
 	}
+
+	debug.SetGCPercent(50)
+	go func() {
+		_, _ = s.getDisplaysCached(false)
+		_ = s.getLANIPCached(false)
+		_ = capture.DetectCapabilities()
+		time.Sleep(600 * time.Millisecond)
+		runtime.GC()
+		debug.FreeOSMemory()
+		winapi.TrimWorkingSet()
+	}()
 
 	// Watch host clipboard for BOTH text and screenshot images; skips clipboard open & PNG encode
 	// completely when 0 remote clients are connected (zero idle RAM/CPU spikes!)
@@ -606,7 +577,7 @@ func (s *Server) handleLocalShowPanel(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
-func isAllowedLANOrigin(origin string) bool {
+func isAllowedLANOrigin(origin string, allowed func(net.IP) bool) bool {
 	if origin == "" {
 		return true
 	}
@@ -614,24 +585,17 @@ func isAllowedLANOrigin(origin string) bool {
 	if err != nil {
 		return false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	h := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
-	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
-		return true
-	}
-	if ip := net.ParseIP(h); ip != nil && protocol.IsPrivateOrMeshIP(ip) {
-		return true
-	}
-	return false
+	return strings.EqualFold(u.Hostname(), "localhost") || allowed(net.ParseIP(u.Hostname()))
 }
 
 func (s *Server) withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			if !isAllowedLANOrigin(origin) {
+			if !isAllowedLANOrigin(origin, lan.Allowed) {
 				http.Error(w, "origin not allowed", http.StatusForbidden)
 				return
 			}
@@ -667,36 +631,25 @@ func remoteIPKey(remoteAddr string) string {
 
 // pinRateLimitKey buckets IPv4 clients per-IP and IPv6 clients per-/64 prefix so an attacker
 // cannot rotate IPv6 interface identifiers (/128) to evade PIN brute-force rate limiting.
-func pinRateLimitKey(remoteAddr string) (key string, isPublic bool) {
+func pinRateLimitKey(remoteAddr string) string {
 	raw := remoteIPKey(remoteAddr)
 	ip := net.ParseIP(raw)
 	if ip == nil {
-		return raw, false
+		return raw
 	}
-	isPublic = !protocol.IsPrivateOrMeshIP(ip)
 	if ip4 := ip.To4(); ip4 != nil {
-		return ip4.String(), isPublic
+		return ip4.String()
 	}
-	masked := ip.Mask(net.CIDRMask(64, 128))
-	return masked.String() + "/64", isPublic
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
-// withNetworkPolicy enforces WAN access controls for public IPv6 / port-forwarded connections:
-// 1. LAN, loopback, and Mesh VPN overlays (Tailscale/ZeroTier/EasyTier/WireGuard/ULA/CGNAT) are always allowed.
-// 2. Public Internet clients are rejected if LANAndVPNOnly is enabled, or if Host PIN is empty.
+// Recheck on keep-alive requests in case the active network changed.
 func (s *Server) withNetworkPolicy(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := net.ParseIP(remoteIPKey(r.RemoteAddr))
-		if ip != nil && !protocol.IsPrivateOrMeshIP(ip) {
-			cfg := s.cfgStore.Get()
-			if cfg.LANAndVPNOnly {
-				http.Error(w, "被控端已开启「仅限局域网与虚拟组网接入」，已拒绝公网直连", http.StatusForbidden)
-				return
-			}
-			if strings.TrimSpace(cfg.PIN) == "" {
-				http.Error(w, "公网/外网直连必须设置连接 PIN 码，请在被控端设置 PIN 后重试", http.StatusForbidden)
-				return
-			}
+		if !lan.Allowed(ip) {
+			http.Error(w, "只允许当前局域网内的电脑连接", http.StatusForbidden)
+			return
 		}
 		next(w, r)
 	}
@@ -709,7 +662,11 @@ func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if s.identity != nil && r.URL.Path != "/api/pair" {
-			if r.TLS != nil || s.cfgStore.Get().PairedOnly {
+			cfg := s.cfgStore.Get()
+			if r.TLS != nil || cfg.PairedOnly {
+				if r.URL.Path == "/api/info" && (cfg.PairedOnly || cfg.PIN == "") {
+					w.Header().Set("X-AirPane-Pairing", "invite")
+				}
 				http.Error(w, "请重新配对这台电脑", http.StatusUnauthorized)
 				return
 			}
@@ -721,15 +678,9 @@ func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 		}
 		expected := s.cfgStore.Get().PIN
 		if expected != "" {
-			ipKey, isPublic := pinRateLimitKey(r.RemoteAddr)
+			ipKey := pinRateLimitKey(r.RemoteAddr)
 			now := time.Now()
 			s.pinRateMu.Lock()
-			if isPublic && now.Before(s.pubLockedUntil) {
-				rem := int(time.Until(s.pubLockedUntil).Seconds()) + 1
-				s.pinRateMu.Unlock()
-				http.Error(w, fmt.Sprintf("公网 PIN 错误尝试过多，请 %d 秒后重试", rem), http.StatusTooManyRequests)
-				return
-			}
 			st := s.pinRates[ipKey]
 			if st != nil && now.Before(st.lockedUntil) {
 				rem := int(time.Until(st.lockedUntil).Seconds()) + 1
@@ -754,23 +705,8 @@ func (s *Server) withPIN(next http.HandlerFunc) http.HandlerFunc {
 					}
 					st.failures++
 					if st.failures >= 5 {
-						lockDur := 30 * time.Second
-						if isPublic {
-							lockDur = 60 * time.Second
-						}
-						st.lockedUntil = now.Add(lockDur)
+						st.lockedUntil = now.Add(30 * time.Second)
 						st.failures = 0
-					}
-					if isPublic {
-						if now.Sub(s.pubFirstFailAt) > 60*time.Second {
-							s.pubFirstFailAt = now
-							s.pubFailCount = 0
-						}
-						s.pubFailCount++
-						if s.pubFailCount >= 20 {
-							s.pubLockedUntil = now.Add(90 * time.Second)
-							s.pubFailCount = 0
-						}
 					}
 					if len(s.pinRates) > 256 {
 						clear(s.pinRates)
@@ -823,9 +759,6 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		FFmpegFound:   caps.FFmpegPath != "",
 		AllowPreview:  cfg.AllowPreview,
 		PrivacyActive: s.PrivacyScreenEnabled(),
-	}
-	if r.TLS != nil && !cfg.LANAndVPNOnly && cfg.Relay.Valid() {
-		info.RelayAddress, info.RelayID = cfg.Relay.Address, cfg.Relay.ID
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(info)
@@ -1001,7 +934,8 @@ func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 	hostname, _ := os.Hostname()
 	displays, _ := s.getDisplaysCached(forceRefresh)
-	caps := capture.DetectCapabilities()
+	// The hub can discover other PCs and display this PC's PIN while FFmpeg starts.
+	caps, ready := capture.CachedCapabilities()
 	cfg := s.cfgStore.Get()
 
 	s.mu.RLock()
@@ -1019,7 +953,6 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		Standby:           winapi.StandbyInstalled(),
 		PeerID:            s.IdentityID(),
 		Grants:            s.grants(),
-		Relay:             cfg.Relay.Relay,
 		PairedOnly:        cfg.PairedOnly,
 		Hostname:          hostname,
 		LANIP:             ip,
@@ -1039,7 +972,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		PrivacyScreen:     s.PrivacyScreenEnabled(),
 		AudioEnabled:      cfg.AudioEnabled,
 		PreventSleep:      cfg.PreventSleep,
-		LANAndVPNOnly:     cfg.LANAndVPNOnly,
+		DetectingEncoder:  !ready,
 		FFmpegPath:        caps.FFmpegPath,
 		Encoders:          caps.Encoders,
 		Caps:              caps.ToProtocol(),
@@ -1061,16 +994,10 @@ func (s *Server) UpdateConfig(pin string, allowControl, audioEnabled, preventSle
 }
 
 func (s *Server) UpdateConfigEx(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep bool, receiveDir string) error {
-	cur := s.cfgStore.Get()
-	return s.UpdateConfigV2(pin, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, cur.LANAndVPNOnly, receiveDir)
+	return s.UpdateAccess(pin, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, receiveDir, nil)
 }
 
-func (s *Server) UpdateConfigV2(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly bool, receiveDir string) error {
-	return s.UpdateAccess(pin, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly, receiveDir, nil)
-}
-
-func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep, lanAndVPNOnly bool, receiveDir string, pairedOnly *bool) error {
-	var relayChanged bool
+func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivacy, audioEnabled, preventSleep bool, receiveDir string, pairedOnly *bool) error {
 	err := s.cfgStore.Update(func(c *Config) {
 		if pin != "" {
 			c.PIN = pin
@@ -1080,8 +1007,6 @@ func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivac
 		c.AutoPrivacyScreen = autoPrivacy
 		c.AudioEnabled = audioEnabled
 		c.PreventSleep = preventSleep
-		relayChanged = c.LANAndVPNOnly != lanAndVPNOnly
-		c.LANAndVPNOnly = lanAndVPNOnly
 		if pairedOnly != nil {
 			c.PairedOnly = *pairedOnly
 		}
@@ -1091,9 +1016,6 @@ func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivac
 	})
 	if err != nil {
 		return err
-	}
-	if relayChanged {
-		s.RefreshRelay()
 	}
 	winapi.SetPreventSystemSleep(preventSleep)
 	if receiveDir != "" {
@@ -1121,6 +1043,14 @@ func (s *Server) UpdateAccess(pin string, allowControl, allowPreview, autoPrivac
 
 func (s *Server) ConfigStore() *ConfigStore {
 	return s.cfgStore
+}
+
+// LANPorts returns the live listeners without a full dashboard snapshot or PIN.
+func (s *Server) LANPorts() winapi.LANPorts {
+	s.mu.RLock()
+	media := s.webrtcUDPPort
+	s.mu.RUnlock()
+	return winapi.LANPorts{TCP: s.activePort(), Discovery: s.cfgStore.Get().DiscoverPort, Media: media}
 }
 
 func (s *Server) activePort() int {

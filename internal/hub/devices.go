@@ -17,10 +17,9 @@ import (
 )
 
 // SavedDevice stores a remembered/favorite host PC in %APPDATA%\AirPane\devices.json
-// along with all auto-learned LAN, Mesh VPN, and IPv6 endpoints for automatic multi-route failover.
+// along with LAN addresses learned from this device.
 type SavedDevice struct {
 	PeerID        string                     `json:"peer_id,omitempty"`
-	Relay         peer.Relay                 `json:"relay"`
 	ID            string                     `json:"id"`
 	Alias         string                     `json:"alias"`
 	Hostname      string                     `json:"hostname"`
@@ -35,29 +34,6 @@ type SavedDevice struct {
 	Version       string                     `json:"version,omitempty"`
 	LastSeen      int64                      `json:"last_seen,omitempty"`
 	LastConnected int64                      `json:"last_connected,omitempty"`
-}
-
-func endpointPriorityForKind(kind string) int {
-	switch kind {
-	case "lan":
-		return 10
-	case "tailscale":
-		return 20
-	case "easytier":
-		return 24
-	case "zerotier":
-		return 28
-	case "wireguard":
-		return 32
-	case "vpn":
-		return 40
-	case "ipv6":
-		return 60
-	case "relay":
-		return 90
-	default:
-		return 70
-	}
 }
 
 // An identity reference is public. Only the daemon holding the local
@@ -86,14 +62,12 @@ func makeEndpointFromAddr(rawAddr string) (protocol.NetworkEndpoint, bool) {
 	if err != nil {
 		host = norm
 	}
-	kind, label, _ := protocol.ClassifyHostAddr(norm)
+	kind, label := protocol.ClassifyHostAddr(norm)
 	return protocol.NetworkEndpoint{
-		Kind:      kind,
-		Label:     label,
-		IP:        strings.Trim(host, "[]"),
-		Addr:      norm,
-		Encrypted: kind == "tailscale" || kind == "easytier" || kind == "zerotier" || kind == "wireguard" || kind == "vpn",
-		Priority:  endpointPriorityForKind(kind),
+		Kind:  kind,
+		Label: label,
+		IP:    strings.Trim(host, "[]"),
+		Addr:  norm,
 	}, true
 }
 
@@ -132,29 +106,15 @@ func endpointIPFamily(ipStr, normAddr string) string {
 }
 
 func normalizeEndpoint(ep protocol.NetworkEndpoint) (protocol.NetworkEndpoint, bool) {
-	norm := protocol.NormalizeHostAddr(ep.Addr)
-	if norm == "" {
+	if ep.Kind != "" && ep.Kind != "lan" {
 		return protocol.NetworkEndpoint{}, false
 	}
-	ep.Addr = norm
-	if ep.IP == "" {
-		if h, _, err := net.SplitHostPort(norm); err == nil {
-			ep.IP = strings.Trim(h, "[]")
-		}
+	result, ok := makeEndpointFromAddr(ep.Addr)
+	if !ok {
+		return protocol.NetworkEndpoint{}, false
 	}
-	if ep.Kind == "" || ep.Label == "" {
-		k, l, _ := protocol.ClassifyHostAddr(norm)
-		if ep.Kind == "" {
-			ep.Kind = k
-		}
-		if ep.Label == "" {
-			ep.Label = l
-		}
-	}
-	if ep.Priority <= 0 {
-		ep.Priority = endpointPriorityForKind(ep.Kind)
-	}
-	return ep, true
+	result.Interface = ep.Interface
+	return result, true
 }
 
 func mergeDeviceEndpoints(existing, incoming []protocol.NetworkEndpoint, primaryAddr string) []protocol.NetworkEndpoint {
@@ -172,7 +132,7 @@ func mergeDeviceEndpointsWithPruned(existing, incoming []protocol.NetworkEndpoin
 		}
 		key := strings.ToLower(ep.Addr)
 		prev, exists := byAddr[key]
-		if !exists || overwrite || (prev.Kind == "vpn" && ep.Kind != "vpn") || (prev.Label == "虚拟组网" && ep.Label != "虚拟组网") {
+		if !exists || overwrite {
 			if exists && ep.Interface == "" && prev.Interface != "" {
 				ep.Interface = prev.Interface
 			}
@@ -182,7 +142,6 @@ func mergeDeviceEndpointsWithPruned(existing, incoming []protocol.NetworkEndpoin
 
 	normIncoming := make([]protocol.NetworkEndpoint, 0, len(incoming))
 	incomingKeys := make(map[string]bool, len(incoming))
-	replaceByKindFam := make(map[string]bool)
 	replaceByIfaceFam := make(map[string]bool)
 	for _, raw := range incoming {
 		ep, ok := normalizeEndpoint(raw)
@@ -193,11 +152,6 @@ func mergeDeviceEndpointsWithPruned(existing, incoming []protocol.NetworkEndpoin
 		incomingKeys[strings.ToLower(ep.Addr)] = true
 		fam := endpointIPFamily(ep.IP, ep.Addr)
 		if fam != "" {
-			// EasyTier DHCP assigns a single virtual IP per address family; drop superseded IPs so
-			// recycled peer/self addresses never linger in devices.json after restarts.
-			if ep.Kind == "easytier" {
-				replaceByKindFam[ep.Kind+"|"+fam] = true
-			}
 			if iface := strings.ToLower(strings.TrimSpace(ep.Interface)); iface != "" {
 				replaceByIfaceFam[iface+"|"+fam] = true
 			}
@@ -213,7 +167,7 @@ func mergeDeviceEndpointsWithPruned(existing, incoming []protocol.NetworkEndpoin
 		if len(normIncoming) > 0 && !incomingKeys[key] {
 			fam := endpointIPFamily(ep.IP, ep.Addr)
 			iface := strings.ToLower(strings.TrimSpace(ep.Interface))
-			if fam != "" && (replaceByKindFam[ep.Kind+"|"+fam] || (iface != "" && replaceByIfaceFam[iface+"|"+fam])) {
+			if fam != "" && iface != "" && replaceByIfaceFam[iface+"|"+fam] {
 				pruned[key] = ep
 				continue
 			}
@@ -284,8 +238,15 @@ func LoadDeviceStore() *DeviceStore {
 		var list []SavedDevice
 		if json.Unmarshal(data, &list) == nil {
 			for _, d := range list {
-				if norm := protocol.NormalizeHostAddr(d.Addr); norm != "" {
-					d.Addr = norm
+				d.Addr = protocol.NormalizeHostAddr(d.Addr)
+				for _, ep := range d.Endpoints {
+					if ep.Kind != "" && ep.Kind != "lan" && protocol.NormalizeHostAddr(ep.Addr) == d.Addr {
+						d.Addr = ""
+					}
+				}
+				d.Endpoints = mergeDeviceEndpoints(nil, d.Endpoints, d.Addr)
+				if d.Addr == "" && len(d.Endpoints) > 0 {
+					d.Addr = d.Endpoints[0].Addr
 				}
 				if d.ID == "" {
 					d.ID = normalizeDeviceID(d)
@@ -359,9 +320,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 	if id := authID(in.PIN); id != "" {
 		in.PeerID, in.PIN = id, ""
 	}
-	if norm := protocol.NormalizeHostAddr(in.Addr); norm != "" {
-		in.Addr = norm
-	}
+	in.Addr = protocol.NormalizeHostAddr(in.Addr)
 
 	// Match existing device in strict priority passes (1. ID -> 2. MAC -> 3. Hostname -> 4. normalized Addr)
 	// so randomized Go map iteration can never let a stale DHCP IP overwrite an exact MAC match!
@@ -442,29 +401,19 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 			curKey := strings.ToLower(protocol.NormalizeHostAddr(cur.Addr))
 			if oldEP, wasPruned := pruned[curKey]; wasPruned {
 				oldFam := endpointIPFamily(oldEP.IP, oldEP.Addr)
-				replacement := ""
 				for _, raw := range in.Endpoints {
-					if ep, ok := normalizeEndpoint(raw); ok {
-						if ep.Kind == oldEP.Kind && endpointIPFamily(ep.IP, ep.Addr) == oldFam {
-							replacement = ep.Addr
-							break
-						}
-						if replacement == "" {
-							replacement = ep.Addr
-						}
+					ep, ok := normalizeEndpoint(raw)
+					if ok && strings.EqualFold(strings.TrimSpace(ep.Interface), strings.TrimSpace(oldEP.Interface)) &&
+						endpointIPFamily(ep.IP, ep.Addr) == oldFam {
+						cur.Addr = ep.Addr
+						break
 					}
-				}
-				if replacement != "" {
-					cur.Addr = replacement
 				}
 			}
 		}
 	}
 	if in.PeerID != "" {
 		cur.PeerID, cur.PIN = in.PeerID, ""
-		if in.Relay.Valid() {
-			cur.Relay = in.Relay
-		}
 	} else if in.PIN != "" && cur.PeerID == "" {
 		cur.PIN = in.PIN
 	}
@@ -502,7 +451,7 @@ func (s *DeviceStore) Upsert(in SavedDevice) SavedDevice {
 }
 
 // Patch updates explicit user-editable fields and optional freshly probed hardware metadata.
-func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int, endpoints []protocol.NetworkEndpoint, relay peer.Relay) (SavedDevice, bool) {
+func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *bool, hostname, gpu, backendLabel string, displayCount int, endpoints []protocol.NetworkEndpoint) (SavedDevice, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.devices[id]
@@ -517,9 +466,6 @@ func (s *DeviceStore) Patch(id string, alias, pin, addr, mac *string, favorite *
 		if id := authID(cur.PIN); id != "" {
 			cur.PeerID, cur.PIN = id, ""
 		}
-	}
-	if peer.ValidID(cur.PeerID) && relay.Valid() {
-		cur.Relay = relay
 	}
 	if addr != nil && strings.TrimSpace(*addr) != "" {
 		if norm := protocol.NormalizeHostAddr(*addr); norm != "" {

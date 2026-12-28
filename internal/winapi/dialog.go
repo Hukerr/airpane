@@ -76,10 +76,10 @@ func PickZipFile(ownerHWND uintptr, title string) (string, error) {
 		defer procCoUninitDlg.Call()
 	}
 	if strings.TrimSpace(title) == "" {
-		title = "选择 EasyTier 官方 Windows 压缩包 (.zip)"
+		title = "选择 压缩包 (.zip)"
 	}
-	// Double-NUL terminated filter list: "EasyTier 压缩包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
-	filterStr := "EasyTier 压缩包 (*.zip)\x00*.zip\x00所有文件 (*.*)\x00*.*\x00\x00"
+	// Double-NUL terminated filter list: "压缩包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
+	filterStr := "压缩包 (*.zip)\x00*.zip\x00所有文件 (*.*)\x00*.*\x00\x00"
 	filterU16 := utf16.Encode([]rune(filterStr))
 	titlePtr, err := windows.UTF16PtrFromString(title)
 	if err != nil {

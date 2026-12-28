@@ -30,7 +30,7 @@ import (
 	"airpane/internal/capture"
 	"airpane/internal/discovery"
 	"airpane/internal/host"
-	"airpane/internal/mesh"
+	"airpane/internal/lan"
 	"airpane/internal/peer"
 	"airpane/internal/protocol"
 	"airpane/internal/updater"
@@ -77,17 +77,7 @@ type ProbeResult struct {
 	Error        string             `json:"error,omitempty"`
 	ErrorCode    string             `json:"error_code,omitempty"`
 	ErrorHint    string             `json:"error_hint,omitempty"`
-	ReportedIP   string             `json:"reported_ip,omitempty"`
-	NATGatewayIP string             `json:"nat_gateway_ip,omitempty"`
 	Info         *protocol.HostInfo `json:"info,omitempty"`
-}
-
-type natDiscoveryHint struct {
-	Hostname   string
-	ReportedIP string
-	GatewayIP  string
-	Port       int
-	SeenAt     time.Time
 }
 
 type daemonController struct {
@@ -95,7 +85,6 @@ type daemonController struct {
 	local      *peer.Identity
 	devices    *DeviceStore
 	upd        *updater.Manager
-	mesh       *mesh.Manager
 	childJob   *winapi.ProcessJob
 	hubAPIBase string
 	hubToken   string
@@ -104,6 +93,7 @@ type daemonController struct {
 	httpCli    *http.Client
 	pingCli    *http.Client
 
+	networkMu   sync.Mutex
 	hubLaunchMu sync.Mutex
 	hubMu       sync.Mutex
 	hubCmd      *exec.Cmd
@@ -115,58 +105,7 @@ type daemonController struct {
 	sessCmds   map[string]*exec.Cmd
 	filesProcs map[string]*filesWindowEntry
 
-	natMu          sync.RWMutex
-	natHints       map[string]natDiscoveryHint
 	selfIdentityFn func() (ips map[string]bool, port int, mac, hostname string)
-}
-
-func (d *daemonController) setNATHint(addr string, hint natDiscoveryHint) {
-	key := normalizeHostAddr(addr)
-	if key == "" {
-		return
-	}
-	d.natMu.Lock()
-	if d.natHints == nil {
-		d.natHints = make(map[string]natDiscoveryHint)
-	}
-	d.natHints[key] = hint
-	d.natMu.Unlock()
-}
-
-func (d *daemonController) clearNATHint(addr string) {
-	key := normalizeHostAddr(addr)
-	if key == "" {
-		return
-	}
-	d.natMu.Lock()
-	delete(d.natHints, key)
-	d.natMu.Unlock()
-}
-
-func (d *daemonController) getNATHint(addr string) (natDiscoveryHint, bool) {
-	key := normalizeHostAddr(addr)
-	if key == "" {
-		return natDiscoveryHint{}, false
-	}
-	d.natMu.RLock()
-	h, ok := d.natHints[key]
-	d.natMu.RUnlock()
-	if !ok || time.Since(h.SeenAt) > 2*time.Minute {
-		return natDiscoveryHint{}, false
-	}
-	return h, true
-}
-
-func buildNATIsolatedHint(hostname, reportedIP, gatewayIP string, port int) string {
-	repAddr := net.JoinHostPort(reportedIP, strconv.Itoa(port))
-	hostLabel := strings.TrimSpace(hostname)
-	if hostLabel == "" {
-		hostLabel = repAddr
-	}
-	return fmt.Sprintf(
-		"已找到 %s（%s），但中间隔着副路由器（%s）无法直连。点「去跨网组网」用口令即可打通；也可改连同一 Wi-Fi 或将副路由设为「有线中继」。",
-		hostLabel, repAddr, gatewayIP,
-	)
 }
 
 func normalizeHostAddr(raw string) string {
@@ -279,29 +218,22 @@ func classifyDialError(addr string, err error) (code, hint string) {
 	if err == nil {
 		return "", ""
 	}
-	kind, _, isRemote := protocol.ClassifyHostAddr(addr)
+	if errors.Is(err, lan.ErrOutside) {
+		return "policy_blocked", lan.ErrOutside.Error()
+	}
+	if errors.Is(err, peer.ErrIdentityChanged) {
+		return "host_mismatch", "这台电脑的身份已变化，请重新搜索并核对设备"
+	}
 	low := strings.ToLower(err.Error())
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() || strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded") {
-		if kind == "ipv6" {
-			return "timeout", fmt.Sprintf("连接 IPv6 地址 %s 超时：请确认两端宽带均支持公网 IPv6、被控端已运行 AirPane 并点击「一键配置防火墙」，且光猫/路由器未拦截 IPv6 入站", addr)
-		}
-		if isRemote {
-			return "timeout", fmt.Sprintf("跨网连接 %s 超时：请确认两台电脑的组网工具（Tailscale / EasyTier / ZeroTier / WireGuard）均已在线，且被控端已点击「一键配置防火墙」", addr)
-		}
-		return "timeout", fmt.Sprintf("连接 %s 超时：请确认被控端已运行 AirPane，两台电脑在同一局域网（或已通过 Tailscale/EasyTier 组网），并在被控端点击「一键配置防火墙」", addr)
+		return "timeout", fmt.Sprintf("连接 %s 超时，请检查两台电脑是否在同一局域网，并检查对方的防火墙设置", addr)
 	}
 	if strings.Contains(low, "actively refused") || strings.Contains(low, "connection refused") {
 		return "refused", fmt.Sprintf("目标端口 %s 拒绝连接：被控端可能未启动 AirPane，或端口已变动（请核对被控端显示的端口号）", addr)
 	}
 	if strings.Contains(low, "no such host") || strings.Contains(low, "unreachable") || strings.Contains(low, "no route") {
-		if kind == "ipv6" {
-			return "unreachable", fmt.Sprintf("无法路由到 IPv6 地址 %s：本机当前网络可能没有公网 IPv6，建议改用 Tailscale / EasyTier / ZeroTier 虚拟组网", addr)
-		}
-		if isRemote {
-			return "unreachable", fmt.Sprintf("无法路由到 %s：请确认组网工具（Tailscale / EasyTier / ZeroTier）已启动并加入同一网络", addr)
-		}
-		return "unreachable", fmt.Sprintf("无法路由到 %s：请确认 IP 地址正确且与本机互通（跨网段可使用 Tailscale / EasyTier / IPv6）", addr)
+		return "unreachable", fmt.Sprintf("无法连接 %s，请检查电脑地址和局域网连接", addr)
 	}
 	return "network", fmt.Sprintf("无法连接到 %s：%s", addr, err.Error())
 }
@@ -435,8 +367,8 @@ type launchSessionReq struct {
 
 func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession, bool, error) {
 	addr := normalizeHostAddr(req.Addr)
-	if addr == "" {
-		return OutgoingSession{}, false, fmt.Errorf("缺少被控端地址")
+	if !lan.AllowedAddr(addr) {
+		return OutgoingSession{}, false, lan.ErrOutside
 	}
 	dispID := req.DisplayID
 	if dispID <= 0 {
@@ -593,8 +525,8 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 
 func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool, error) {
 	normAddr := normalizeHostAddr(addr)
-	if normAddr == "" {
-		return false, fmt.Errorf("缺少被控端地址")
+	if !lan.AllowedAddr(normAddr) {
+		return false, lan.ErrOutside
 	}
 
 	d.launchMu.Lock()
@@ -752,17 +684,11 @@ func (d *daemonController) handleSessionResolve(w http.ResponseWriter, r *http.R
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
 	failedAddr := normalizeHostAddr(req.FailedAddr)
-	if req.Rediscover && saved.Hostname != "" && failedAddr != "" {
+	if req.Rediscover && (saved.PeerID != "" || saved.Hostname != "") && failedAddr != "" {
 		// The Hub may be closed when DHCP changes. Only try freshly discovered
 		// addresses for this computer; persist them after identity verification.
-		scanCtx, stop := context.WithTimeout(ctx, time.Second)
-		peers := make(chan []discovery.MeshPeer, 1)
-		go func() {
-			peers <- discovery.DiscoverMeshPeers(scanCtx, protocol.DefaultHTTPPort)
-		}()
 		hosts := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 600*time.Millisecond)
-		addDiscoveredRoutes(&saved, hosts, <-peers)
-		stop()
+		addDiscoveredRoutes(&saved, hosts)
 	}
 	res := d.probeDeviceRoutes(ctx, saved, true, failedAddr)
 	if res.AuthOK && s != nil && s.bridge != nil && res.Info != nil && res.Info.PeerID == saved.PeerID {
@@ -771,27 +697,27 @@ func (d *daemonController) handleSessionResolve(w http.ResponseWriter, r *http.R
 	writeJSON(w, res)
 }
 
-func addDiscoveredRoutes(saved *SavedDevice, hosts []protocol.DiscoveryPacket, peers []discovery.MeshPeer) {
+func addDiscoveredRoutes(saved *SavedDevice, hosts []protocol.DiscoveryPacket) {
 	var fresh []protocol.NetworkEndpoint
-	add := func(name, ip string, port int, kind, label string) {
-		if name == "" || !strings.EqualFold(name, saved.Hostname) || net.ParseIP(ip) == nil {
-			return
+	for _, h := range hosts {
+		// The advertised ID is only a hint. The TLS handshake must still verify
+		// that address, even if the computer changed both name and adapter.
+		if saved.PeerID != "" {
+			if h.PeerID != saved.PeerID {
+				continue
+			}
+		} else if h.Hostname == "" || !strings.EqualFold(h.Hostname, saved.Hostname) ||
+			identityConflicts(saved.MAC, saved.Hostname, h.MAC, h.Hostname) {
+			continue
 		}
+		port := h.Port
 		if port <= 0 {
 			port = protocol.DefaultHTTPPort
 		}
-		addr := net.JoinHostPort(ip, strconv.Itoa(port))
-		if !deviceHasAddr(*saved, addr) {
-			fresh = append(fresh, protocol.NetworkEndpoint{Addr: addr, Kind: kind, Label: label})
+		ep, ok := makeEndpointFromAddr(net.JoinHostPort(h.IP, strconv.Itoa(port)))
+		if ok && !deviceHasAddr(*saved, ep.Addr) {
+			fresh = append(fresh, ep)
 		}
-	}
-	for _, h := range hosts {
-		if !identityConflicts(saved.MAC, saved.Hostname, h.MAC, h.Hostname) {
-			add(h.Hostname, h.IP, h.Port, h.NetworkKind, h.NetworkLabel)
-		}
-	}
-	for _, p := range peers {
-		add(p.Hostname, p.IP, p.Port, p.NetworkKind, p.NetworkLabel)
 	}
 	saved.Endpoints = append(fresh, saved.Endpoints...)
 }
@@ -856,8 +782,7 @@ func (d *daemonController) getSelfIdentity() (ips map[string]bool, port int, mac
 	for _, ep := range snap.Endpoints {
 		addIP(ep.IP)
 	}
-	// Inspect live non-loopback OS unicast addresses so a freshly assigned EasyTier/VPN
-	// DHCP IP is recognized immediately without waiting for Snapshot's cache refresh.
+	// Catch fresh DHCP addresses before the dashboard cache refreshes.
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
 			addrs, err := iface.Addrs()
@@ -932,9 +857,9 @@ func hostMismatchResult(saved SavedDevice, r ProbeResult) ProbeResult {
 	if target == "" {
 		target = saved.Alias
 	}
-	hint := fmt.Sprintf("原地址 %s 当前响应的是另一台电脑（%s），目标设备可能已更换 IP 或离线，请等待刷新或点击「改地址」更新", r.ActiveAddr, r.Hostname)
+	hint := fmt.Sprintf("原地址 %s 当前响应的是另一台电脑（%s），目标设备可能已更换 IP 或离线，请等待刷新或通过「更多 → 编辑设备信息」更新地址", r.ActiveAddr, r.Hostname)
 	if target != "" {
-		hint = fmt.Sprintf("原地址 %s 当前响应的是 %s，不是 %s（IP 可能已重新分配），请等待刷新或点击「改地址」更新", r.ActiveAddr, r.Hostname, target)
+		hint = fmt.Sprintf("原地址 %s 当前响应的是 %s，不是 %s（IP 可能已重新分配），请等待刷新或通过「更多 → 编辑设备信息」更新地址", r.ActiveAddr, r.Hostname, target)
 	}
 	return ProbeResult{
 		Online:       false,
@@ -944,21 +869,6 @@ func hostMismatchResult(saved SavedDevice, r ProbeResult) ProbeResult {
 		ErrorCode:    "host_mismatch",
 		ErrorHint:    hint,
 	}
-}
-
-func resolveRouteMeta(addr string, endpoints []protocol.NetworkEndpoint) (kind, label string) {
-	norm := normalizeHostAddr(addr)
-	for _, ep := range endpoints {
-		if strings.EqualFold(normalizeHostAddr(ep.Addr), norm) && ep.Kind != "" {
-			lbl := ep.Label
-			if lbl == "" {
-				_, lbl, _ = protocol.ClassifyHostAddr(norm)
-			}
-			return ep.Kind, lbl
-		}
-	}
-	k, l, _ := protocol.ClassifyHostAddr(norm)
-	return k, l
 }
 
 func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, checkAuth bool) ProbeResult {
@@ -972,12 +882,11 @@ func (d *daemonController) probeHost(ctx context.Context, rawAddr, pin string, c
 func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string, checkAuth bool, expectedHost string) ProbeResult {
 	addr := normalizeHostAddr(rawAddr)
 	if addr == "" {
-		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "请输入有效的 IP:端口 或 [IPv6]:端口 地址（例如 192.168.1.10:9477）"}
+		return ProbeResult{ErrorCode: "invalid", ErrorHint: "请输入局域网 IP 和端口，例如 192.168.1.10:9477"}
 	}
-	routeKind, routeLabel, _ := protocol.ClassifyHostAddr(addr)
+	routeKind, routeLabel := protocol.ClassifyHostAddr(addr)
 	if id := authID(pin); id != "" {
-		saved, _ := d.savedPeer(id)
-		return d.secureProbe(ctx, addr, id, "", "", saved.Relay)
+		return d.secureProbe(ctx, addr, id, "", "")
 	}
 	base := "http://" + addr
 
@@ -994,23 +903,8 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 	pResp, err := cli.Do(pReq)
 	if err != nil {
 		code, hint := classifyDialError(addr, err)
-		if nh, ok := d.getNATHint(addr); ok {
-			return ProbeResult{
-				Online:       false,
-				ActiveAddr:   addr,
-				NetworkKind:  routeKind,
-				NetworkLabel: routeLabel,
-				Hostname:     nh.Hostname,
-				Error:        err.Error(),
-				ErrorCode:    "nat_isolated",
-				ReportedIP:   nh.ReportedIP,
-				NATGatewayIP: nh.GatewayIP,
-				ErrorHint:    buildNATIsolatedHint(nh.Hostname, nh.ReportedIP, nh.GatewayIP, nh.Port),
-			}
-		}
 		return ProbeResult{Online: false, ActiveAddr: addr, NetworkKind: routeKind, NetworkLabel: routeLabel, Error: err.Error(), ErrorCode: code, ErrorHint: hint}
 	}
-	d.clearNATHint(addr)
 	rttMs := int(time.Since(t0).Milliseconds())
 
 	if pResp.StatusCode == http.StatusForbidden {
@@ -1018,7 +912,7 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 		_ = pResp.Body.Close()
 		hint := strings.TrimSpace(string(msgBytes))
 		if hint == "" {
-			hint = "被控端拒绝了此网络来源的访问，请检查被控端「安全与隐私」设置"
+			hint = "对方拒绝了连接，请确认两台电脑在同一子网"
 		}
 		return ProbeResult{
 			Online:       false,
@@ -1074,10 +968,7 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 		return res
 	}
 	if peer.ValidID(pingData.PeerID) && d.local != nil {
-		if known, ok := d.savedPeer(pingData.PeerID); ok {
-			return d.secureProbe(ctx, addr, known.PeerID, pin, "", known.Relay)
-		}
-		return d.secureProbe(ctx, addr, pingData.PeerID, pin, "", peer.Relay{})
+		return d.secureProbe(ctx, addr, pingData.PeerID, pin, "")
 	}
 
 	// Step 2: Authenticated /api/info (also run when host requires no PIN so hardware info & preview work immediately!)
@@ -1130,7 +1021,7 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 		if pin == "" {
 			res.ErrorHint = "此设备需要输入 6 位连接 PIN 码"
 		} else {
-			res.ErrorHint = "PIN 码不正确，请核对被控端「本机被控」显示的 6 位 PIN 码"
+			res.ErrorHint = "PIN 码不正确，请在对方工作台点击「本机 PIN」核对 6 位数字"
 		}
 		return res
 	}
@@ -1156,11 +1047,7 @@ func (d *daemonController) inspectHost(ctx context.Context, rawAddr, pin string,
 	res.Hostname = info.Hostname
 	res.Version = info.Version
 	res.Info = &info
-	if k, l := resolveRouteMeta(addr, info.Endpoints); k != "" {
-		res.NetworkKind = k
-		res.NetworkLabel = l
-	}
-	d.clearNATHint(addr)
+	info.Endpoints = mergeDeviceEndpoints(nil, info.Endpoints, addr)
 	return res
 }
 
@@ -1225,7 +1112,6 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 		d.devices.Upsert(SavedDevice{
 			ID:           saved.ID,
 			PeerID:       info.PeerID,
-			Relay:        peer.Relay{Address: info.RelayAddress, ID: info.RelayID},
 			Alias:        alias,
 			Hostname:     info.Hostname,
 			Addr:         addr,
@@ -1240,9 +1126,7 @@ func (d *daemonController) rememberProbe(res ProbeResult) {
 	}
 }
 
-// probeSavedDevice probes a saved device across its primary Addr and all auto-learned Mesh VPN / IPv6
-// endpoints concurrently, preferring LAN when reachable and seamlessly failing over to Tailscale /
-// EasyTier / ZeroTier / WireGuard / Public IPv6 when across routers or away from home!
+// Try the last reachable address and alternate LAN interfaces in parallel.
 func (d *daemonController) probeSavedDevice(ctx context.Context, saved SavedDevice, checkAuth bool) ProbeResult {
 	return d.probeDeviceRoutes(ctx, saved, checkAuth, "")
 }
@@ -1277,42 +1161,31 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 			skippedSelf[key] = true
 			return
 		}
-		if kind == "" || label == "" {
-			k, l := resolveRouteMeta(norm, saved.Endpoints)
-			if kind == "" {
-				kind = k
-			}
-			if label == "" {
-				label = l
-			}
-		}
+		kind, label = protocol.ClassifyHostAddr(norm)
 		cands = append(cands, cand{addr: norm, kind: kind, label: label})
 	}
 
 	// Primary saved address first, then all learned endpoints (sorted by priority)
 	if saved.Addr != "" {
-		k, l := resolveRouteMeta(saved.Addr, saved.Endpoints)
+		k, l := protocol.ClassifyHostAddr(saved.Addr)
 		addCand(saved.Addr, k, l)
 	}
 	for _, ep := range saved.Endpoints {
 		addCand(ep.Addr, ep.Kind, ep.Label)
-	}
-	if saved.Relay.Valid() && peer.ValidID(saved.PeerID) {
-		addCand(peer.RelayAddr(saved.PeerID), "relay", "异地中继")
 	}
 	if len(cands) == 0 {
 		if len(skippedSelf) > 0 {
 			return ProbeResult{
 				Online:    false,
 				ErrorCode: "host_mismatch",
-				ErrorHint: "该设备上次记录的地址已被本机占用（组网或局域网 IP 已重新分配），请等待对方上线后刷新，或点击「改地址」更新",
+				ErrorHint: "该设备上次记录的地址已被本机占用（局域网 IP 已重新分配），请等待对方上线后刷新，或通过「更多 → 编辑设备信息」更新地址",
 			}
 		}
 		return ProbeResult{Online: false, ErrorCode: "invalid", ErrorHint: "设备地址为空"}
 	}
 	if len(cands) == 1 {
 		res := d.inspectHost(ctx, cands[0].addr, saved.auth(), checkAuth, expectedHost)
-		if res.NetworkKind == "" || res.NetworkLabel == "" || (res.NetworkLabel == "虚拟组网" && cands[0].label != "") {
+		if res.NetworkKind == "" || res.NetworkLabel == "" {
 			res.NetworkKind = cands[0].kind
 			res.NetworkLabel = cands[0].label
 		}
@@ -1331,33 +1204,7 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 	replies := make(chan ProbeResult, len(cands))
 	for _, c := range cands {
 		go func() {
-			// Avoid allocating a public tunnel when the LAN path is healthy.
-			if c.kind == "relay" || strings.HasSuffix(c.addr, ".airpane.invalid:9477") {
-				select {
-				case <-pCtx.Done():
-					replies <- ProbeResult{ActiveAddr: c.addr}
-					return
-				case <-time.After(150 * time.Millisecond):
-				}
-			}
 			res := d.inspectHost(pCtx, c.addr, saved.auth(), checkAuth, expectedHost)
-			// Preserve explicit saved endpoint metadata (e.g. ZeroTier/EasyTier/WireGuard RFC1918 IPs
-			// or Tailscale) whenever the host's /api/info didn't already supply a specific endpoint match.
-			hasExplicitInfoMatch := false
-			if res.Info != nil {
-				for _, ep := range res.Info.Endpoints {
-					if strings.EqualFold(normalizeHostAddr(ep.Addr), c.addr) && ep.Kind != "" {
-						hasExplicitInfoMatch = true
-						break
-					}
-				}
-			}
-			if !hasExplicitInfoMatch && c.kind != "" && res.NetworkKind != "relay" {
-				res.NetworkKind = c.kind
-				if c.label != "" {
-					res.NetworkLabel = c.label
-				}
-			}
 			replies <- res
 		}()
 	}
@@ -1379,8 +1226,7 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 			}
 			continue
 		}
-		// Once an authenticated LAN path wins, unreachable VPNs must not hold
-		// the user at the Connect button for their entire timeout.
+		// Stop waiting on stale addresses as soon as a new path is authenticated.
 		if r.AuthOK && r.NetworkKind == "lan" && r.ActiveAddr != failedAddr {
 			bestIdx = i
 			break
@@ -1390,7 +1236,7 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 			continue
 		}
 		cur := results[bestIdx]
-		// Prefer verified authenticated endpoints first, then higher-priority (lower number) route, tie-break by RTT.
+		// Prefer authenticated endpoints and avoid the failed address before comparing RTT.
 		if r.AuthOK != cur.AuthOK {
 			if r.AuthOK {
 				bestIdx = i
@@ -1403,9 +1249,7 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 			}
 			continue
 		}
-		curPrio := endpointPriorityForKind(cur.NetworkKind)
-		newPrio := endpointPriorityForKind(r.NetworkKind)
-		if newPrio < curPrio || (newPrio == curPrio && r.RTTMs < cur.RTTMs) {
+		if r.RTTMs < cur.RTTMs {
 			bestIdx = i
 		}
 	}
@@ -1417,9 +1261,9 @@ func (d *daemonController) probeDeviceRoutes(ctx context.Context, saved SavedDev
 		}
 		return best
 	}
-	// None online: preserve diagnostic from policy/NAT/firewall first, then host mismatch, else primary candidate.
+	// Prefer actionable diagnostics over a stale primary address.
 	for _, r := range results {
-		if r.ErrorCode == "policy_blocked" || r.ErrorCode == "nat_isolated" || r.ErrorCode == "firewall_blocked" {
+		if r.ErrorCode == "policy_blocked" || r.ErrorCode == "firewall_blocked" {
 			return r
 		}
 	}
@@ -1461,18 +1305,12 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 	upd := updater.NewManager()
 	upd.SetRelaunchArgs(relaunchArgs)
 
-	meshMgr := mesh.NewManager("", job, func() {
-		srv.Snapshot(true)
-	})
-	defer meshMgr.Shutdown()
-
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
 		srv:        srv,
 		local:      srv.Identity(),
 		devices:    LoadDeviceStore(),
 		upd:        upd,
-		mesh:       meshMgr,
 		childJob:   job,
 		hubToken:   generateHubToken(),
 		quitCh:     make(chan struct{}),
@@ -1518,13 +1356,21 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 
 	// Start pure-Go native Windows system tray icon
 	snap := srv.Snapshot(false)
+	trayTip := func(ip string) string {
+		if ip == "" {
+			return "AirPane · 未连接局域网"
+		}
+		return "AirPane · " + net.JoinHostPort(ip, strconv.Itoa(snap.Port)) + " (后台轻量化运行)"
+	}
 	lastTipIP := snap.LANIP
 	tray := winapi.StartSystemTray(winapi.TrayCallbacks{
-		Tooltip: fmt.Sprintf("AirPane · %s:%d (后台轻量化运行)", lastTipIP, snap.Port),
+		Tooltip: trayTip(lastTipIP),
 		OnOpen:  ctrl.openOrFocusHub,
 		OnCopy: func() {
 			s := srv.Snapshot(false)
-			_ = winapi.WriteClipboardText(fmt.Sprintf("%s:%d  PIN:%s", s.LANIP, s.Port, s.PIN))
+			if s.LANIP != "" {
+				_ = winapi.WriteClipboardText(net.JoinHostPort(s.LANIP, strconv.Itoa(s.Port)) + "  PIN:" + s.PIN)
+			}
 		},
 		OnQuit: ctrl.triggerQuit,
 	})
@@ -1539,17 +1385,14 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 					return
 				case <-tk.C:
 					s := srv.Snapshot(false)
-					if s.LANIP != "" && s.LANIP != lastTipIP {
+					if s.LANIP != lastTipIP {
 						lastTipIP = s.LANIP
-						tray.UpdateTooltip(fmt.Sprintf("AirPane · %s:%d (后台轻量化运行)", s.LANIP, s.Port))
+						tray.UpdateTooltip(trayTip(lastTipIP))
 					}
 				}
 			}
 		}()
 	}
-
-	// Cleanly resume built-in EasyTier if the user enabled auto-start (0 popups when elevated)
-	meshMgr.MaybeAutoStart()
 
 	if !startInTray {
 		ctrl.openOrFocusHub()
@@ -1580,7 +1423,7 @@ func (d *daemonController) wrapIPC(next http.Handler) http.Handler {
 		}
 		// Require POST for all mutating endpoints (except explicit read-only GET routes)
 		switch r.URL.Path {
-		case "/api/hub/state", "/api/hub/thumbnail", "/api/hub/update/status", "/api/hub/prefs", "/api/hub/mesh/status":
+		case "/api/hub/state", "/api/hub/thumbnail", "/api/hub/update/status", "/api/hub/prefs":
 		default:
 			if r.Method != http.MethodPost {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1593,81 +1436,31 @@ func (d *daemonController) wrapIPC(next http.Handler) http.Handler {
 
 func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.DiscoveryPacket, saved *SavedDevice) (protocol.DiscoveryPacket, ProbeResult, string) {
 	remoteIP := strings.TrimSpace(h.IP)
-	reportedIP := strings.TrimSpace(h.ReportedIP)
 	port := h.Port
 	if port <= 0 {
 		port = protocol.DefaultHTTPPort
 		h.Port = port
 	}
-	pin := ""
-	if saved != nil {
-		pin = saved.auth()
+	// Discovery can suggest a key, but it can never replace a saved one.
+	id := h.PeerID
+	if saved != nil && saved.PeerID != "" {
+		id = saved.PeerID
 	}
 	candAddr := net.JoinHostPort(remoteIP, strconv.Itoa(port))
 
 	pCtx, cancel := context.WithTimeout(ctx, 2200*time.Millisecond)
-	res := d.probeHost(pCtx, candAddr, pin, pin != "")
+	var res ProbeResult
+	if id != "" && d.local != nil {
+		// Check the identity on the responding interface without replaying a PIN.
+		res = d.secureProbe(pCtx, candAddr, id, "", "")
+		d.rememberProbe(res)
+	} else {
+		res = d.probeHost(pCtx, candAddr, "", false)
+	}
 	cancel()
 
 	if res.Online {
-		if h.NetworkKind != "" && (res.NetworkKind == "" || res.NetworkKind == "lan" || res.NetworkLabel == "虚拟组网") {
-			res.NetworkKind = h.NetworkKind
-			res.NetworkLabel = h.NetworkLabel
-		}
-		d.clearNATHint(candAddr)
-		if reportedIP != "" {
-			d.clearNATHint(net.JoinHostPort(reportedIP, strconv.Itoa(port)))
-		}
 		return h, res, candAddr
-	}
-
-	// If UDP remote source IP differs from the host's self-reported IP (e.g. secondary NAT router or routed VLAN),
-	// try the host's self-reported IP before diagnosing NAT isolation.
-	if reportedIP != "" && reportedIP != remoteIP {
-		repAddr := net.JoinHostPort(reportedIP, strconv.Itoa(port))
-		rCtx, rCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
-		repRes := d.probeHost(rCtx, repAddr, pin, pin != "")
-		rCancel()
-		if repRes.Online {
-			h.IP = reportedIP
-			h.ReportedIP = ""
-			d.clearNATHint(candAddr)
-			d.clearNATHint(repAddr)
-			return h, repRes, repAddr
-		}
-
-		// Both router WAN IP and host's private IP are unreachable over HTTP -> confirmed secondary NAT isolation.
-		// Display the host's real self-reported IP instead of the router's WAN IP, and self-heal saved router IPs!
-		h.IP = reportedIP
-		h.ReportedIP = reportedIP
-		nh := natDiscoveryHint{
-			Hostname:   h.Hostname,
-			ReportedIP: reportedIP,
-			GatewayIP:  remoteIP,
-			Port:       port,
-			SeenAt:     time.Now(),
-		}
-		d.setNATHint(repAddr, nh)
-		d.setNATHint(candAddr, nh)
-
-		saveAddr := ""
-		if saved == nil || strings.TrimSpace(saved.Addr) == "" || strings.EqualFold(normalizeHostAddr(saved.Addr), normalizeHostAddr(candAddr)) {
-			saveAddr = repAddr
-		}
-		natRes := ProbeResult{
-			Online:       false,
-			ActiveAddr:   repAddr,
-			NetworkKind:  "lan",
-			NetworkLabel: "局域网",
-			Hostname:     h.Hostname,
-			Version:      h.Version,
-			Error:        res.Error,
-			ErrorCode:    "nat_isolated",
-			ReportedIP:   reportedIP,
-			NATGatewayIP: remoteIP,
-			ErrorHint:    buildNATIsolatedHint(h.Hostname, reportedIP, remoteIP, port),
-		}
-		return h, natRes, saveAddr
 	}
 
 	// Same-subnet UDP reply arrived, so the host IS powered on and running AirPane,
@@ -1679,7 +1472,7 @@ func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.
 	if res.ErrorCode == "timeout" {
 		res.ErrorCode = "firewall_blocked"
 		res.ErrorHint = fmt.Sprintf(
-			"已找到 %s（%s），但连接被拦住了：通常是被控端的 Windows 防火墙没放行。请在被控端「本机被控」里点一下「一键配置防火墙」再试。",
+			"已找到 %s（%s），但设备端口没有响应。请在对方电脑点击「这台电脑」旁的「允许连接」后重试。",
 			hostLabel, candAddr,
 		)
 	}
@@ -1724,9 +1517,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			"prefs":           protocol.LoadUIPrefs(),
 			"current_version": protocol.Version,
 		}
-		if d.mesh != nil {
-			resp["mesh"] = d.mesh.Status(force)
-		}
 		writeJSON(w, resp)
 	})
 
@@ -1735,26 +1525,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		snap := d.srv.Snapshot(false)
 		selfIPs, _, _, _ := d.getSelfIdentity()
 
-		// Concurrently discover: (1) LAN + ZeroTier UDP hosts AND (2) Tailscale / EasyTier Mesh peers!
-		var (
-			found     []protocol.DiscoveryPacket
-			meshPeers []discovery.MeshPeer
-			discWg    sync.WaitGroup
-		)
-		discWg.Add(2)
-		go func() {
-			defer discWg.Done()
-			found = discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 900*time.Millisecond)
-		}()
-		go func() {
-			defer discWg.Done()
-			meshPeers = discovery.DiscoverMeshPeers(r.Context(), protocol.DefaultHTTPPort)
-		}()
-		discWg.Wait()
-
+		found := discovery.DiscoverHosts(protocol.DefaultDiscoverPort, 700*time.Millisecond)
 		now := time.Now().Unix()
 
-		// Filter out THIS PC first (check exact MAC or any local LAN/Mesh/IPv6 IP membership)
 		var candidates []protocol.DiscoveryPacket
 		for _, h := range found {
 			if h.Port == snap.Port {
@@ -1764,15 +1537,11 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if h.IP != "" && selfIPs[strings.ToLower(h.IP)] {
 					continue
 				}
-				if h.ReportedIP != "" && selfIPs[strings.ToLower(h.ReportedIP)] {
-					continue
-				}
 			}
 			candidates = append(candidates, h)
 		}
 
-		// Concurrently HTTP-verify every UDP-discovered host so NAT-rewritten router IPs or firewalled
-		// hosts NEVER masquerade as "online" and NEVER overwrite saved addresses with a router WAN IP!
+		// Verify the datagram source before updating any saved address.
 		savedSnapshot := d.devices.List()
 		// A periodic scan checks reachability only. Replaying a PIN that was
 		// changed on the other PC would otherwise cause a lockout.
@@ -1795,10 +1564,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}
 			portStr := strconv.Itoa(port)
 			hAddr := normalizeHostAddr(net.JoinHostPort(h.IP, portStr))
-			repAddr := ""
-			if h.ReportedIP != "" {
-				repAddr = normalizeHostAddr(net.JoinHostPort(h.ReportedIP, portStr))
-			}
 			for i := range savedSnapshot {
 				sv := &savedSnapshot[i]
 				if h.PeerID != "" && sv.PeerID != "" && sv.PeerID != h.PeerID {
@@ -1822,7 +1587,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if h.PeerID != "" && sv.PeerID != "" && sv.PeerID != h.PeerID {
 					continue
 				}
-				if (deviceHasAddr(*sv, hAddr) || (repAddr != "" && deviceHasAddr(*sv, repAddr))) && !identityConflicts(h.MAC, h.Hostname, sv.MAC, sv.Hostname) {
+				if deviceHasAddr(*sv, hAddr) && !identityConflicts(h.MAC, h.Hostname, sv.MAC, sv.Hostname) {
 					return sv
 				}
 			}
@@ -1849,66 +1614,9 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}()
 		}
 
-		// Concurrently verify online Tailscale / EasyTier Mesh peers for AirPane Host availability!
-		var meshCandidates []discovery.MeshPeer
-		for _, mp := range meshPeers {
-			if mp.IP == "" || selfIPs[strings.ToLower(mp.IP)] {
-				continue
-			}
-			meshCandidates = append(meshCandidates, mp)
-		}
-		if len(meshCandidates) > 24 {
-			meshCandidates = meshCandidates[:24]
-		}
-		meshVerified := make([]verifiedHost, len(meshCandidates))
-		for i, mp := range meshCandidates {
-			i, mp := i, mp
-			pkt := protocol.DiscoveryPacket{
-				Hostname:     mp.Hostname,
-				IP:           mp.IP,
-				Port:         mp.Port,
-				NetworkKind:  mp.NetworkKind,
-				NetworkLabel: mp.NetworkLabel,
-			}
-			sv := findSaved(pkt)
-			vWg.Add(1)
-			go func() {
-				defer vWg.Done()
-				defer func() { _ = recover() }()
-				addr := net.JoinHostPort(mp.IP, strconv.Itoa(mp.Port))
-				pin := ""
-				if sv != nil {
-					pin = sv.auth()
-				}
-				pCtx, cancel := context.WithTimeout(r.Context(), 2400*time.Millisecond)
-				pr := d.probeHost(pCtx, addr, pin, pin != "")
-				cancel()
-				if !pr.Online {
-					return
-				}
-				pr.NetworkKind = mp.NetworkKind
-				pr.NetworkLabel = mp.NetworkLabel
-				if pr.Hostname != "" {
-					pkt.Hostname = pr.Hostname
-				}
-				if pr.Version != "" {
-					pkt.Version = pr.Version
-				}
-				if pr.Info != nil {
-					pkt.MAC = pr.Info.MAC
-					pkt.DisplayCount = len(pr.Info.Displays)
-					pkt.BackendLabel = pr.Info.Caps.BackendLabel
-					if len(pr.Info.Displays) > 0 {
-						pkt.GPU = pr.Info.Displays[0].AdapterName
-					}
-				}
-				meshVerified[i] = verifiedHost{pkt: pkt, probe: pr, saved: sv, saveAddr: addr}
-			}()
-		}
 		vWg.Wait()
 
-		live := make([]protocol.DiscoveryPacket, 0, len(verified)+len(meshVerified))
-		liveOnlineHostnames := make(map[string]bool)
+		live := make([]protocol.DiscoveryPacket, 0, len(verified))
 		matchedSavedIDs := make(map[string]bool)
 		onlineSavedIDs := make(map[string]bool)
 		probes := make(map[string]ProbeResult)
@@ -1919,9 +1627,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				continue
 			}
 			live = append(live, h)
-			if vh.probe.Online && h.Hostname != "" {
-				liveOnlineHostnames[strings.ToLower(h.Hostname)] = true
-			}
 			if vh.saved != nil {
 				sv := vh.saved
 				matchedSavedIDs[sv.ID] = true
@@ -1947,7 +1652,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 					Version:      h.Version,
 					LastSeen:     now,
 				}
-				// Only update saved Addr if verified reachable or self-healing a stale router WAN IP!
 				if vh.saveAddr != "" {
 					updDev.Addr = vh.saveAddr
 				}
@@ -1963,92 +1667,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			}
 		}
 
-		replaceOrAppendLive := func(pkt protocol.DiscoveryPacket) {
-			for i := range live {
-				cur := live[i]
-				sameMAC := pkt.MAC != "" && cur.MAC != "" && strings.EqualFold(pkt.MAC, cur.MAC)
-				sameHost := pkt.Hostname != "" && cur.Hostname != "" && strings.EqualFold(pkt.Hostname, cur.Hostname)
-				sameAddr := pkt.IP != "" && cur.IP != "" && strings.EqualFold(pkt.IP, cur.IP) && pkt.Port == cur.Port
-				if sameMAC || sameHost || sameAddr {
-					live[i] = pkt
-					return
-				}
-			}
-			live = append(live, pkt)
-		}
-
-		// Merge verified online Mesh peers (Tailscale / EasyTier):
-		// - If the same computer is ALREADY online on physical LAN, keep LAN as primary (and just record the Mesh endpoint!).
-		// - If the computer was NAT-isolated / unreachable on LAN, seamlessly promote the working Mesh route to ONLINE!
-		for _, vh := range meshVerified {
-			h := vh.pkt
-			if !vh.probe.Online || h.IP == "" {
-				continue
-			}
-			meshAddr := net.JoinHostPort(h.IP, strconv.Itoa(h.Port))
-			meshEP := protocol.NetworkEndpoint{
-				Kind:      h.NetworkKind,
-				Label:     h.NetworkLabel,
-				IP:        h.IP,
-				Addr:      meshAddr,
-				Encrypted: true,
-				Priority:  endpointPriorityForKind(h.NetworkKind),
-			}
-			if vh.saved != nil {
-				sv := vh.saved
-				if onlineSavedIDs[sv.ID] {
-					// Already online via LAN; simply learn the Mesh endpoint for future away-from-home failover!
-					if !background {
-						d.devices.Upsert(SavedDevice{ID: sv.ID, Endpoints: []protocol.NetworkEndpoint{meshEP}})
-					}
-					continue
-				}
-				matchedSavedIDs[sv.ID] = true
-				onlineSavedIDs[sv.ID] = true
-				probes[sv.ID] = vh.probe
-				replaceOrAppendLive(h)
-				if background {
-					continue
-				}
-				alias := sv.Alias
-				if alias == "" || strings.EqualFold(normalizeHostAddr(alias), normalizeHostAddr(sv.Addr)) {
-					alias = h.Hostname
-				}
-				eps := []protocol.NetworkEndpoint{meshEP}
-				if vh.probe.Info != nil {
-					eps = append(eps, vh.probe.Info.Endpoints...)
-				}
-				d.devices.Upsert(SavedDevice{
-					ID:           sv.ID,
-					Alias:        alias,
-					Hostname:     h.Hostname,
-					Addr:         meshAddr,
-					Endpoints:    eps,
-					MAC:          h.MAC,
-					GPU:          h.GPU,
-					BackendLabel: h.BackendLabel,
-					DisplayCount: h.DisplayCount,
-					Version:      h.Version,
-					LastSeen:     now,
-				})
-			} else {
-				if h.Hostname != "" && liveOnlineHostnames[strings.ToLower(h.Hostname)] {
-					continue
-				}
-				replaceOrAppendLive(h)
-				id := normalizeDeviceID(SavedDevice{
-					MAC:      h.MAC,
-					Hostname: h.Hostname,
-					Addr:     meshAddr,
-				})
-				if prev, exists := probes[id]; !exists || !prev.Online {
-					probes[id] = vh.probe
-				}
-			}
-		}
-
-		// Also concurrently multi-route probe saved devices that aren't online yet
-		// (handles cross-subnet, saved Tailscale/ZeroTier/EasyTier/IPv6 alternate endpoints, or custom ports!).
+		// Also try saved LAN addresses when broadcast is blocked.
 		savedList := d.devices.List()
 		var pMu sync.Mutex
 		var wg sync.WaitGroup
@@ -2057,7 +1676,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				continue
 			}
 			// If UDP already failed on LAN yet device has NO alternate endpoints, keep the fresh LAN diagnostic!
-			if matchedSavedIDs[sv.ID] && len(sv.Endpoints) <= 1 && !sv.Relay.Valid() {
+			if matchedSavedIDs[sv.ID] && len(sv.Endpoints) <= 1 {
 				continue
 			}
 			sv := sv
@@ -2104,7 +1723,23 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		if req.Token != "" && peer.ValidID(req.PeerID) {
 			ctx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
 			defer cancel()
-			writeJSON(w, d.secureProbe(ctx, normalizeHostAddr(req.Addr), req.PeerID, "", req.Token, peer.Relay{}))
+			writeJSON(w, d.secureProbe(ctx, normalizeHostAddr(req.Addr), req.PeerID, "", req.Token))
+			return
+		}
+		if req.PeerID != "" {
+			// The user selected a particular device. Never look up a different
+			// key by IP between discovery and submission of the PIN.
+			if saved, ok := d.devices.Get(req.DeviceID); ok && saved.PeerID != "" && saved.PeerID != req.PeerID {
+				writeJSON(w, ProbeResult{ErrorCode: "host_mismatch", ErrorHint: "设备身份不匹配，请重新选择电脑"})
+				return
+			}
+			pin := strings.TrimSpace(req.PIN)
+			if authID(pin) != "" {
+				pin = ""
+			}
+			res := d.secureProbe(r.Context(), req.Addr, req.PeerID, pin, "")
+			d.rememberProbe(res)
+			writeJSON(w, res)
 			return
 		}
 		if req.ExpectedHost != "" {
@@ -2118,7 +1753,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 				if strings.TrimSpace(req.PIN) != "" {
 					sv.PIN = strings.TrimSpace(req.PIN)
 					if authID(sv.PIN) == "" && sv.PeerID != "" {
-						res := d.secureProbe(r.Context(), sv.Addr, sv.PeerID, sv.PIN, "", sv.Relay)
+						res := d.secureProbe(r.Context(), sv.Addr, sv.PeerID, sv.PIN, "")
 						writeJSON(w, res)
 						return
 					}
@@ -2151,9 +1786,8 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 		cli := d.httpCli
 		if id := authID(pin); id != "" {
-			saved, _ := d.savedPeer(id)
 			req.URL.Scheme = "https"
-			cli = &http.Client{Transport: d.srv.Identity().Transport(id, saved.Relay), Timeout: 6 * time.Second}
+			cli = &http.Client{Transport: d.srv.Identity().Transport(id), Timeout: 6 * time.Second}
 			defer cli.CloseIdleConnections()
 		} else if pin != "" {
 			req.Header.Set("X-AirPane-PIN", pin)
@@ -2187,14 +1821,17 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			BackendLabel string                     `json:"backend_label"`
 			DisplayCount int                        `json:"display_count"`
 			Endpoints    []protocol.NetworkEndpoint `json:"endpoints"`
-			Relay        peer.Relay                 `json:"relay"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
+		if req.Addr != nil && normalizeHostAddr(*req.Addr) == "" {
+			writeJSON(w, map[string]any{"ok": false, "error": lan.ErrOutside.Error()})
+			return
+		}
 		if req.ID != "" {
-			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount, req.Endpoints, req.Relay); ok {
+			if updated, ok := d.devices.Patch(req.ID, req.Alias, req.PIN, req.Addr, req.MAC, req.Favorite, req.Hostname, req.GPU, req.BackendLabel, req.DisplayCount, req.Endpoints); ok {
 				writeJSON(w, map[string]any{"ok": true, "device": updated, "devices": d.devices.List()})
 				return
 			}
@@ -2221,7 +1858,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		dev.BackendLabel = req.BackendLabel
 		dev.DisplayCount = req.DisplayCount
 		dev.Endpoints = req.Endpoints
-		dev.Relay = req.Relay
 		saved := d.devices.Upsert(dev)
 		writeJSON(w, map[string]any{"ok": true, "device": saved, "devices": d.devices.List()})
 	})
@@ -2332,7 +1968,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		}
 		dev, ok := d.devices.Get(req.ID)
 		addr := normalizeHostAddr(req.Addr)
-		if !ok || !deviceHasAddr(dev, addr) {
+		if !ok || !lan.AllowedAddr(addr) || !deviceHasAddr(dev, addr) {
 			writeJSON(w, map[string]any{"ok": false, "error": "请先保存这台电脑"})
 			return
 		}
@@ -2351,18 +1987,13 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			AutoPrivacyScreen bool   `json:"auto_privacy_screen"`
 			AudioEnabled      bool   `json:"audio_enabled"`
 			PreventSleep      bool   `json:"prevent_sleep"`
-			LANAndVPNOnly     *bool  `json:"lan_and_vpn_only"`
 			ReceiveDir        string `json:"receive_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		lanOnly := d.srv.ConfigStore().Get().LANAndVPNOnly
-		if req.LANAndVPNOnly != nil {
-			lanOnly = *req.LANAndVPNOnly
-		}
-		if err := d.srv.UpdateAccess(req.PIN, req.AllowControl, req.AllowPreview, req.AutoPrivacyScreen, req.AudioEnabled, req.PreventSleep, lanOnly, req.ReceiveDir, req.PairedOnly); err != nil {
+		if err := d.srv.UpdateAccess(req.PIN, req.AllowControl, req.AllowPreview, req.AutoPrivacyScreen, req.AudioEnabled, req.PreventSleep, req.ReceiveDir, req.PairedOnly); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
@@ -2411,9 +2042,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		err := winapi.RequestInstallElevatedTask(req.Enable)
 		d.srv.InvalidateTaskCache()
-		if d.mesh != nil {
-			d.mesh.InvalidateTaskCache()
-		}
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -2421,18 +2049,32 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
-	mux.HandleFunc("/api/hub/host/firewall", func(w http.ResponseWriter, r *http.Request) {
-		snap := d.srv.Snapshot(false)
-		cfg := d.srv.ConfigStore().Get()
-		activePort := snap.Port
-		if activePort <= 0 {
-			activePort = cfg.Port
+	mux.HandleFunc("/api/hub/host/network", func(w http.ResponseWriter, r *http.Request) {
+		access, err := d.srv.LANPorts().Inspect()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "无法检查 Windows 网络和防火墙，请稍后重试。"})
+			return
 		}
-		if err := winapi.RequestConfigureFirewall(
-			[]int{cfg.Port, activePort},
-			[]int{cfg.DiscoverPort, protocol.DefaultWebRTCUDPPort},
-		); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, map[string]any{"ok": true, "access": access})
+	})
+
+	mux.HandleFunc("/api/hub/host/firewall", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Confirm bool   `json:"confirm"`
+			Token   string `json:"token"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil ||
+			!req.Confirm || len(req.Token) != 64 {
+			http.Error(w, "请先确认当前网络", http.StatusBadRequest)
+			return
+		}
+		if !d.networkMu.TryLock() {
+			writeJSON(w, map[string]any{"ok": false, "error": "正在等待 Windows 确认，请勿重复操作。"})
+			return
+		}
+		defer d.networkMu.Unlock()
+		if err := d.srv.LANPorts().Request(req.Token); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "changed": errors.Is(err, winapi.ErrNetworkChanged)})
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true})
@@ -2511,311 +2153,13 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
-	// Built-in EasyTier mesh VPN management endpoints (on-demand download + independent process)
-	mux.HandleFunc("/api/hub/mesh/status", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		force := r.URL.Query().Get("refresh") == "1"
-		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(force)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/start", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		downloading, err := d.mesh.StartOrInstall()
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "downloading": downloading, "status": d.mesh.Status(true)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/stop", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		if err := d.mesh.Stop(); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/join", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req struct {
-			InviteCode string `json:"invite_code"`
-			Passphrase string `json:"passphrase"`
-			Server     string `json:"server"`
-			AutoStart  *bool  `json:"auto_start"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		startNow := true
-		if req.AutoStart != nil {
-			startNow = *req.AutoStart
-		}
-		if strings.TrimSpace(req.Passphrase) != "" {
-			srvLabel, downloading, err := d.mesh.JoinWithPassphraseAndServer(req.Passphrase, req.Server, startNow)
-			if err != nil {
-				writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
-				return
-			}
-			writeJSON(w, map[string]any{
-				"ok":          true,
-				"mode":        "passphrase",
-				"server":      srvLabel,
-				"downloading": downloading,
-				"status":      d.mesh.Status(true),
-			})
-			return
-		}
-		payload, downloading, err := d.mesh.JoinWithPayload(req.InviteCode, startNow)
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		resp := map[string]any{
-			"ok":          true,
-			"mode":        "invite",
-			"downloading": downloading,
-			"status":      d.mesh.Status(true),
-		}
-		if payload.PIN != "" || payload.Hostname != "" || payload.LANAddr != "" || payload.VirtualIP != "" {
-			resp["hint"] = map[string]any{
-				"peer_id":    payload.PeerID,
-				"token":      payload.Token,
-				"pin":        payload.PIN,
-				"hostname":   payload.Hostname,
-				"lan_addr":   payload.LANAddr,
-				"virtual_ip": payload.VirtualIP,
-			}
-		}
-		writeJSON(w, resp)
-	})
-
-	mux.HandleFunc("/api/hub/mesh/share-code", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req struct {
-			IncludePIN bool  `json:"include_pin"`
-			AutoStart  *bool `json:"auto_start"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		autoStart := true
-		if req.AutoStart != nil {
-			autoStart = *req.AutoStart
-		}
-		var downloading bool
-		st := d.mesh.Status(false)
-		if autoStart && !st.Running {
-			var err error
-			downloading, err = d.mesh.StartOrInstall()
-			st = d.mesh.Status(true)
-			if err != nil {
-				writeJSON(w, map[string]any{"ok": false, "downloading": downloading, "error": err.Error(), "status": st})
-				return
-			}
-		}
-		snap := d.srv.Snapshot(false)
-		meta := mesh.InviteMeta{
-			Hostname: strings.TrimSpace(snap.Hostname),
-		}
-		if req.IncludePIN {
-			meta.PIN = strings.TrimSpace(snap.PIN)
-		} else {
-			meta.PeerID = snap.PeerID
-			meta.Token = d.local.Invite()
-		}
-		if snap.LANIP != "" && snap.Port > 0 {
-			meta.LANAddr = net.JoinHostPort(strings.TrimSpace(snap.LANIP), strconv.Itoa(snap.Port))
-		}
-		if st.VirtualIP != "" && snap.Port > 0 {
-			meta.VirtualIP = net.JoinHostPort(strings.TrimSpace(st.VirtualIP), strconv.Itoa(snap.Port))
-		}
-		code := d.mesh.BuildShareCode(meta)
-		writeJSON(w, map[string]any{
-			"ok":          code != "",
-			"code":        code,
-			"downloading": downloading,
-			"status":      st,
-		})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/rotate", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		if err := d.mesh.RotateCredentials(); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/config", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req mesh.ConfigPatch
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		if err := d.mesh.UpdateConfig(req); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/refresh-peers", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		peers, err := d.mesh.RefreshCommunityPeers(r.Context())
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "peers": peers, "status": d.mesh.Status(true)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/relay-guide", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req struct {
-			Server    string `json:"server"`
-			Secret    string `json:"secret"`
-			Whitelist *bool  `json:"whitelist"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		wl := true
-		if req.Whitelist != nil {
-			wl = *req.Whitelist
-		}
-		guide, err := d.mesh.BuildRelayGuide(req.Server, req.Secret, wl)
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "guide": guide, "status": d.mesh.Status(false)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/probe-peer", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req struct {
-			Server string `json:"server"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		res, err := d.mesh.ProbeRelayServer(r.Context(), req.Server)
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "result": res})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/download", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req struct {
-			AutoStart bool `json:"auto_start"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := d.mesh.StartDownload(req.AutoStart); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(false)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(false)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/cancel", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh != nil {
-			d.mesh.CancelDownload()
-		}
-		writeJSON(w, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/import", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		var req struct {
-			ZipPath string `json:"zip_path"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid json", http.StatusBadRequest)
-			return
-		}
-		ver, err := d.mesh.ImportZip(req.ZipPath)
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "version": ver, "status": d.mesh.Status(true)})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/open-dir", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		dir := d.mesh.InstallDir()
-		_ = os.MkdirAll(dir, 0o755)
-		cmd := exec.Command("explorer.exe", dir)
-		if cmd.Start() == nil {
-			go func() { _ = cmd.Wait() }()
-		}
-		writeJSON(w, map[string]any{"ok": true})
-	})
-
-	mux.HandleFunc("/api/hub/mesh/uninstall", func(w http.ResponseWriter, r *http.Request) {
-		if d.mesh == nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "mesh manager unavailable"})
-			return
-		}
-		if err := d.mesh.Uninstall(); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": d.mesh.Status(true)})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true, "status": d.mesh.Status(true)})
-	})
-
 	mux.HandleFunc("/api/hub/open-url", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			URL string `json:"url"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		u, err := url.Parse(strings.TrimSpace(req.URL))
-		allowedPath := u != nil && (u.Path == "/Hukerr/airpane" || strings.HasPrefix(u.Path, "/Hukerr/airpane/") ||
-			u.Path == "/EasyTier/EasyTier" || strings.HasPrefix(u.Path, "/EasyTier/EasyTier/"))
+		allowedPath := u != nil && (u.Path == "/Hukerr/airpane" || strings.HasPrefix(u.Path, "/Hukerr/airpane/"))
 		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || !allowedPath {
 			http.Error(w, "url not allowed", http.StatusBadRequest)
 			return

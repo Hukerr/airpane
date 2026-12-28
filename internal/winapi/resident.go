@@ -466,6 +466,12 @@ func IsCurrentProcessElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
+type helperExitError uint32
+
+func (e helperExitError) Error() string {
+	return fmt.Sprintf("管理员操作返回异常退出码 (%d)", e)
+}
+
 // ShellExecuteRunAs launches an executable with native Windows UAC elevation ("runas")
 // via shell32!ShellExecuteExW — completely avoiding PowerShell or cmd.exe wrappers.
 func ShellExecuteRunAs(exe, params string, wait bool) error {
@@ -509,12 +515,23 @@ func ShellExecuteRunAs(exe, params string, wait bool) error {
 		hProc := windows.Handle(sei.hProcess)
 		defer windows.CloseHandle(hProc)
 		if wait {
-			_, _ = windows.WaitForSingleObject(hProc, 30000)
+			status, err := windows.WaitForSingleObject(hProc, 30000)
+			if err != nil {
+				return err
+			}
+			if status != windows.WAIT_OBJECT_0 {
+				return fmt.Errorf("等待管理员操作超时，请稍后重新检查")
+			}
 			var exitCode uint32
-			if err := windows.GetExitCodeProcess(hProc, &exitCode); err == nil && exitCode != 0 {
-				return fmt.Errorf("提权操作返回异常退出码 (%d)", exitCode)
+			if err := windows.GetExitCodeProcess(hProc, &exitCode); err != nil {
+				return err
+			}
+			if exitCode != 0 {
+				return helperExitError(exitCode)
 			}
 		}
+	} else if wait {
+		return fmt.Errorf("无法确认管理员操作是否完成，请重新检查")
 	}
 	return nil
 }
@@ -550,70 +567,6 @@ func parsePortList(csv string) ([]int, error) {
 		}
 	}
 	return out, nil
-}
-
-// RequestConfigureFirewall prompts once for native UAC elevation on AirPane.exe itself
-// and applies inbound TCP/UDP/program firewall rules via netsh.exe (zero PowerShell).
-func RequestConfigureFirewall(tcpPorts, udpPorts []int) error {
-	exePath, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	tcpCSV := formatUniquePorts(tcpPorts)
-	udpCSV := formatUniquePorts(udpPorts)
-	if tcpCSV == "" && udpCSV == "" {
-		return fmt.Errorf("没有可放行的有效端口")
-	}
-	args := fmt.Sprintf("--apply-firewall-tcp=%s --apply-firewall-udp=%s", tcpCSV, udpCSV)
-	return ShellExecuteRunAs(exePath, args, true)
-}
-
-// ApplyFirewallRulesLocal runs inside the UAC-elevated AirPane.exe helper to configure
-// Windows Defender Firewall rules directly via netsh.exe for AirPane itself.
-func ApplyFirewallRulesLocal(tcpPortsCSV, udpPortsCSV string) error {
-	tcpPorts, err := parsePortList(tcpPortsCSV)
-	if err != nil {
-		return err
-	}
-	udpPorts, err := parsePortList(udpPortsCSV)
-	if err != nil {
-		return err
-	}
-	exePath, err := os.Executable()
-	if err != nil {
-		return err
-	}
-
-	runNetsh := func(args ...string) error {
-		cmd := exec.Command("netsh.exe", args...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("netsh %v failed: %w (%s)", args, err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	}
-
-	for _, oldRule := range []string{"AirPane Host TCP", "AirPane Host UDP Discover", "AirPane Host WebRTC", "AirPane Host"} {
-		_ = runNetsh("advfirewall", "firewall", "delete", "rule", "name="+oldRule)
-	}
-	if tcpStr := formatUniquePorts(tcpPorts); tcpStr != "" {
-		if err := runNetsh("advfirewall", "firewall", "add", "rule",
-			"name=AirPane Host TCP", "dir=in", "action=allow", "protocol=TCP",
-			"localport="+tcpStr, "profile=any"); err != nil {
-			return err
-		}
-	}
-	if udpStr := formatUniquePorts(udpPorts); udpStr != "" {
-		if err := runNetsh("advfirewall", "firewall", "add", "rule",
-			"name=AirPane Host UDP Discover", "dir=in", "action=allow", "protocol=UDP",
-			"localport="+udpStr, "profile=any"); err != nil {
-			return err
-		}
-	}
-	return runNetsh("advfirewall", "firewall", "add", "rule",
-		"name=AirPane Host WebRTC", "dir=in", "action=allow",
-		"program="+exePath, "profile=any")
 }
 
 const scheduledTaskName = "AirPaneHostResident"

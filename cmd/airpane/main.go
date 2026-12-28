@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -21,7 +22,6 @@ import (
 	"airpane/internal/filesui"
 	"airpane/internal/host"
 	"airpane/internal/hub"
-	"airpane/internal/mesh"
 	"airpane/internal/updater"
 	"airpane/internal/winapi"
 )
@@ -69,7 +69,7 @@ func main() {
 	// Session / Files launch parameters
 	hostAddr := flag.String("host", "", "远端被控端地址，如 192.168.1.100:9477")
 	alias := flag.String("name", "", "远端设备显示名称")
-	profile := flag.String("profile", "", "初始画面模式 (office / game)")
+	profile := flag.String("profile", "", "初始画面模式 (office 办公超清 / remote 省流流畅 / game 游戏高刷)")
 	displayID := flag.Int("display", 1, "初始连接的显示器编号 (1..N)")
 	viewOnly := flag.Bool("view-only", false, "以仅观看模式启动（只看屏幕不发送键鼠）")
 	privacy := flag.Bool("privacy", false, "连接后自动开启被控端隐私屏（黑屏防窥）")
@@ -78,11 +78,9 @@ func main() {
 	remoteDir := flag.String("dir", "", "双栏文件传输的远端初始目录")
 	daemonAPI := flag.String("daemon-api", "", "内部参数：主守护进程本地 IPC 地址")
 	sessionID := flag.String("session-id", "", "内部参数：远控窗口会话标识")
+	allowNetwork := flag.String("allow-lan-network", "", "内部参数：用户确认的本机网络标识")
 	applyFirewallTCP := flag.String("apply-firewall-tcp", "", "内部参数：提权配置本机 TCP 防火墙放行端口")
 	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
-	easyTierSup := flag.Bool("easytier-supervisor", false, "内部参数：提权托管内置 EasyTier 跨网组网进程")
-	easyTierDir := flag.String("easytier-dir", "", "内部参数：EasyTier 数据根目录")
-	easyTierParent := flag.Int("easytier-parent", 0, "内部参数：主守护进程 PID")
 
 	flag.Parse()
 	if *standbyService {
@@ -98,18 +96,18 @@ func main() {
 		return
 	}
 
-	// Role 0: One-shot UAC-elevated firewall helper (runs netsh.exe directly, zero PowerShell)
-	if *applyFirewallTCP != "" || *applyFirewallUDP != "" {
-		if err := winapi.ApplyFirewallRulesLocal(*applyFirewallTCP, *applyFirewallUDP); err != nil {
-			log.Fatalf("配置 Windows 防火墙规则失败: %v", err)
-		}
-		return
-	}
-
-	// Role 0b: UAC-elevated EasyTier mesh supervisor (exits automatically on stop signal or parent daemon exit)
-	if *easyTierSup {
-		if err := mesh.RunSupervisor(*easyTierDir, *easyTierParent); err != nil {
-			log.Fatalf("EasyTier 托管进程退出: %v", err)
+	// Role 0: apply only the specific network the local user approved.
+	if *allowNetwork != "" || *applyFirewallTCP != "" || *applyFirewallUDP != "" {
+		if err := winapi.ApplyLANAccess(*allowNetwork, *applyFirewallTCP, *applyFirewallUDP); err != nil {
+			log.Printf("配置局域网访问失败: %v", err)
+			switch {
+			case errors.Is(err, winapi.ErrNetworkChanged):
+				os.Exit(winapi.NetworkChangedExit)
+			case errors.Is(err, winapi.ErrNetworkPolicy):
+				os.Exit(winapi.NetworkPolicyExit)
+			default:
+				os.Exit(1)
+			}
 		}
 		return
 	}
@@ -160,12 +158,15 @@ func main() {
 	// Role 3: Dedicated Dual-Pane Full-Speed LAN File Manager Window
 	if *filesMode {
 		if bridge == "" {
-			base, closeBridge, err := hub.StandaloneBridge(context.Background(), *hostAddr, *pin)
+			base, id, closeBridge, err := hub.StandaloneBridge(context.Background(), *hostAddr, *pin, "")
 			if err != nil {
 				log.Fatal(err)
 			}
 			defer closeBridge()
 			bridge = base
+			if id != "" {
+				*pin = "cert:" + id
+			}
 		}
 		opts := filesui.Options{
 			Bridge:           bridge,

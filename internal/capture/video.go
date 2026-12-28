@@ -78,7 +78,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	brKbps := min(p.Config.BitrateKbps, maxBR)
 
 	isGame := p.Config.Profile == "game"
-	isRemote := p.Config.Profile == "remote"
+	isLowBandwidth := p.Config.Profile == "remote"
 	isOffice := !isGame
 	drawMouse := "0"
 	if p.Config.DrawMouse != nil && *p.Config.DrawMouse {
@@ -91,20 +91,20 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	midHWBufSize := fmt.Sprintf("%dk", max(brKbps/16, 1200))
 	swBufSize := fmt.Sprintf("%dk", max(brKbps/4, 3000))
 	gop := strconv.Itoa(fps)
-	if isRemote {
-		gop = strconv.Itoa(max(fps*2, 60)) // 2s GOP balances WAN upload savings with fast packet-loss recovery
+	if isLowBandwidth {
+		gop = strconv.Itoa(max(fps*2, 60)) // 2s GOP balances Wi-Fi bandwidth savings with fast packet-loss recovery
 	} else if isOffice {
 		gop = strconv.Itoa(max(fps*5, 300)) // 5s GOP cuts idle IDR storms by 5x!
 	}
 
 	wantHEVC := strings.EqualFold(p.Config.Codec, "h265") || strings.EqualFold(p.Config.Codec, "hevc")
-	modeTag := "游戏极速"
+	modeTag := "游戏高刷"
 	rcTag := "CBR"
-	if isRemote {
-		modeTag = "跨网省流"
+	if isLowBandwidth {
+		modeTag = "省流流畅"
 		rcTag = "VBR"
 	} else if isOffice {
-		modeTag = "办公节能"
+		modeTag = "办公超清"
 		rcTag = "VBR"
 	}
 
@@ -133,7 +133,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		if isOffice {
 			cq := "16"
 			aqStr := "10"
-			if isRemote {
+			if isLowBandwidth {
 				cq = "22"
 				aqStr = "8"
 			}
@@ -192,7 +192,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		}
 		if isOffice {
 			q := "20"
-			if isRemote {
+			if isLowBandwidth {
 				q = "25"
 			}
 			args = append(args, "-global_quality", q, "-maxrate", br, "-bufsize", midHWBufSize)
@@ -244,7 +244,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	}
 
 	x264CRF := "21"
-	if isRemote {
+	if isLowBandwidth {
 		x264CRF = "24"
 	}
 	// Hardened libx264 fallback: dump_extra + high profile + sliced-threads=0 + safe VBV buffer

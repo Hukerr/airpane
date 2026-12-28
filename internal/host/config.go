@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"airpane/internal/peer"
 	"airpane/internal/protocol"
 )
 
@@ -24,9 +23,7 @@ type Config struct {
 	AutoPrivacyScreen bool   `json:"auto_privacy_screen"`
 	AudioEnabled      bool   `json:"audio_enabled"`
 	PreventSleep      bool   `json:"prevent_sleep"`
-	LANAndVPNOnly     bool   `json:"lan_and_vpn_only"`
-	Relay             peer.RelayConfig `json:"relay"`
-	PairedOnly        bool `json:"paired_only"`
+	PairedOnly        bool   `json:"paired_only"`
 }
 
 type rawConfigJSON struct {
@@ -39,9 +36,7 @@ type rawConfigJSON struct {
 	AutoPrivacyScreen *bool  `json:"auto_privacy_screen"`
 	AudioEnabled      *bool  `json:"audio_enabled"`
 	PreventSleep      *bool  `json:"prevent_sleep"`
-	LANAndVPNOnly     *bool  `json:"lan_and_vpn_only"`
-	Relay             peer.RelayConfig `json:"relay"`
-	PairedOnly        bool `json:"paired_only"`
+	PairedOnly        bool   `json:"paired_only"`
 }
 
 type ConfigStore struct {
@@ -68,7 +63,7 @@ func IdentityDir(configPath string) string {
 func generatePIN() string {
 	n, err := rand.Int(rand.Reader, big.NewInt(900000))
 	if err != nil {
-		return "246810"
+		panic(fmt.Errorf("无法安全生成本机 PIN: %w", err))
 	}
 	return fmt.Sprintf("%06d", n.Int64()+100000)
 }
@@ -80,10 +75,10 @@ func LoadConfigStore(customPath string) *ConfigStore {
 	}
 	home, _ := os.UserHomeDir()
 	cfg := Config{
-		Port:         protocol.DefaultHTTPPort,
-		DiscoverPort: protocol.DefaultDiscoverPort,
-		PIN:          generatePIN(),
-		ReceiveDir:   filepath.Join(home, "Desktop", "AirPane_Received"),
+		Port:              protocol.DefaultHTTPPort,
+		DiscoverPort:      protocol.DefaultDiscoverPort,
+		PIN:               generatePIN(),
+		ReceiveDir:        filepath.Join(home, "Desktop", "AirPane_Received"),
 		AllowControl:      true,
 		AllowPreview:      true,
 		AutoPrivacyScreen: false,
@@ -94,7 +89,6 @@ func LoadConfigStore(customPath string) *ConfigStore {
 	if data, err := os.ReadFile(p); err == nil {
 		var loaded rawConfigJSON
 		if json.Unmarshal(data, &loaded) == nil {
-			cfg.Relay = loaded.Relay
 			cfg.PairedOnly = loaded.PairedOnly
 			if loaded.Port > 0 {
 				cfg.Port = loaded.Port
@@ -122,9 +116,6 @@ func LoadConfigStore(customPath string) *ConfigStore {
 			}
 			if loaded.PreventSleep != nil {
 				cfg.PreventSleep = *loaded.PreventSleep
-			}
-			if loaded.LANAndVPNOnly != nil {
-				cfg.LANAndVPNOnly = *loaded.LANAndVPNOnly
 			}
 		}
 	}

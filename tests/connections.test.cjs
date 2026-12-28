@@ -30,6 +30,7 @@ function controller(name) {
     setTimeout(callback, delay) { timers.set(callback, delay); return callback; },
     clearTimeout(id) { timers.delete(id); },
   });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'internal', 'ui', 'lan.js'), 'utf8'), context);
   const source = fs.readFileSync(path.join(__dirname, '..', 'internal', name, 'assets', 'app.js'), 'utf8');
   vm.runInContext(source.replace(/^(boot|init)\(\);\s*$/m, ''), context);
   return { context, element, timers, model: vm.runInContext(name === 'hub' ? 'app' : 'state', context) };
@@ -48,7 +49,7 @@ function hub() {
     calls.push({ route, request });
     if (route.endsWith('/probe')) {
       return { online: true, auth_ok: true, active_addr: addr, info: {
-        hostname: 'studio', endpoints: [{ addr }, { addr: '10.126.126.2:9477' }], ffmpeg_found: true,
+        hostname: 'studio', endpoints: [{ addr }, { addr: '192.168.1.26:9477' }], ffmpeg_found: true,
       } };
     }
     if (route.endsWith('/devices/save')) {
@@ -61,6 +62,137 @@ function hub() {
   context.renderDeviceStage();
   return { ...fixture, calls, dev };
 }
+
+function networkFixture(category = 'public', firewall = false) {
+  const fixture = hub();
+  const { context, model, element } = fixture;
+  const profile = { name: '家庭网络', adapter: '以太网', token: 'a'.repeat(64), category };
+  const access = { networks: [profile], firewall_ready: firewall };
+  const dialog = element('networkDialog');
+  const writes = [];
+  const checks = [];
+  model.hostSnap = { lan_ip: '192.168.1.88', port: 9477 };
+  dialog.open = false;
+  dialog.showModal = () => { assert.equal(dialog.open, false); dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  context.apiPost = async (route, body) => {
+    if (route === '/api/hub/host/network') return { ok: true, access: structuredClone(access) };
+    assert.equal(route, '/api/hub/host/firewall');
+    writes.push(body);
+    if (fixture.onApprove) return fixture.onApprove(body);
+    access.firewall_ready = true;
+    profile.category = 'private';
+    return { ok: true };
+  };
+  context.refreshState = async force => checks.push(['state', force]);
+  context.runDiscover = async force => checks.push(['discover', force]);
+  return Object.assign(fixture, { profile, access, writes, checks, dialog });
+}
+
+test('LAN consent is optional and remains dismissed until requested or the network changes', async () => {
+  const { context, element, dialog, writes, profile } = networkFixture();
+  await context.checkNetwork();
+  assert.equal(dialog.open, true);
+  assert.equal(element('networkName').textContent, '家庭网络');
+  assert.match(element('networkExplanation').textContent, /Windows 专用网络/);
+  assert.match(element('networkPairing').textContent, /PIN/);
+  element('btnNetworkLater').click();
+  await context.checkNetwork();
+  assert.equal(dialog.open, false);
+  assert.equal(element('localState').textContent, '允许连接');
+  await element('localState').click();
+  assert.equal(dialog.open, true);
+  let cancelled = false;
+  dialog.cancel({ preventDefault() { cancelled = true; } });
+  assert.ok(cancelled);
+  await element('btnNetworkAllow').click();
+  assert.equal(writes.length, 0);
+  profile.token = 'b'.repeat(64);
+  await context.checkNetwork();
+  assert.equal(dialog.open, true);
+});
+
+test('an already configured PC, a disconnected PC and an active PIN entry do not trigger a prompt', async () => {
+  for (const category of ['private', 'domain']) {
+    const { context, element, dialog, writes, access } = networkFixture(category, true);
+    access.networks.unshift({ category: 'public', name: '访客 Wi-Fi', token: 'b'.repeat(64) });
+    await context.checkNetwork();
+    assert.equal(dialog.open, false);
+    assert.equal(element('localState').textContent, '在线');
+    await context.checkNetwork(true);
+    assert.equal(dialog.open, true);
+    assert.equal(element('networkChoice').value, 'a'.repeat(64));
+    assert.ok(element('btnNetworkAllow').classList.contains('hidden'));
+    assert.ok(element('networkGuide').classList.contains('hidden'));
+    assert.equal(writes.length, 0);
+  }
+  const { context, element, dialog, access, profile } = networkFixture();
+  access.networks = [];
+  await context.checkNetwork();
+  assert.equal(dialog.open, false);
+  access.networks.push(profile);
+  element('inlinePinInput').value = '123';
+  await context.checkNetwork();
+  assert.equal(dialog.open, false);
+});
+
+test('one confirmation applies only to the selected network and triggers rediscovery without submitting a PIN', async () => {
+  const { context, element, dialog, writes, checks, access, model } = networkFixture();
+  access.networks.push({ category: 'private', name: '<home>', adapter: 'Wi-Fi', token: 'b'.repeat(64) });
+  model.hostSnap.paired_only = true;
+  await context.checkNetwork();
+  assert.equal(element('networkChoice').value, 'b'.repeat(64));
+  assert.match(element('networkChoice').innerHTML, /&lt;home&gt;/);
+  assert.match(element('networkExplanation').textContent, /保留/);
+  assert.match(element('networkPairing').textContent, /一次性配对码/);
+  element('networkChoice').value = 'a'.repeat(64);
+  element('networkChoice').change();
+  assert.match(element('networkKind').textContent, /以太网/);
+  const first = element('btnNetworkAllow').click();
+  element('btnNetworkLater').click();
+  assert.equal(dialog.open, true);
+  await Promise.all([first, element('btnNetworkAllow').click()]);
+  assert.equal(writes.length, 1);
+  assert.deepEqual({ ...writes[0] }, { confirm: true, token: 'a'.repeat(64) });
+  assert.deepEqual(checks, [['state', true], ['discover', true]]);
+  assert.equal(dialog.open, false);
+  assert.equal(element('localState').textContent, '在线');
+});
+
+test('cancelled Windows authorization can be retried without automatic elevation', async () => {
+  const f = networkFixture('private');
+  const { context, element, dialog, writes, checks } = f;
+  f.onApprove = async () => ({ ok: false, error: '已取消管理员授权' });
+  await context.checkNetwork();
+  await element('btnNetworkAllow').click();
+  assert.equal(dialog.open, true);
+  assert.equal(checks.length, 0);
+  assert.equal(element('networkResult').textContent, '已取消管理员授权');
+  assert.equal(element('btnNetworkAllow').disabled, false);
+  await context.checkNetwork();
+  assert.equal(writes.length, 1);
+  f.onApprove = null;
+  await element('btnNetworkAllow').click();
+  assert.equal(writes.length, 2);
+  assert.equal(dialog.open, false);
+});
+
+test('network change during consent shows the new name and requires a second click', async () => {
+  const f = networkFixture();
+  const { context, element, dialog, profile, writes, checks } = f;
+  f.onApprove = async () => {
+    profile.name = '新网络';
+    profile.token = 'f'.repeat(64);
+    return { ok: false, changed: true, error: '当前网络已变化，请重新确认网络名称' };
+  };
+  await context.checkNetwork();
+  await element('btnNetworkAllow').click();
+  assert.equal(dialog.open, true);
+  assert.equal(element('networkName').textContent, '新网络');
+  assert.match(element('networkResult').textContent, /重新确认/);
+  assert.equal(writes.length, 1);
+  assert.equal(checks.length, 0);
+});
 
 for (const [button, expected, option] of [
   ['btnActViewOnly', 'launch-session', 'view_only'],
@@ -78,62 +210,184 @@ for (const [button, expected, option] of [
   });
 }
 
-test('same-LAN invitation connects without changing the active network', async () => {
-  const { context, element, model, calls } = hub();
-  model.cmOpen = true;
-  element('cmInput').value = 'airpane-mesh://v1?n=studio&s=demo&h=studio&l=192.168.1.8%3A9477&pin=123456';
-  await context.handleConnectSubmit();
+test('select a discovered PC, enter its PIN and press Enter to launch once', async () => {
+  const { context, model, dev, element, calls } = hub();
+  const id = 'e'.repeat(64);
+  const key = 'peer:' + id;
+  model.probeCache.set(key, { online: true, need_pin: true, _ts: Date.now() });
+  context.rebuildMergedDevices([{ ip: '192.168.1.8', port: 9477, hostname: dev.hostname, peer_id: id }]);
+  context.renderDeviceStage();
+  const api = context.apiPost;
+  context.apiPost = async (route, request) => {
+    const result = await api(route, request);
+    if (route.endsWith('/probe')) result.info.peer_id = id;
+    if (route.endsWith('/save')) Object.assign(result.device, { id: key, peer_id: id, pin: '' });
+    return result;
+  };
+  const input = element('inlinePinInput');
+  assert.equal(element('inlinePinBar').classList.contains('hidden'), false);
+  input.value = '100001';
+  await input.keydown({ key: 'Enter', isComposing: true });
+  assert.equal(calls.length, 0);
+  await Promise.all([input.keydown({ key: 'Enter' }), input.keydown({ key: 'Enter' })]);
   assert.deepEqual(calls.map(c => c.route), ['/api/hub/probe', '/api/hub/devices/save', '/api/hub/launch-session']);
-  assert.equal(calls[0].request.expected_host, 'studio');
+  assert.equal(calls[0].request.peer_id, id);
+  assert.equal(calls[0].request.pin, '100001');
+  assert.equal(calls[1].request.pin, 'cert:' + id);
+  assert.equal(calls[2].request.pin, 'cert:' + id);
+  assert.equal(input.value, '');
+  assert.ok(element('inlinePinBar').classList.contains('hidden'));
 });
 
-test('LAN PIN pairing learns the authenticated relay without retaining the PIN', async () => {
+test('one PIN field handles mistakes, then Enter retries without extra dialogs', async () => {
+  const { context, calls, element } = hub();
+  const input = element('inlinePinInput');
+  const btn = element('btnInlinePinVerify');
+  const api = context.apiPost;
+  let attempts = 0;
+  context.apiPost = async (route, req) => {
+    if (route.endsWith('/probe') && ++attempts === 1) {
+      return { online: true, need_pin: true, error_hint: 'PIN 码错误' };
+    }
+    return api(route, req);
+  };
+  assert.ok(element('heroCard').classList.contains('hidden'));
+  await btn.click();
+  assert.equal(attempts, 0);
+  input.value = '000000';
+  await input.keydown({ key: 'Enter' });
+  assert.match(element('inlinePinError').textContent, /错误/);
+  assert.equal(input.readOnly, false);
+  assert.equal(btn.disabled, false);
+  assert.equal(calls.length, 0);
+  input.value = '323456';
+  input.input();
+  assert.equal(element('inlinePinError').textContent, '');
+  await input.keydown({ key: 'Enter' });
+  assert.equal(attempts, 2);
+  assert.equal(calls.at(-1).route, '/api/hub/launch-session');
+  assert.equal(input.value, '');
+  assert.ok(!element('heroCard').classList.contains('hidden'));
+});
+
+test('switching PCs during verification clears the PIN and ignores late success', async () => {
+  const { context, model, dev, element, calls } = hub();
+  const other = { ...dev, id: 'host:living', addr: '192.168.1.9:9477', alias: 'living' };
+  model.mergedDevices.push(other);
+  model.probeCache.set(other.id, { online: true, need_pin: true, _ts: Date.now() });
+  const api = context.apiPost;
+  let resolve;
+  context.apiPost = (path, req) => path.endsWith('/probe')
+    ? new Promise(done => { resolve = done; }) : api(path, req);
+  await element('btnActFiles').click();
+  element('inlinePinInput').value = '314159';
+  const verifying = element('btnInlinePinVerify').click();
+  model.selectedId = other.id;
+  context.renderDeviceStage();
+  assert.equal(element('inlinePinInput').value, '');
+  assert.equal(model.pendingAction, null);
+  resolve({ online: true, auth_ok: true, info: { hostname: dev.hostname } });
+  await verifying;
+  assert.equal(calls.length, 0);
+  assert.equal(element('btnInlinePinVerify').textContent, '连接桌面');
+  assert.equal(element('btnInlinePinVerify').disabled, false);
+});
+
+test('an online PC takes priority over an offline favorite until the user chooses', () => {
+  const { context, model, element, dev } = hub();
+  const liveId = 'f'.repeat(64);
+  model.savedDevices = [{ ...dev, favorite: true }];
+  model.probeCache.set(dev.id, { online: false });
+  model.probeCache.set('peer:' + liveId, { online: true, auth_ok: true });
+  context.rebuildMergedDevices([{ ip: '192.168.1.9', hostname: 'Living', peer_id: liveId, port: 9477 }]);
+  assert.equal(model.selectedId, 'peer:' + liveId);
+  context.renderSidebarDevices();
+  assert.match(element('deviceList').innerHTML, /已配对 · 双击连接/);
+  assert.doesNotMatch(element('deviceList').innerHTML, /192\.168\.|:9477/);
+  model.selectionExplicit = true;
+  model.selectedId = dev.id;
+  context.rebuildMergedDevices(null);
+  assert.equal(model.selectedId, dev.id);
+});
+
+test('invitation-only peers do not ask for a PIN or launch a session without permission', async () => {
+  const { context, model, element, calls, dev } = hub();
+  model.probeCache.set(dev.id, { online: true, error_code: 'invite_required', _ts: Date.now() });
+  context.renderDeviceStage();
+  assert.ok(element('inlinePinBar').classList.contains('hidden'));
+  assert.match(element('heroCtaLabel').textContent, /一次性配对码/);
+  await element('btnHeroEnter').click();
+  assert.equal(model.cmOpen, true);
+  assert.ok(element('cmPinRow').classList.contains('hidden'));
+  assert.equal(calls.length, 0);
+  model.hostSnap = { hostname: 'Laptop', pin: '123456', paired_only: true };
+  context.renderHostViews();
+  assert.ok(element('btnLocalPin').classList.contains('hidden'));
+  assert.ok(!element('btnInvite').classList.contains('hidden'));
+});
+
+test('refreshing this PC cannot postpone PIN hiding or suggest installing while probing', () => {
+  const { context, model, element, timers } = hub();
+  model.hostSnap = { hostname: 'Laptop', pin: '654321', detecting_encoder: true };
+  context.renderHostViews();
+  assert.ok(element('btnLocalEncoder').classList.contains('hidden'));
+  element('btnLocalPin').click();
+  const timer = model.pinHideTimer;
+  assert.equal(timers.get(timer), 30000);
+  context.renderHostViews();
+  assert.equal(model.pinHideTimer, timer);
+  assert.equal(element('localPinValue').textContent, '654321');
+  timer();
+  assert.equal(element('localPinValue').textContent, '点击查看');
+  element('btnLocalPin').click();
+  context.switchView('settings', 'security');
+  assert.equal(element('localPinValue').textContent, '点击查看');
+});
+
+test('manual connection rejects public IPs, DNS names and old network links before probing', async () => {
+  const { context, model, element, calls } = hub();
+  model.cmOpen = true;
+  for (const text of ['203.0.113.5:9477', '100.98.2.1', 'server.example', '192.168.1.999', '10.1.2.3:65536',
+    'airpane-mesh://v1?n=test', '[2001:db8::1]:9477', 'https://192.168.1.8']) {
+    element('cmInput').value = text;
+    await context.handleConnectSubmit();
+    assert.equal(element('cmMessage').className, 'err', text);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(context.normAddr('fd02::60'), '[fd02::60]:9477');
+  assert.equal(context.normAddr('[fd02::60]:9888'), '[fd02::60]:9888');
+});
+
+test('LAN PIN pairing remembers only the verified identity', async () => {
   const { context, model, element, calls } = hub();
   const id = 'c'.repeat(64);
-  const relayID = 'd'.repeat(64);
   const api = context.apiPost;
   context.apiPost = async (path, req) => {
     const res = await api(path, req);
-    if (path.endsWith('/probe')) {
-      Object.assign(res.info, { peer_id: id, relay_address: 'relay.example:9480', relay_id: relayID });
-    }
+    if (path.endsWith('/probe')) res.info.peer_id = id;
     return res;
   };
   model.cmOpen = true;
   element('cmInput').value = '192.168.1.8 PIN:123456';
   await context.handleConnectSubmit();
-  const saved = calls.find(c => c.route.endsWith('/save')).request;
-  assert.equal(saved.pin, 'cert:' + id);
-  assert.equal(saved.relay.address, 'relay.example:9480');
-  assert.equal(saved.relay.id, relayID);
+  assert.deepEqual(calls.map(c => c.route), ['/api/hub/probe', '/api/hub/devices/save', '/api/hub/launch-session']);
+  assert.equal(calls[0].request.pin, '123456');
+  assert.equal(calls[1].request.pin, 'cert:' + id);
+  assert.equal(calls[2].request.pin, 'cert:' + id);
 });
 
-test('mesh invite uses the one-time grant on the pinned LAN computer first', async () => {
-  const { context, model, element, calls } = hub();
-  const id = 'f'.repeat(64);
-  model.cmOpen = true;
-  element('cmInput').value = `airpane-mesh://v1?n=studio&s=demo&h=studio&l=192.168.1.8%3A9477&id=${id}&once=grant`;
-  await context.handleConnectSubmit();
-  assert.equal(calls[0].route, '/api/hub/probe');
-  assert.equal(calls[0].request.token, 'grant');
-  assert.equal(calls[0].request.peer_id, id);
-  assert.equal(calls[0].request.pin, '');
-});
-
-test('remote pairing is still selectable on LAN, and a different network requires an explicit switch', async () => {
-  const { context, element, model } = hub();
-  model.cmOpen = true;
-  model.meshState = { config: { enabled: true, network_name: 'home', network_secret: 'local' } };
-  element('cmInput').value = 'airpane-mesh://v1?n=studio&s=demo&h=studio&l=192.168.1.8%3A9477&pin=123456';
-  const calls = [];
-  context.apiPost = async route => {
-    calls.push(route);
-    return { online: false, ok: false };
-  };
-  await element('btnCmConnect').click();
-  assert.deepEqual(calls, ['/api/hub/probe']);
-  await element('btnCmBind').click();
-  assert.deepEqual(calls, ['/api/hub/probe', '/api/hub/mesh/join']);
+test('Wi-Fi mode keeps ICE local and filters non-LAN candidates', async () => {
+  const { context, model, requests } = session();
+  model.profile = 'remote';
+  await context.connect();
+  assert.equal(model.pc.config.iceServers.length, 0);
+  assert.equal(requests.some(r => r.url.endsWith('/ice')), false);
+  const lan = 'a=candidate:1 1 udp 100 192.168.1.2 9479 typ host';
+  const mdns = lan.replace('192.168.1.2', 'test-host.local');
+  const sdp = [lan, mdns, lan.replace('192.168.1.2', '203.0.113.5'), lan.replace('host', 'relay'),
+    lan.replace('udp', 'tcp'), 'a=end-of-candidates', ''].join('\r\n');
+  assert.equal(context.lanSDP(sdp), lan + '\r\na=end-of-candidates\r\n');
+  assert.equal(context.lanSDP(sdp, true), lan + '\r\n' + mdns + '\r\na=end-of-candidates\r\n');
 });
 
 test('background refresh shares one request and retains a verified device until its route changes', async () => {
@@ -177,6 +431,7 @@ function session() {
   element('inputHost').value = '192.168.1.8:9477';
   context.MediaStream = class {};
   context.RTCPeerConnection = class {
+    constructor(config) { this.config = config; }
     iceGatheringState = 'complete';
     connectionState = 'new';
     addTransceiver() { return {}; }
@@ -189,7 +444,7 @@ function session() {
   context.fetch = async (url, options) => {
     requests.push({ url, body: JSON.parse(options.body) });
     const answer = url.endsWith('/resolve')
-      ? { online: true, auth_ok: true, active_addr: '10.126.126.2:9477', network_kind: 'vpn' }
+      ? { online: true, auth_ok: true, active_addr: '192.168.1.26:9477', network_kind: 'lan' }
       : { type: 'answer', sdp: '' };
     return { ok: true, json: async () => answer };
   };
@@ -199,6 +454,57 @@ function session() {
   }
   return { ...fixture, requests };
 }
+
+test('standalone discovery keeps the selected identity and saves no PIN', async () => {
+  const { context, model, element } = session();
+  model.standalone = true;
+  model.managed = model.fromHub = false;
+  const peer = 'd'.repeat(64);
+  const host = { ip: '192.168.1.10', port: 9477, peer_id: peer, hostname: 'Desktop' };
+  element('inputHost').value = '';
+  context.window.__onDiscoveredHosts([host]);
+  assert.equal(element('inputHost').value, '192.168.1.10:9477');
+  assert.doesNotMatch(element('discoveredList').innerHTML, /GPU|块屏幕/);
+  element('inputPin').value = '213456';
+  const saved = [];
+  context.window.clientSaveConfig = (...args) => saved.push(args);
+  const next = context.fetch;
+  let submitted;
+  context.fetch = async (url, options) => {
+    if (url !== '/api/direct') return next(url, options);
+    submitted = JSON.parse(options.body);
+    return { ok: true, json: async () => ({ bridge: 'http://127.0.0.1:5178/local', peer_id: peer }) };
+  };
+  await context.connect();
+  assert.deepEqual(submitted, { addr: '192.168.1.10:9477', pin: '213456', peer_id: peer });
+  assert.equal(saved[0][2], peer);
+  assert.equal(saved[0].includes('213456'), false);
+  assert.equal(model.pin, 'cert:' + peer);
+  assert.equal(element('inputPin').value, '');
+  element('inputPin').value = '123456';
+  context.selectDirectHost({ ...host, peer_id: 'e'.repeat(64) });
+  assert.equal(element('inputPin').value, '');
+});
+
+test('standalone wrong PIN releases the connect button for a retry', async () => {
+  const { context, model, element } = session();
+  model.standalone = true;
+  model.managed = model.fromHub = false;
+  element('stageView').classList.add('hidden');
+  element('inputPin').value = '000000';
+  context.fetch = async () => ({ ok: false, text: async () => '请核对 PIN 或重新配对' });
+  await context.connect();
+  assert.match(element('connectError').textContent, /核对对方 PIN/);
+  assert.equal(element('btnConnect').disabled, false);
+  assert.equal(element('btnConnect').textContent, '连接桌面');
+});
+
+test('invitation-only revocation stops automatic session retries', async () => {
+  const { context, model } = session();
+  model.bridge = 'http://127.0.0.1:5178/session';
+  context.fetch = async () => ({ ok: true, json: async () => ({ online: true, error_code: 'invite_required' }) });
+  await assert.rejects(context.resolveReconnectRoute(), e => e.revoked && /一次性配对码/.test(e.message));
+});
 
 test('wait for picture and control, then re-resolve the device on reconnect', async () => {
   const { context, model, element, requests } = session();
@@ -220,7 +526,7 @@ test('wait for picture and control, then re-resolve the device on reconnect', as
   assert.equal(model.phase, 'reconnecting');
   await context.connect(true);
   assert.equal(requests.find(r => r.url.endsWith('/resolve')).body.failed_addr, '192.168.1.8:9477');
-  assert.equal(requests.at(-1).url, 'http://10.126.126.2:9477/api/signal/offer');
+  assert.equal(requests.at(-1).url, 'http://192.168.1.26:9477/api/signal/offer');
 });
 
 test('a successful handshake without a picture ends with a retry prompt', async () => {

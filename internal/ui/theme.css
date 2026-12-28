@@ -1,0 +1,187 @@
+/* Palette and materials adapted from WinDeck src/app.css.
+MIT License
+
+Copyright (c) 2026 Hukerr (WinDeck Contributors)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+:root {
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --page-inset: var(--space-2xl);
+  --panel-inset: 20px;
+  --bg-solid: #f4f6fa;
+  --bg-surface: #eff2f7;
+  --bg-sidebar: rgba(255, 255, 255, 0.62);
+  --bg-panel: rgba(255, 255, 255, 0.76);
+  --bg-panel-alt: #f3f5f9;
+  --bg-sub-tile: #f4f6fa;
+  --bg-track: #e4e7ee;
+  --line-border: rgba(15, 23, 42, 0.075);
+  --line-border-strong: rgba(15, 23, 42, 0.14);
+  --text-ink: #1d1d1f;
+  --text-muted: #555861;
+  --text-subtle: #606775;
+  --accent-main: #0063cb;
+  --accent-soft: rgba(0, 113, 227, 0.10);
+  --accent-glow: rgba(0, 113, 227, 0.28);
+  --accent-ink: #ffffff;
+  --status-ok: #248a3d;
+  --status-warn: #c46a06;
+  --status-danger: #d1242f;
+  --panel-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 24px -12px rgba(15, 23, 42, 0.08);
+  --panel-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --glass-card-sheen: linear-gradient(135deg, rgb(255 255 255 / 42%), transparent 75%);
+  --glass-btn-pri: linear-gradient(180deg, #1b88ff 0%, #0071e3 100%);
+  --glass-btn-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.36),
+    0 4px 14px -5px rgba(0, 113, 227, 0.45);
+  --shell-bg-opaque:
+    radial-gradient(ellipse 68% 58% at 12% 14%, rgba(168, 206, 245, 0.72) 0%, transparent 62%),
+    radial-gradient(ellipse 56% 52% at 88% 18%, rgba(212, 224, 248, 0.68) 0%, transparent 60%),
+    radial-gradient(ellipse 62% 54% at 80% 88%, rgba(246, 214, 198, 0.58) 0%, transparent 60%),
+    radial-gradient(ellipse 58% 58% at 16% 86%, rgba(188, 228, 222, 0.56) 0%, transparent 60%),
+    linear-gradient(145deg, #dce6f2 0%, #e8ecf3 52%, #efeae6 100%);
+  --shell-rim: inset 0 1px 0 rgba(255, 255, 255, 0.90), inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --sidebar-glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.68) 0%, rgba(255, 255, 255, 0.50) 100%);
+  --sidebar-glass-border: rgba(255, 255, 255, 0.86);
+  --sidebar-glass-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 6px 20px -10px rgba(15, 23, 42, 0.10);
+  --sidebar-hover-bg: rgba(15, 23, 42, 0.048);
+  --sidebar-active-bg: rgba(255, 255, 255, 0.96);
+  --sidebar-active-shadow:
+    0 1px 4px rgba(15, 23, 42, 0.08),
+    0 0 0 0.5px rgba(15, 23, 42, 0.05);
+  --main-glass-bg: rgba(247, 248, 251, 0.56);
+  --toolbar-fill: rgba(255, 255, 255, 0.52);
+  --seg-bg: rgba(118, 118, 128, 0.11);
+  --seg-active-bg: #ffffff;
+  --seg-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  --logo-badge-bg: linear-gradient(180deg, #ffffff 0%, #eaebe7 100%);
+  --logo-badge-ink: #151619;
+  --logo-badge-ring: rgba(15, 23, 42, 0.12);
+  --toggle-off: rgba(120, 120, 128, 0.25);
+  --toggle-on: #34c759;
+  --scroll-thumb: rgba(100, 110, 130, 0.25);
+  --scroll-thumb-hover: rgba(100, 110, 130, 0.45);
+  color-scheme: light;
+}
+
+
+:root:not([data-theme="light"]) {
+  --bg-solid: #16181f;
+  --bg-surface: #12141a;
+  --bg-sidebar: rgba(34, 38, 48, 0.54);
+  --bg-panel: rgb(36 40 49 / 60%);
+  --bg-panel-alt: rgba(255, 255, 255, 0.048);
+  --bg-sub-tile: rgb(0 6 18 / 13%);
+  --bg-track: rgba(255, 255, 255, 0.11);
+  --line-border: rgba(255, 255, 255, 0.09);
+  --line-border-strong: rgba(255, 255, 255, 0.17);
+  --text-ink: #f5f5f7;
+  --text-muted: #c5cbd6;
+  --text-subtle: #abb3c2;
+  --accent-main: #6ab5ff;
+  --accent-soft: rgba(10, 132, 255, 0.18);
+  --accent-glow: rgba(10, 132, 255, 0.40);
+  --accent-ink: #ffffff;
+  --status-ok: #30d158;
+  --status-warn: #f5b938;
+  --status-danger: #ff564e;
+  --panel-shadow: 0 2px 3px rgb(0 0 0 / 6%), 0 12px 28px -14px rgb(0 0 0 / 26%);
+  --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 5%);
+  --glass-card-sheen: linear-gradient(138deg, rgb(255 255 255 / 5.8%), rgb(255 255 255 / 1.5%) 65%);
+  --glass-btn-pri: linear-gradient(165deg, #2686ef, #0661db);
+  --glass-btn-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 6px 18px -6px rgba(10, 132, 255, 0.58);
+  /* Default dark tint: dusk (深空暮蓝) */
+  --shell-bg-opaque:
+    radial-gradient(ellipse 64% 76% at 24% -16%, #375887, transparent 76%),
+    radial-gradient(ellipse 58% 65% at 98% 8%, #3d375f, transparent 70%),
+    radial-gradient(ellipse 44% 74% at -8% 108%, #164756, transparent 76%),
+    linear-gradient(150deg, #182130, #0d1017 60%, #161520);
+  --shell-rim:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 1px 0 0 rgba(255, 255, 255, 0.07),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  --sidebar-glass-bg: linear-gradient(156deg, rgb(255 255 255 / 6%), rgb(255 255 255 / 1%)), rgb(22 26 34 / 50%);
+  --sidebar-glass-border: rgb(255 255 255 / 10%);
+  --sidebar-glass-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 12px 36px -12px rgb(0 0 0 / 20%);
+  --sidebar-hover-bg: rgba(255, 255, 255, 0.078);
+  --sidebar-active-bg: rgb(255 255 255 / 13%);
+  --sidebar-active-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 2px 5px rgb(0 0 0 / 8%);
+  --main-glass-bg: rgb(13 16 23 / 46%);
+  --toolbar-fill: rgb(255 255 255 / 6%);
+  --seg-bg: rgba(255, 255, 255, 0.075);
+  --seg-active-bg: rgba(255, 255, 255, 0.18);
+  --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 6px rgba(0, 0, 0, 0.30);
+  --logo-badge-bg: linear-gradient(180deg, #fafaf7 0%, #e4e5e0 100%);
+  --logo-badge-ink: #141518;
+  --logo-badge-ring: rgba(255, 255, 255, 0.36);
+  --toggle-off: rgba(120, 120, 128, 0.36);
+  --toggle-on: #30d158;
+  --scroll-thumb: rgba(200, 206, 220, 0.18);
+  --scroll-thumb-hover: rgba(200, 206, 220, 0.34);
+  color-scheme: dark;
+}
+
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --panel-material: var(--glass-card-sheen), var(--bg-panel);
+  --raised: var(--panel-highlight), var(--panel-shadow);
+}
+
+:root[data-theme="oled"] {
+  --shell-bg-opaque: #000;
+  --bg-solid: #101115;
+  --bg-panel: #101115;
+  --sidebar-glass-bg: #0c0c0f;
+}
+:root[data-theme="bebop"] {
+  --shell-bg-opaque: linear-gradient(145deg,#364b61,#222934 52%,#362828);
+  --bg-solid: #262c37;
+  --bg-panel: rgb(42 48 60 / 76%);
+  --text-ink: #ece4d3;
+  --accent-main: #ff9b80;
+  --accent-soft: #d8a34425;
+  --glass-btn-pri: linear-gradient(#dc5a43,#ad3729);
+  --glass-btn-shadow: inset 0 1px #ffffff40, 0 4px 12px -5px #ac422b66;
+  --toggle-on: #5db498;
+}
+:root[data-accent="teal"] { --tint: #13889b; }
+:root[data-accent="indigo"] { --tint: #5e5ce6; }
+:root[data-accent="purple"] { --tint: #8d48dc; }
+:root[data-accent="orange"] { --tint: #df7204; }
+:root[data-accent="pink"] { --tint: #dd3167; }
+:root[data-accent="green"] { --tint: #159e57; }
+:root[data-accent]:not([data-accent="blue"],[data-theme="bebop"]) {
+  --accent-main: color-mix(in srgb, var(--tint, #0071e3) 75%, var(--text-ink));
+  --accent-soft: color-mix(in srgb, var(--tint, #0071e3) 15%, transparent);
+  --glass-btn-pri: linear-gradient(var(--tint, #0071e3), color-mix(in srgb, var(--tint, #0071e3) 88%, black));
+  --glass-btn-shadow: inset 0 1px #ffffff45, 0 4px 14px -5px color-mix(in srgb, var(--tint, #0071e3) 55%, transparent);
+}

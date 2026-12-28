@@ -42,6 +42,8 @@ jobs:
       - name: Frontend syntax and connection flows
         shell: pwsh
         run: |
+          node --check internal/ui/lan.js
+          if ($LASTEXITCODE -ne 0) { throw "LAN address validation syntax check failed" }
           foreach ($app in @("hub", "client", "filesui")) {
             node --check "internal/$app/assets/app.js"
             if ($LASTEXITCODE -ne 0) { throw "$app syntax check failed" }
@@ -59,22 +61,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
           go test -run=^$ ./...
           if ($LASTEXITCODE -ne 0) { throw "test compilation failed" }
-          go test -count=1 ./internal/protocol ./internal/discovery ./internal/mesh ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub ./internal/client ./internal/peer
+          go test -count=1 ./internal/protocol ./internal/discovery ./internal/lan ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub ./internal/client ./internal/peer
           if ($LASTEXITCODE -ne 0) { throw "core unit tests failed" }
-          go test -count=1 -run "TestStructSizes|TestClipboard|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestProxy|TestDirectLAN" ./internal/winapi
+          go test -count=1 -run "TestStructSizes|TestClipboard|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestResolveWindowsProxy|TestNewDirectLAN|TestLANProfileIdentity|TestLANFirewallRuleProperties|TestConfigureLAN" ./internal/winapi
           if ($LASTEXITCODE -ne 0) { throw "winapi unit tests failed" }
-          go test -count=1 -run "TestRTPNormalizer|TestChooseH264|TestHostSecurity|TestPairingPolicy|TestResolveDisplay|TestDynamicDualStackUDPMuxHot|TestInstallArchive|TestZeroCopy" ./internal/host ./internal/capture
+          go test -count=1 -run "TestRTPNormalizer|TestChooseH264|TestHostSecurity|TestLANPolicy|TestUDPMuxExcludes|TestPairingPolicy|TestResolveDisplay|TestDynamicDualStackUDPMuxHot|TestCachedCapabilities|TestInstallArchive|TestZeroCopy" ./internal/host ./internal/capture
           if ($LASTEXITCODE -ne 0) { throw "host unit tests failed" }
 
       - name: Build AirPane.exe
         shell: pwsh
-        run: .\build.ps1 -IncludeRelay
+        run: |
+          .\build.ps1
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $notes = "releases/$env:GITHUB_REF_NAME.md"
+            if (Test-Path -LiteralPath $notes) {
+              Copy-Item -LiteralPath $notes -Destination dist/release-notes.md
+            }
+          }
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AirPane-windows-amd64
-          path: dist/AirPane*
+          path: |
+            dist/AirPane.exe
+            dist/AirPane-v*.exe
+            dist/release-notes.md
 
   release:
     needs: build-windows
@@ -99,8 +111,6 @@ jobs:
           $files = @(
             "dist/AirPane-$tag.exe"
             "dist/AirPane.exe"
-            "dist/AirPaneRelay-windows-amd64.exe"
-            "dist/AirPaneRelay-linux-amd64"
           )
           foreach ($file in $files) {
             if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -le 0) { throw "Empty asset $file" }
@@ -109,7 +119,12 @@ jobs:
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
           $release = Invoke-RestMethod -Uri $uri -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable httpStatus
           if ($httpStatus -eq 404) {
-            $options = @("--verify-tag", "--generate-notes", "--title", "AirPane $tag")
+            $options = @("--verify-tag", "--title", "AirPane $tag")
+            if (Test-Path -LiteralPath "dist/release-notes.md") {
+              $options += @("--notes-file", "dist/release-notes.md")
+            } else {
+              $options += "--generate-notes"
+            }
             if ($tag.Contains("-")) { $options += "--prerelease" }
             gh release create $tag --repo $repo @options @files
           } elseif ($httpStatus -eq 200) {

@@ -12,23 +12,24 @@ import (
 	"time"
 	"unsafe"
 
+	"airpane/internal/lan"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 var (
-	modWinHTTP                  = windows.NewLazySystemDLL("winhttp.dll")
-	procWinHttpOpen             = modWinHTTP.NewProc("WinHttpOpen")
-	procWinHttpCloseHandle      = modWinHTTP.NewProc("WinHttpCloseHandle")
-	procWinHttpGetProxyForUrl   = modWinHTTP.NewProc("WinHttpGetProxyForUrl")
+	modWinHTTP                = windows.NewLazySystemDLL("winhttp.dll")
+	procWinHttpOpen           = modWinHTTP.NewProc("WinHttpOpen")
+	procWinHttpCloseHandle    = modWinHTTP.NewProc("WinHttpCloseHandle")
+	procWinHttpGetProxyForUrl = modWinHTTP.NewProc("WinHttpGetProxyForUrl")
 )
 
 const (
-	winhttpAccessTypeNoProxy     = 1
-	winhttpAutoProxyConfigURL    = 0x00000002
-	winhttpAutoProxyAutoDetect   = 0x00000001
-	winhttpAutoDetectTypeDHCP    = 0x00000001
-	winhttpAutoDetectTypeDNSA    = 0x00000002
+	winhttpAccessTypeNoProxy   = 1
+	winhttpAutoProxyConfigURL  = 0x00000002
+	winhttpAutoProxyAutoDetect = 0x00000001
+	winhttpAutoDetectTypeDHCP  = 0x00000001
+	winhttpAutoDetectTypeDNSA  = 0x00000002
 )
 
 type winhttpAutoProxyOptions struct {
@@ -51,11 +52,8 @@ type winhttpProxyInfo struct {
 // tools (Clash, Sing-box, v2rayN, etc.) cannot hijack local signaling or file transfers.
 func NewDirectLANTransport() *http.Transport {
 	return &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 nil,
+		DialContext:           lan.DialContext,
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,

@@ -15,13 +15,14 @@ import (
 
 	webview2 "github.com/jchv/go-webview2"
 
+	"airpane/internal/ui"
 	"airpane/internal/winapi"
 )
 
 //go:embed assets/*
 var hubAssets embed.FS
 
-// RunHubWindow launches the ephemeral Apple-style AirPane Unified Hub WebView2 child window.
+// RunHubWindow opens the LAN device dashboard.
 // Closing the window exits this process completely so 100% of WebView2 RAM is returned to Windows.
 func RunHubWindow(daemonAPIBase, hubToken string) error {
 	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
@@ -67,7 +68,7 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 		}
 		proxy.ServeHTTP(w, r)
 	})
-	mux.Handle("/", http.FileServer(http.FS(subFS)))
+	mux.Handle("/", ui.Assets(subFS))
 
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
@@ -79,9 +80,9 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
-			Title:  "AirPane · 超低延迟远程桌面",
-			Width:  980,
-			Height: 640,
+			Title:  "AirPane · 局域网远程",
+			Width:  1100,
+			Height: 740,
 			Center: true,
 		},
 	})
@@ -94,8 +95,7 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 	winapi.SetWindowAppIcon(hwnd)
 	winapi.SetWindowDarkTitleBar(hwnd, true)
 
-	// Constrain Hub to a refined compact desktop utility range (DPI-aware, no fullscreen/maximize void!)
-	defW, defH, minW, minH, maxW, maxH := winapi.ComputeWindowBounds(hwnd, 980, 640, 800, 540, 1180, 760)
+	defW, defH, minW, minH, maxW, maxH := winapi.ComputeWindowBounds(hwnd, 1100, 740, 800, 540, 1440, 960)
 	w.SetSize(minW, minH, webview2.HintMin)
 	w.SetSize(maxW, maxH, webview2.HintMax)
 	// Strip WS_MAXIMIZEBOX AFTER SetSize (go-webview2 SetSize re-enables WS_MAXIMIZEBOX)
@@ -116,13 +116,6 @@ func RunHubWindow(daemonAPIBase, hubToken string) error {
 	})
 	_ = w.Bind("hubCloseToTray", func() {
 		w.Terminate()
-	})
-	_ = w.Bind("hubPickZipFile", func() string {
-		p, err := winapi.PickZipFile(hwnd, "选择 EasyTier 官方 Windows 压缩包 (.zip)")
-		if err != nil {
-			return ""
-		}
-		return p
 	})
 
 	w.Navigate(fmt.Sprintf("http://%s/", ln.Addr().String()))

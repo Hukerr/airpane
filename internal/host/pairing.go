@@ -3,7 +3,6 @@
 package host
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -65,7 +64,8 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.cfgStore.Get()
 	if cfg.PairedOnly || cfg.PIN == "" {
-		http.Error(w, "请使用对方新生成的一次性连接码", http.StatusForbidden)
+		w.Header().Set("X-AirPane-Pairing", "invite")
+		http.Error(w, "请使用对方新生成的一次性配对码", http.StatusForbidden)
 		return
 	}
 	s.withPIN(accept)(w, r)
@@ -90,20 +90,4 @@ func (s *Server) Revoke(id string) error {
 		sess.Close()
 	}
 	return nil
-}
-
-func (s *Server) RefreshRelay() {
-	s.relayMu.Lock()
-	defer s.relayMu.Unlock()
-	if s.stopRelay != nil {
-		s.stopRelay()
-		s.stopRelay = nil
-	}
-	cfg := s.cfgStore.Get()
-	if !cfg.Relay.Valid() || len(cfg.Relay.Key) < 20 || cfg.LANAndVPNOnly || s.peerListener == nil {
-		return
-	}
-	ctx, stop := context.WithCancel(s.serviceCtx)
-	s.stopRelay = stop
-	s.peerListener.Register(ctx, s.identity, cfg.Relay)
 }

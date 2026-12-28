@@ -8,6 +8,8 @@ import (
 	"net"
 	"sync/atomic"
 
+	"airpane/internal/lan"
+
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
 )
@@ -28,10 +30,7 @@ type ifaceSnapshot struct {
 // Unlike pion/ice's MultiUDPMuxDefault + UDPMuxDefault, it:
 //  1. Strictly routes IPv4 candidates to mux4 and IPv6 candidates to mux6 (preventing [::] mux6 from
 //     overwriting IPv4 addresses on Windows where udp6 sockets are IPv6-only).
-//  2. Re-enumerates live OS interfaces on every session so NICs added after startup (e.g. turning on
-//     built-in EasyTier or Tailscale later) are immediately advertised and reachable without restart.
-//  3. Applies ifaceFilter (excluding proxy TUN / hypervisor / VM virtual NICs such as singbox_tun
-//     and WSL vEthernet while keeping physical LAN and Mesh VPN adapters).
+//  2. Re-enumerates live LAN interfaces and addresses on every session.
 type dynamicDualStackUDPMux struct {
 	mux4            ice.UDPMux
 	port4           int
@@ -141,10 +140,10 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 	}
 
 	seen := make(map[string]bool)
-	var v4Phys, v6Phys, v4Overlay, v6Overlay, v4Loop, v6Loop []net.Addr
+	var v4Phys, v6Phys, v4Loop, v6Loop []net.Addr
 
 	for _, ifc := range ifaces {
-		if ifc.Flags&net.FlagUp == 0 {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagPointToPoint != 0 || lan.Virtual(ifc.Name) {
 			continue
 		}
 		isLoopIface := ifc.Flags&net.FlagLoopback != 0
@@ -155,11 +154,11 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 			continue
 		}
 		for _, rawIP := range ifc.Addrs {
-			if rawIP == nil || rawIP.IsUnspecified() || rawIP.IsMulticast() {
+			if !lan.LocalIP(rawIP) {
 				continue
 			}
 			if ip4 := rawIP.To4(); ip4 != nil {
-				if m.mux4 == nil || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() {
+				if m.mux4 == nil {
 					continue
 				}
 				key := ip4.String()
@@ -176,11 +175,7 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 				}
 				seen[key] = true
 				ua := &net.UDPAddr{IP: cloneIP(ip4), Port: m.port4}
-				if isOverlayTunnelIP(ip4) {
-					v4Overlay = append(v4Overlay, ua)
-				} else {
-					v4Phys = append(v4Phys, ua)
-				}
+				v4Phys = append(v4Phys, ua)
 				continue
 			}
 
@@ -203,26 +198,15 @@ func (m *dynamicDualStackUDPMux) GetListenAddresses() []net.Addr {
 				v6Loop = append(v6Loop, &net.UDPAddr{IP: cloneIP(ip6), Port: m.port6})
 				continue
 			}
-			if !isValidCandidateIPv6(ip6) {
-				continue
-			}
 			seen[key] = true
 			ua := &net.UDPAddr{IP: cloneIP(ip6), Port: m.port6}
-			if isOverlayTunnelIP(ip6) {
-				v6Overlay = append(v6Overlay, ua)
-			} else {
-				v6Phys = append(v6Phys, ua)
-			}
+			v6Phys = append(v6Phys, ua)
 		}
 	}
 
-	// Emit physical LAN / global IPv6 candidates BEFORE overlay mesh tunnel IPs so ICE checks
-	// direct raw-UDP paths first while keeping mesh tunnels ready as seamless fallback.
-	out := make([]net.Addr, 0, len(v4Phys)+len(v6Phys)+len(v4Overlay)+len(v6Overlay)+len(v4Loop)+len(v6Loop))
+	out := make([]net.Addr, 0, len(v4Phys)+len(v6Phys)+len(v4Loop)+len(v6Loop))
 	out = append(out, v4Phys...)
 	out = append(out, v6Phys...)
-	out = append(out, v4Overlay...)
-	out = append(out, v6Overlay...)
 	out = append(out, v4Loop...)
 	out = append(out, v6Loop...)
 	if len(out) == 0 {
@@ -276,28 +260,6 @@ func systemInterfaces() ([]ifaceSnapshot, error) {
 		out = append(out, snap)
 	}
 	return out, nil
-}
-
-func isValidCandidateIPv6(ip net.IP) bool {
-	if len(ip) != net.IPv6len {
-		return false
-	}
-	// Reject deprecated RFC 4291 IPv4-compatible IPv6 addresses (::a.b.c.d)
-	allZeroPrefix := true
-	for i := 0; i < 12; i++ {
-		if ip[i] != 0 {
-			allZeroPrefix = false
-			break
-		}
-	}
-	if allZeroPrefix {
-		return false
-	}
-	// Reject deprecated RFC 3879 site-local unicast addresses (fec0::/10)
-	if ip[0] == 0xfe && ip[1]&0xc0 == 0xc0 {
-		return false
-	}
-	return true
 }
 
 func cloneIP(ip net.IP) net.IP {

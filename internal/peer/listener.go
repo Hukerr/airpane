@@ -6,6 +6,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"airpane/internal/lan"
 )
 
 // Accept the existing LAN discovery HTTP ping and TLS on the same port.
@@ -34,6 +36,10 @@ func Listen(ln net.Listener, config *tls.Config) *Listener {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
+			}
+			if remote, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || !lan.Allowed(remote.IP) {
+				conn.Close()
+				continue
 			}
 			select {
 			case slots <- struct{}{}:

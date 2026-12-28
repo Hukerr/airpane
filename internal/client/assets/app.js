@@ -84,6 +84,7 @@ const state = {
   managed: false,
   bridge: '',
   standalone: false,
+  directPeer: null,
   sessionRevision: 0,
   phase: 'connecting',
   firstFrameMs: null,
@@ -144,7 +145,6 @@ const state = {
   inflightPingAt: 0,
   activeRouteLabel: '',
   activeRouteDetail: '',
-  activeRouteBypassed: false,
   hostMemMB: 0,
   encoderText: '--',
   pingTimer: null,
@@ -224,59 +224,17 @@ const binMouseView = new DataView(binMouseBuf);
 const binPingBuf = new ArrayBuffer(9);
 const binPingView = new DataView(binPingBuf);
 
-const REMOTE_STUN_SERVERS = [
-  'stun:stun.douyucdn.cn:18000',
-  'stun:stun.hitv.com:3478',
-  'stun:stun.miwifi.com:3478',
-];
-
-function isOverlayTunnelIPJS(raw) {
-  const ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!ip) return false;
-  if (ip.startsWith('fd7a:115c:a1e0:')) return true;
-  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return false;
-  const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]);
-  if (a === 10 && b === 126 && c === 126) return true;
-  return a === 100 && b >= 64 && b <= 127;
-}
-
-function isPrivateLANIPJS(raw) {
-  const ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!ip || isOverlayTunnelIPJS(ip)) return false;
-  if (ip === '127.0.0.1' || ip === '::1') return true;
-  if (ip.includes(':')) return /^(fe80:|fc|fd)/i.test(ip);
-  const m = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (!m) return false;
-  const a = Number(m[1]), b = Number(m[2]);
-  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
-}
-
-// Lower RFC 8445 ICE host priority for overlay mesh TUN IPs (type_pref=50, ~840M) below
-// physical host (126), prflx (110), and srflx (100) so direct raw-UDP LAN/STUN hole-punching
-// wins media nomination automatically while keeping the mesh tunnel as instant fallback.
-function deprioritizeOverlayCandidatesSDP(sdp) {
-  if (!sdp || !sdp.includes('a=candidate:')) return sdp;
+// Browsers can mask outgoing host IPs with mDNS. AirPane answers with local IPs.
+function lanSDP(sdp, outgoing = false) {
+  if (!sdp?.includes('a=candidate:')) return sdp;
   const sep = sdp.includes('\r\n') ? '\r\n' : '\n';
-  const lines = sdp.split(sep);
-  let changed = false;
-  for (let i = 0; i < lines.length; i++) {
-    const ln = lines[i];
-    if (!ln.startsWith('a=candidate:')) continue;
-    const fields = ln.trim().split(/\s+/);
-    if (fields.length < 8 || fields[6] !== 'typ' || fields[7] !== 'host') continue;
-    if (fields[2].toLowerCase() !== 'udp') continue;
-    if (!isOverlayTunnelIPJS(fields[4])) continue;
-    const prio = Number(fields[3]);
-    if (!Number.isFinite(prio) || prio <= 0) continue;
-    const typePref = (prio >>> 24) & 0xFF;
-    if (typePref <= 50) continue;
-    const newPrio = ((50 << 24) | (prio & 0x00FFFFFF)) >>> 0;
-    fields[3] = String(newPrio);
-    lines[i] = fields.join(' ');
-    changed = true;
-  }
-  return changed ? lines.join(sep) : sdp;
+  return sdp.split(sep).filter(line => {
+    if (!line.startsWith('a=candidate:')) return true;
+    const fields = line.trim().split(/\s+/);
+    if (fields[2]?.toLowerCase() !== 'udp' || fields[6] !== 'typ' || fields[7] !== 'host') return false;
+    const addr = fields[4];
+    return !!normAddr(addr) || (outgoing && /^[a-z0-9-]+\.local$/i.test(addr));
+  }).join(sep);
 }
 
 const $ = (id) => document.getElementById(id);
@@ -301,63 +259,8 @@ const MODIFIER_CODES = new Set([
   'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight',
 ]);
 
-function normalizeHostAddrJS(raw) {
-  let a = String(raw || '').trim()
-    .replace(/：/g, ':')
-    .replace(/。/g, '.')
-    .replace(/^https?:\/\//i, '')
-    .split(/[/?#]/)[0]
-    .trim();
-  if (!a || /[\s@\\]/.test(a)) return '';
-  if (a.startsWith('[')) {
-    const closeIdx = a.indexOf(']');
-    if (closeIdx <= 1) return '';
-    if (closeIdx === a.length - 1) return a + ':9477';
-    if (a[closeIdx + 1] !== ':') return '';
-    const p = Number(a.slice(closeIdx + 2));
-    if (!Number.isInteger(p) || p < 1 || p > 65535) return '';
-    return a;
-  }
-  const colonCount = (a.match(/:/g) || []).length;
-  if (colonCount > 1) {
-    // Raw unbracketed IPv6 address (e.g. "240e:3b4::5")
-    return `[${a}]:9477`;
-  }
-  if (colonCount === 0) return a + ':9477';
-  const idx = a.lastIndexOf(':');
-  const host = a.slice(0, idx);
-  const p = Number(a.slice(idx + 1));
-  if (!host || !Number.isInteger(p) || p < 1 || p > 65535) return '';
-  return `${host}:${p}`;
-}
-
-function classifyRemoteAddrJS(raw) {
-  const norm = normalizeHostAddrJS(raw).toLowerCase();
-  if (!norm) return { remote: false, label: '局域网' };
-  let host = norm.startsWith('[') ? norm.slice(1, norm.indexOf(']')) : norm.slice(0, norm.lastIndexOf(':'));
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return { remote: false, label: '本机' };
-  if (host.endsWith('.ts.net')) return { remote: true, label: 'Tailscale' };
-  if (host.includes(':')) {
-    if (host.startsWith('fd7a:115c:a1e0:')) return { remote: true, label: 'Tailscale' };
-    if (/^(fe80:|fc|fd)/i.test(host)) return { remote: true, label: 'IPv6 专网' };
-    return { remote: true, label: '公网 IPv6' };
-  }
-  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (m) {
-    const a = Number(m[1]), b = Number(m[2]), c = Number(m[3]);
-    if (a === 10 && b === 126 && c === 126) return { remote: true, label: '跨网直连' };
-    if (a === 100 && b >= 64 && b <= 127) return { remote: true, label: '虚拟组网' };
-    if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) {
-      return { remote: false, label: '局域网' };
-    }
-    return { remote: true, label: '公网直连' };
-  }
-  if (host.endsWith('.local') || !host.includes('.')) return { remote: false, label: '局域网' };
-  return { remote: true, label: '域名直连' };
-}
-
 function hostBaseURL() {
-  return state.bridge || 'http://' + normalizeHostAddrJS(state.hostAddr);
+  return state.bridge || 'http://' + normAddr(state.hostAddr);
 }
 
 /* ================= UI Preferences, Frameless Chrome & Stats Overlay ================= */
@@ -914,7 +817,7 @@ function applyProfileQuick(nextProfile) {
   if (state.profile === 'remote' && state.bitrateKbps > 12000) {
     state.bitrateKbps = 8000;
     patch.br = 8000;
-  } else if (state.profile === 'office' && state.bitrateKbps < 16000 && !classifyRemoteAddrJS(state.hostAddr).remote) {
+  } else if (state.profile === 'office' && state.bitrateKbps < 16000) {
     state.bitrateKbps = 25000;
     patch.br = 25000;
   }
@@ -999,56 +902,72 @@ function detectLocalBrowserDecoder() {
 }
 
 /* ================= LAN Discovery ================= */
+function renderDirectTarget() {
+  const addr = normAddr($('inputHost').value);
+  const selected = state.directPeer?.addr === addr ? state.directPeer : null;
+  const name = selected?.name || (selected?.id ? '上次连接的电脑' : addr);
+  $('directTarget').textContent = name ? `连接到 ${name}` : '请选择要连接的电脑';
+  $('discoveredList').querySelectorAll('.host-card').forEach(el => {
+    const active = !!selected && el.dataset.addr === selected.addr && el.dataset.id === selected.id;
+    el.setAttribute('aria-pressed', String(active));
+    el.querySelector('.host-card-meta').textContent = active ? '已选择' : '选择';
+  });
+}
+
+function selectDirectHost(host) {
+  const addr = formatHostPort(host.ip, host.port);
+  const id = host.peer_id || '';
+  if (addr !== normAddr($('inputHost').value) || id !== state.directPeer?.id) {
+    $('inputPin').value = '';
+  }
+  $('inputHost').value = addr;
+  state.directPeer = { addr, id, name: host.hostname };
+  $('connectError').classList.add('hidden');
+  renderDirectTarget();
+  state.hostMAC = host.mac || '';
+  updateWakeBtn();
+}
+
+function directPeerID() {
+  return state.directPeer?.addr === state.hostAddr ? state.directPeer.id : '';
+}
+
 window.__onDiscoveredHosts = (hosts) => {
   const list = $('discoveredList');
-  hosts = hosts || [];
-  if (!hosts.length) {
-    list.innerHTML = '<div class="empty-hint">未自动发现被控端，请确认被控端已运行 AirPane.exe 或直接输入 IP 地址</div>';
-    return;
-  }
-  list.innerHTML = hosts.map(h => {
-    const port = Number(h.port) || 9477;
-    const dispCnt = Number(h.display_count) || 1;
-    return `
-    <div class="host-card" data-addr="${escHtml(h.ip)}:${port}" data-mac="${escHtml(h.mac || '')}">
-      <div>
-        <div class="host-card-title">${escHtml(h.hostname || 'AirPane 被控端')} <span class="muted">(${dispCnt} 块屏幕${h.backend_label ? ' · ' + escHtml(h.backend_label) : ''})</span></div>
-        <div class="host-card-meta">${escHtml(h.ip)}:${port} · ${escHtml(h.gpu || 'GPU')}${h.mac ? ' · MAC ' + escHtml(h.mac) : ''}</div>
-      </div>
-      <button class="btn btn-primary">选择</button>
-    </div>
-  `;
-  }).join('');
-  list.querySelectorAll('.host-card').forEach(el => {
+  hosts = (hosts || []).filter(h => formatHostPort(h.ip, h.port));
+  list.innerHTML = hosts.map(h => `
+    <button class="host-card" data-id="${escHtml(h.peer_id || '')}" data-addr="${escHtml(formatHostPort(h.ip, h.port))}">
+      <span class="host-card-title">${escHtml(h.hostname || '局域网电脑')}</span>
+      <span class="host-card-meta">选择</span>
+    </button>
+  `).join('') || '<div class="empty-hint">还没发现其他电脑，请确认对方已打开 AirPane。</div>';
+  list.querySelectorAll('.host-card').forEach((el, i) => {
     el.addEventListener('click', () => {
-      $('inputHost').value = el.dataset.addr;
-      if (el.dataset.mac) {
-        state.hostMAC = el.dataset.mac;
-        updateWakeBtn();
-      }
+      if ($('btnConnect').disabled) return;
+      selectDirectHost(hosts[i]);
       $('inputPin').focus();
     });
   });
-  if (hosts.length === 1) {
-    if (!$('inputHost').value) $('inputHost').value = `${hosts[0].ip}:${hosts[0].port}`;
-    if (hosts[0].mac && (!$('inputHost').value || $('inputHost').value.startsWith(hosts[0].ip))) {
-      state.hostMAC = hosts[0].mac;
-      updateWakeBtn();
-    }
+  const saved = state.directPeer?.id && hosts.find(h => h.peer_id === state.directPeer.id);
+  if (!$('btnConnect').disabled && (saved || (hosts.length === 1 && !$('inputHost').value))) {
+    selectDirectHost(saved || hosts[0]);
+  } else {
+    renderDirectTarget();
   }
 };
 
 function scanLAN() {
   const list = $('discoveredList');
-  list.innerHTML = '<div class="empty-hint">正在扫描同一局域网内的 AirPane 被控端...</div>';
+  list.innerHTML = '<div class="empty-hint">正在查找电脑…</div>';
+  renderDirectTarget();
   try {
     if (window.clientDiscoverHostsAsync) {
       window.clientDiscoverHostsAsync();
     } else {
-      list.innerHTML = '<div class="empty-hint">扫描接口不可用，请手动输入被控端 IP 地址</div>';
+      list.innerHTML = '<div class="empty-hint">暂时无法查找电脑，请手动输入地址。</div>';
     }
   } catch (_) {
-    list.innerHTML = '<div class="empty-hint">扫描失败，请手动输入被控端 IP 地址</div>';
+    list.innerHTML = '<div class="empty-hint">查找失败，请重试或手动输入地址。</div>';
   }
 }
 
@@ -1084,28 +1003,27 @@ function hideConnOverlay() {
 function friendlyConnectError(err) {
   const raw = String((err && err.message) || err || '');
   const low = raw.toLowerCase();
-  const route = classifyRemoteAddrJS(state.hostAddr);
+  if (raw.includes('一次性配对码')) {
+    return { title: '需要一次性配对码', desc: '请打开 AirPane 工作台，点击「其他连接方式」粘贴对方的配对码。' };
+  }
+  if (raw.includes('次数过多')) return { title: '请稍后重试', desc: raw.trim() };
   if (err && err.needPin) {
     return {
       needPin: true,
-      title: '需要验证连接 PIN 码',
-      desc: 'PIN 码不正确或已更新，请在下方输入被控端显示的 6 位连接 PIN 码。',
+      title: '请核对对方 PIN',
+      desc: '在对方电脑上点击「本机 PIN」查看，输入后按回车。',
     };
   }
   if (err && err.name === 'AbortError') {
     return {
-      title: '连接被控端超时',
-      desc: route.remote
-        ? `通过 ${route.label} 连接 ${state.hostAddr} 超时。请确认双方组网在线（或公网 IPv6 可达）且被控端已点击「一键配置防火墙」。`
-        : `请求 ${state.hostAddr} 超时无响应。请确认被控端已运行 AirPane，并在被控端「本机被控」点击「一键配置防火墙」。`,
+      title: '连接超时',
+      desc: '请确认两台电脑在同一局域网，对方已打开 AirPane 并允许专用网络访问。',
     };
   }
   if (low.includes('failed to fetch') || low.includes('networkerror') || low.includes('load failed')) {
     return {
-      title: '无法连接到被控端',
-      desc: route.remote
-        ? `无法访问 ${state.hostAddr}（${route.label}）。请确认组网工具在线、被控端已运行 AirPane 并放行防火墙，且未拦截公网直连。`
-        : `无法访问 ${state.hostAddr}。请核对两台电脑网络互通、被控端已运行且端口号一致，并在被控端点击「一键配置防火墙」。`,
+      title: '暂时连不上这台电脑',
+      desc: '请确认电脑在线并允许互访，再回到设备列表重新查找。',
     };
   }
   return {
@@ -1141,6 +1059,11 @@ async function resolveReconnectRoute(signal) {
   if (!response.ok) throw new Error('暂时无法查询设备地址');
   const probe = await response.json();
   if (probe.error_code === 'unsaved') return { active_addr: state.hostAddr };
+  if (probe.error_code === 'invite_required') {
+    const error = new Error('授权已失效，请使用对方新生成的一次性配对码');
+    error.revoked = true;
+    throw error;
+  }
   if (probe.need_pin && probe.error_code !== 'rate_limited') {
     if (state.bridge) {
       const error = new Error('该电脑已撤销授权，请回到主界面重新配对');
@@ -1194,10 +1117,10 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     state.hasConnectedOnce = false;
     const prevHost = state.hostAddr;
     const rawHost = $('inputHost').value.trim();
-    const normHost = normalizeHostAddrJS(rawHost);
+    const normHost = normAddr(rawHost);
     state.hostAddr = normHost;
     if (normHost && normHost !== rawHost) $('inputHost').value = normHost;
-    if (prevHost && prevHost !== state.hostAddr) {
+    if (prevHost && prevHost !== state.hostAddr && !directPeerID()) {
       state.hostMAC = '';
       updateWakeBtn();
     }
@@ -1207,11 +1130,11 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     state.autoConnect = $('chkAutoConnect').checked;
     state.codec = $('selInitCodec').value;
   } else {
-    state.hostAddr = normalizeHostAddrJS(state.hostAddr);
+    state.hostAddr = normAddr(state.hostAddr);
   }
 
   if (!state.hostAddr) {
-    const msg = '请输入合法的被控端地址（例如 192.168.1.100:9477）';
+    const msg = $('inputHost').value.trim() ? '请检查手动输入的局域网地址。' : '请先选择要连接的电脑。';
     if (state.fromHub) {
       $('connectView').classList.add('hidden');
       $('stageView').classList.remove('hidden');
@@ -1224,7 +1147,8 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     return;
   }
 
-  const targetLabel = state.hostAlias || state.hostAddr;
+  if (state.standalone) state.hostAlias = state.directPeer?.name || '';
+  const targetLabel = state.hostAlias || '对方电脑';
   reportSession(isReconnect ? 'reconnecting' : 'connecting');
   if (state.fromHub && !isReconnect) {
     $('connectView').classList.add('hidden');
@@ -1232,7 +1156,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     updateTitlebarSessionState(true);
     renderMonitorBar();
     updateSignalIndicator(false);
-    showConnOverlay('connecting', `正在连接 ${targetLabel}`, `正在与 ${state.hostAddr} 握手协商...`);
+    showConnOverlay('connecting', `正在连接 ${targetLabel}`, '正在验证设备并建立加密连接…');
   }
 
   $('btnConnect').disabled = true;
@@ -1246,7 +1170,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     if (state.standalone && !isReconnect) {
       const res = await fetch('/api/direct', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ addr: state.hostAddr, pin: state.pin }),
+        body: JSON.stringify({ addr: state.hostAddr, pin: state.pin, peer_id: directPeerID() }),
       });
       if (!res.ok) {
         const err = new Error(await res.text());
@@ -1256,6 +1180,11 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
       const direct = await res.json();
       if (myGen !== state.connGen) return;
       state.bridge = direct.bridge;
+      if (direct.peer_id) {
+        state.directPeer = { addr: state.hostAddr, id: direct.peer_id, name: state.hostAlias };
+        state.pin = 'cert:' + direct.peer_id;
+        $('inputPin').value = '';
+      }
     }
     if (resolveRoute && state.managed) {
       const routeAbort = new AbortController();
@@ -1264,34 +1193,15 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
       try {
         const route = await resolveReconnectRoute(routeAbort.signal);
         if (myGen !== state.connGen) return;
-        state.hostAddr = normalizeHostAddrJS(route.active_addr);
+        state.hostAddr = normAddr(route.active_addr);
         $('inputHost').value = state.hostAddr;
-        if (route.network_kind && route.network_kind !== 'lan' && state.profile === 'office') {
-          state.profile = 'remote';
-          state.bitrateKbps = Math.min(state.bitrateKbps, 8000);
-          state.maxHeight = state.maxHeight ? Math.min(state.maxHeight, 1080) : 1080;
-          setUserStreamTarget(state.profile, state.bitrateKbps);
-        }
       } finally {
         clearTimeout(timer);
         if (state.sigAbort === routeAbort) state.sigAbort = null;
       }
     }
 
-    const connRoute = classifyRemoteAddrJS(state.hostAddr);
-    const isRemoteLink = state.profile === 'remote' || connRoute.remote;
-    const rtcCfg = connRoute.remote
-      ? { iceServers: [{ urls: REMOTE_STUN_SERVERS }] }
-      : { iceServers: [] };
-    if (state.bridge && isRemoteLink) {
-      try {
-        const res = await fetch(state.bridge + '/api/ice', { signal: AbortSignal.timeout(4000) });
-        const ice = res.ok ? await res.json() : null;
-        if (ice?.urls?.length) rtcCfg.iceServers.push(ice);
-      } catch (_) {}
-      if (myGen !== state.connGen) return;
-    }
-    const pc = new RTCPeerConnection(rtcCfg);
+    const pc = new RTCPeerConnection({ iceServers: [] });
     state.pc = pc;
     state.videoReceiver = null;
     state.audioReceiver = null;
@@ -1304,7 +1214,6 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     state.lastJitterMs = 0;
     state.activeRouteLabel = '';
     state.activeRouteDetail = '';
-    state.activeRouteBypassed = false;
 
     const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
     configureVideoCodecPreference(videoTransceiver);
@@ -1442,8 +1351,8 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
         videoStream.addTrack(ev.track);
         if (ev.receiver) {
           state.videoReceiver = ev.receiver;
-          // Start low (0ms LAN/Game, 10ms remote) and adapt live every second from real jitter/loss!
-          const initVideoMs = (isRemoteLink && state.profile !== 'game') ? 10 : 0;
+          // Adapt the initial delay to measured jitter and packet loss.
+          const initVideoMs = state.profile === 'remote' ? 10 : 0;
           applyReceiverJitterTarget(ev.receiver, initVideoMs, 'video');
         }
         videoEl.play().catch(() => {});
@@ -1451,7 +1360,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
         audioStream.addTrack(ev.track);
         if (ev.receiver) {
           state.audioReceiver = ev.receiver;
-          const initAudioMs = isRemoteLink ? 16 : 8;
+          const initAudioMs = state.profile === 'remote' ? 16 : 8;
           applyReceiverJitterTarget(ev.receiver, initAudioMs, 'audio');
         }
         audioEl.play().catch(() => {});
@@ -1480,7 +1389,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
             disconnect(false);
             showConnOverlay('error', firstFrame ? '控制通道连接超时' : '已连上电脑，但没有收到画面', reason);
           };
-          state.iceWatchdogTimer = setTimeout(checkFrame, isRemoteLink ? 18000 : 12000);
+          state.iceWatchdogTimer = setTimeout(checkFrame, 12000);
         }
         startTelemetryLoop();
       } else if (pc.connectionState === 'failed') {
@@ -1491,7 +1400,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
           showConnOverlay(
             'error',
             '视频通道建立失败',
-            '已找到对方电脑。请检查两端网络，或在对方的「设置 → 常规 → 高级网络选项」检查防火墙后重试。'
+            '已找到对方电脑。请在对方电脑点击「这台电脑」旁的「允许连接」，确认后重试。'
           );
           return;
         }
@@ -1506,7 +1415,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     await pc.setLocalDescription(offer);
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
-    const gatherCapMs = rtcCfg.iceServers.some(server => server.credential) ? 2500 : (connRoute.remote ? 650 : 400);
+    const gatherCapMs = 400;
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
       const timer = setTimeout(resolve, gatherCapMs);
@@ -1519,10 +1428,10 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     });
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
-    const offerSDPOut = deprioritizeOverlayCandidatesSDP(pc.localDescription.sdp);
+    const offerSDPOut = lanSDP(pc.localDescription.sdp, true);
     const sigAbort = new AbortController();
     state.sigAbort = sigAbort;
-    const sigTimeout = setTimeout(() => sigAbort.abort(), isRemoteLink ? 16000 : 12000);
+    const sigTimeout = setTimeout(() => sigAbort.abort(), 12000);
     let resp;
     try {
       resp = await fetch(hostBaseURL() + '/api/signal/offer', {
@@ -1571,7 +1480,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
 
     const ans = await resp.json();
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
-    await pc.setRemoteDescription({ type: ans.type, sdp: deprioritizeOverlayCandidatesSDP(ans.sdp) });
+    await pc.setRemoteDescription({ type: ans.type, sdp: lanSDP(ans.sdp) });
     if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
 
     if (state.pinEditedInOverlay) {
@@ -1587,7 +1496,7 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     }
     if (!state.fromHub && !state.popout && !isReconnect && window.clientSaveConfig) {
       await window.clientSaveConfig(
-        state.hostAddr, state.hostMAC, state.bridge ? '' : state.pin, state.fps, state.bitrateKbps,
+        state.hostAddr, state.hostMAC, directPeerID(), state.fps, state.bitrateKbps,
         state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
       );
     }
@@ -1621,16 +1530,14 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
           showConnOverlay(
             'error',
             '视频直连通道超时',
-            isRemoteLink
-              ? '信令握手已成功，但未能建立跨网 WebRTC UDP 通道。请确认被控端已点击「一键配置防火墙」放行公网/专网 UDP 9479，并检查两端组网状态。'
-              : '信令握手已成功，但 10 秒内未能建立 WebRTC UDP 连接。请在被控端「本机被控」点击「一键配置防火墙」，确保专网与公网均已放行后重试。'
+            '握手成功，但未能建立视频连接。请在对方电脑的设置中放行专用网络 UDP 9479，并检查 Wi-Fi 设备隔离。'
           );
         } else if (!state.manualDisconnect) {
           try { pc.close(); } catch (_) {}
           if (state.pc === pc) state.pc = null;
           scheduleReconnect();
         }
-      }, isRemoteLink ? 14000 : 10000);
+      }, 10000);
     }
 
     renderMonitorBar();
@@ -1664,12 +1571,16 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
       showConnOverlay('error', info.title, info.desc, { needPin: !!info.needPin });
     } else {
       errBox.textContent = `${info.title}：${info.desc}`;
+      if (info.needPin) {
+        $('inputPin').focus();
+        $('inputPin').select();
+      }
       errBox.classList.remove('hidden');
     }
   } finally {
     if (myGen === state.connGen) {
       $('btnConnect').disabled = false;
-      $('btnConnect').textContent = '立即连接';
+      $('btnConnect').textContent = '连接桌面';
     }
   }
 }
@@ -1702,6 +1613,8 @@ function disconnect(showLauncher = true) {
   clearPendingInput();
   state.manualDisconnect = true;
   state.connGen++;
+  $('btnConnect').disabled = false;
+  $('btnConnect').textContent = '连接桌面';
   if (state.sigAbort) {
     try { state.sigAbort.abort(); } catch (_) {}
     state.sigAbort = null;
@@ -1733,7 +1646,6 @@ function disconnect(showLauncher = true) {
   state.lastJitterMs = 0;
   state.activeRouteLabel = '';
   state.activeRouteDetail = '';
-  state.activeRouteBypassed = false;
   state.connectedAt = 0;
   state.lastFps = 0;
   state.lastMbps = 0;
@@ -1819,26 +1731,24 @@ function applyReceiverJitterTarget(receiver, targetMs, kind) {
   } catch (_) {}
 }
 
-function computeDynamicJitterTargets(profile, isDirectPhysical, jitterMs, lossPct, rttMs) {
+function computeDynamicJitterTargets(profile, jitterMs, lossPct, rttMs) {
   if (profile === 'game') {
     return { videoMs: 0, audioMs: lossPct >= 2 ? 14 : 8 };
   }
-  if (isDirectPhysical && lossPct < 0.5 && jitterMs < 4) {
+  if (lossPct < 0.5 && jitterMs < 4) {
     return { videoMs: 0, audioMs: 10 };
   }
   if (lossPct < 0.5 && jitterMs < 5 && rttMs > 0 && rttMs < 30) {
     return { videoMs: 4, audioMs: 14 };
   }
   const rawVideo = Math.round(jitterMs * 2.1 + lossPct * 4.5);
-  const videoMs = Math.max(isDirectPhysical ? 0 : 6, Math.min(45, rawVideo));
+  const videoMs = Math.max(0, Math.min(45, rawVideo));
   const audioMs = Math.max(10, Math.min(60, videoMs + 10));
   return { videoMs, audioMs };
 }
 
 function updateDynamicJitterBuffer(jitterMs, lossPct, rttMs, immediate = false) {
-  const connRoute = classifyRemoteAddrJS(state.hostAddr);
-  const isDirectPhysical = !connRoute.remote || state.activeRouteBypassed;
-  const desired = computeDynamicJitterTargets(state.profile, isDirectPhysical, jitterMs, lossPct, rttMs);
+  const desired = computeDynamicJitterTargets(state.profile, jitterMs, lossPct, rttMs);
 
   let nextV = desired.videoMs;
   if (!immediate && state.curVideoJbMs >= 0 && desired.videoMs < state.curVideoJbMs) {
@@ -1892,25 +1802,10 @@ function inspectSelectedCandidatePair(stats) {
   const lip = (lc && (lc.address || lc.ip)) || '';
   const rtype = rc.candidateType || '';
   const proto = (rc.protocol || 'udp').toUpperCase();
-  const sigRoute = classifyRemoteAddrJS(state.hostAddr);
-
-  if (rtype === 'relay' || lc?.candidateType === 'relay') {
-    state.activeRouteBypassed = false;
-    state.activeRouteLabel = `${proto} 媒体中继`;
-  } else if (isOverlayTunnelIPJS(rip)) {
-    state.activeRouteBypassed = false;
-    state.activeRouteLabel = `${proto} 跨网隧道`;
-  } else if (isPrivateLANIPJS(rip)) {
-    state.activeRouteBypassed = sigRoute.remote;
-    state.activeRouteLabel = sigRoute.remote ? `${proto} 局域网直连` : `${proto} 局域网`;
-  } else if (rip) {
-    state.activeRouteBypassed = sigRoute.remote;
-    state.activeRouteLabel = rip.includes(':') ? `${proto} IPv6 直连` : `${proto} 跨网直连`;
-  }
+  state.activeRouteLabel = `${proto} 局域网${rip.includes(':') ? ' IPv6' : ''}`;
   if (lip && rip) {
     const portSuffix = rc.port ? `:${rc.port}` : '';
-    const tag = state.activeRouteBypassed ? '（已绕过隧道直连）' : '';
-    state.activeRouteDetail = `${proto} ${lip} → ${rip}${portSuffix} [${rtype || 'host'}]${tag}`;
+    state.activeRouteDetail = `${proto} ${lip} → ${rip}${portSuffix} [${rtype || 'host'}]`;
   }
 }
 
@@ -2061,8 +1956,7 @@ function startTelemetryLoop() {
           updateDynamicJitterBuffer(jitterNum, displayLossPct, state.rttMs, false);
 
           const durTxt = state.connectedAt ? formatDuration(Date.now() - state.connectedAt) : '00:00:00';
-          const rt = classifyRemoteAddrJS(state.hostAddr);
-          const routeTxt = state.activeRouteLabel || `UDP ${rt.label}`;
+          const routeTxt = state.activeRouteLabel || 'UDP 局域网';
 
           $('stEnc').textContent = state.encoderText;
           $('stRes').textContent = res;
@@ -2134,7 +2028,7 @@ function startTelemetryLoop() {
                 if (action.profile) {
                   state.profile = action.profile;
                   patch.pr = action.profile;
-                  showToast(`链路拥堵（${Math.round(effectiveRttMs)}ms），已临时切为「跨网省流」`);
+                  showToast(`链路拥堵（${Math.round(effectiveRttMs)}ms），已临时切为「省流流畅」`);
                 } else {
                   showToast(`链路波动（${Math.round(effectiveRttMs)}ms），已临时降至 ${(action.bitrateKbps / 1000).toFixed(0)} Mbps`);
                 }
@@ -2368,16 +2262,15 @@ function renderMinimap() {
 function updateStatsHUD() {
   const v = $('remoteVideo');
   const res = formatResShort(v.videoWidth, v.videoHeight);
-  const rt = classifyRemoteAddrJS(state.hostAddr);
   if ($('ccHostName')) $('ccHostName').textContent = state.hostAlias || state.hostAddr || '远程设备';
   if ($('ccMeta')) {
-    const parts = [state.activeRouteLabel ? state.activeRouteLabel.replace(/^UDP\s+/, '') : rt.label];
+    const parts = [state.activeRouteLabel ? state.activeRouteLabel.replace(/^UDP\s+/, '') : '局域网'];
     if (res !== '--') parts.push(res);
     if (state.lastFps > 0) parts.push(`${state.lastFps} fps`);
     if (state.rttMs > 0 || state.connectedAt) parts.push(`${state.rttMs} ms`);
     $('ccMeta').textContent = parts.join(' · ');
   }
-  if ($('stmRoute')) $('stmRoute').textContent = state.activeRouteLabel || `UDP ${rt.label}`;
+  if ($('stmRoute')) $('stmRoute').textContent = state.activeRouteLabel || 'UDP 局域网';
   if ($('stmRes') && v.videoWidth) $('stmRes').textContent = res;
 }
 
@@ -2506,9 +2399,8 @@ function syncStreamSelects() {
   const diagEl = $('hwDiagBox');
   if (diagEl) {
     const gpuLine = disp ? `${disp.adapter_name || '未知显卡'} · 坐标 (${disp.x}, ${disp.y})` : '--';
-    const rt = classifyRemoteAddrJS(state.hostAddr);
     diagEl.textContent = [
-      `连接线路：${state.hostAddr.endsWith('.airpane.invalid:9477') ? '个人异地中继' : rt.label} · ${state.bridge ? '已加密配对' : '兼容模式'}`,
+      `连接线路：局域网 · ${state.bridge ? '已加密配对' : '本机连接'}`,
       `本次等待首帧：${state.firstFrameMs == null ? '等待中' : state.firstFrameMs + ' ms'}`,
       `实际媒体通道：${state.activeRouteDetail || (state.activeRouteLabel || '协商中')}`,
       `动态防抖目标：视频 ${state.curVideoJbMs >= 0 ? state.curVideoJbMs : '--'} ms · 音频 ${state.curAudioJbMs >= 0 ? state.curAudioJbMs : '--'} ms`,
@@ -2553,9 +2445,9 @@ function syncStreamSelects() {
     [2000, '2 Mbps（弱网保流畅）'],
     [3000, '3 Mbps（弱网省流）'],
     [4000, '4 Mbps（低带宽流畅）'],
-    [5000, '5 Mbps（跨网流畅）'],
-    [8000, '8 Mbps（跨网清晰推荐）'],
-    [12000, '12 Mbps（跨网高清）'],
+    [5000, '5 Mbps（Wi-Fi 流畅）'],
+    [8000, '8 Mbps（Wi-Fi 清晰推荐）'],
+    [12000, '12 Mbps（Wi-Fi 高清）'],
     [16000, '16 Mbps（流畅清晰）'],
     [25000, '25 Mbps（局域网推荐）'],
     [40000, '40 Mbps（超清文字）'],
@@ -3124,7 +3016,7 @@ function bindCustomizationUI() {
 function persistClientConfig() {
   if (!state.fromHub && !state.popout && window.clientSaveConfig) {
     window.clientSaveConfig(
-      state.hostAddr, state.hostMAC, state.bridge ? '' : state.pin, state.fps, state.bitrateKbps,
+      state.hostAddr, state.hostMAC, directPeerID(), state.fps, state.bitrateKbps,
       state.maxHeight, state.codec, state.profile, state.hookHotkeys, state.hardwareCursor, state.autoConnect
     );
   }
@@ -3177,8 +3069,21 @@ async function init() {
       showToast('唤醒失败：' + e);
     }
   });
-  $('inputPin').addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(false); });
-  $('inputHost').addEventListener('keydown', (e) => { if (e.key === 'Enter') connect(false); });
+  $('inputHost').addEventListener('input', () => {
+    if (!state.directPeer || normAddr($('inputHost').value) !== state.directPeer.addr) {
+      state.directPeer = null;
+      $('inputPin').value = '';
+      state.hostMAC = '';
+      updateWakeBtn();
+    }
+    renderDirectTarget();
+  });
+  $('inputPin').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !$('btnConnect').disabled) connect(false);
+  });
+  $('inputHost').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !$('btnConnect').disabled) connect(false);
+  });
 
   document.querySelectorAll('.preset-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -3419,7 +3324,9 @@ async function init() {
     if (boot && boot.config) {
       $('inputHost').value = boot.config.host_addr || '';
       state.hostMAC = boot.config.host_mac || '';
-      $('inputPin').value = boot.config.pin || '';
+      if (boot.config.peer_id) {
+        state.directPeer = { addr: normAddr(boot.config.host_addr), id: boot.config.peer_id };
+      }
       state.fps = boot.config.fps || 60;
       state.bitrateKbps = boot.config.bitrate_kbps || 25000;
       state.maxHeight = boot.config.max_height || 0;
@@ -3465,11 +3372,8 @@ async function init() {
       if (o.DisplayID > 0) state.displayId = o.DisplayID;
       if (o.AutoConn) {
         // CRITICAL: Always override host, PIN, MAC & stream defaults so stale standalone client.json never leaks into Hub sessions!
-        const rt = classifyRemoteAddrJS(o.HostAddr || '');
-        if (rt.remote && state.profile !== 'game') {
-          state.profile = 'remote';
-        }
         state.hostMAC = '';
+        state.directPeer = null;
         state.codec = 'auto';
         state.fps = 60;
         if (state.profile === 'remote') {

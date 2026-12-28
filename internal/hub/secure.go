@@ -25,11 +25,10 @@ import (
 )
 
 type invitation struct {
-	PeerID    string     `json:"id"`
-	Name      string     `json:"name"`
-	Token     string     `json:"token"`
-	Addresses []string   `json:"addresses"`
-	Relay     peer.Relay `json:"relay"`
+	PeerID    string   `json:"id"`
+	Name      string   `json:"name"`
+	Token     string   `json:"token"`
+	Addresses []string `json:"addresses"`
 }
 
 func (d *daemonController) savedPeer(id string) (SavedDevice, bool) {
@@ -43,19 +42,20 @@ func (d *daemonController) savedPeer(id string) (SavedDevice, bool) {
 	return SavedDevice{}, false
 }
 
-func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token string, relay peer.Relay) ProbeResult {
+func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token string) ProbeResult {
 	ctx, cancel := context.WithTimeout(ctx, 9*time.Second)
 	defer cancel()
-	kind, label, _ := protocol.ClassifyHostAddr(addr)
-	if addr == peer.RelayAddr(id) {
-		kind, label = "relay", "异地中继"
+	addr = normalizeHostAddr(addr)
+	if addr == "" {
+		return ProbeResult{ErrorCode: "invalid", ErrorHint: "请输入局域网地址"}
 	}
+	kind, label := protocol.ClassifyHostAddr(addr)
 	res := ProbeResult{ActiveAddr: addr, NetworkKind: kind, NetworkLabel: label}
 	if !peer.ValidID(id) || d.local == nil || d.local.ID == id {
 		res.ErrorCode, res.ErrorHint = "host_mismatch", "请选择另一台电脑"
 		return res
 	}
-	transport := d.local.Transport(id, relay)
+	transport := d.local.Transport(id)
 	defer transport.CloseIdleConnections()
 	base := "https://" + addr
 	start := time.Now()
@@ -68,7 +68,8 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 	if token == "" {
 		resp, err = transport.RoundTrip(req)
 	}
-	if err == nil && (token != "" || (resp.StatusCode == http.StatusUnauthorized && pin != "")) {
+	if err == nil && (token != "" || (resp.StatusCode == http.StatusUnauthorized &&
+		pin != "" && resp.Header.Get("X-AirPane-Pairing") != "invite")) {
 		if resp != nil {
 			resp.Body.Close()
 		}
@@ -82,9 +83,6 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 	}
 	if err != nil {
 		res.ErrorCode, res.ErrorHint = classifyDialError(addr, err)
-		if kind == "relay" {
-			res.ErrorHint = "暂时连不上对方的中继，请确认对方在线"
-		}
 		return res
 	}
 	defer resp.Body.Close()
@@ -95,7 +93,11 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 		res.ErrorHint = strings.TrimSpace(string(body))
 		res.ErrorCode = "auth_failed"
 		res.NeedPIN = resp.StatusCode == http.StatusUnauthorized
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.Header.Get("X-AirPane-Pairing") == "invite" {
+			res.NeedPIN = false
+			res.ErrorCode = "invite_required"
+			res.ErrorHint = "对方只接受一次性配对码，请从对方的 AirPane 复制后粘贴"
+		} else if resp.StatusCode == http.StatusTooManyRequests {
 			res.ErrorCode = "rate_limited"
 		}
 		return res
@@ -107,9 +109,7 @@ func (d *daemonController) secureProbe(ctx context.Context, addr, id, pin, token
 		return res
 	}
 	res.AuthOK, res.Info, res.Hostname, res.Version = true, &info, info.Hostname, info.Version
-	if kind != "relay" {
-		res.NetworkKind, res.NetworkLabel = resolveRouteMeta(addr, info.Endpoints)
-	}
+	info.Endpoints = mergeDeviceEndpoints(nil, info.Endpoints, addr)
 	return res
 }
 
@@ -121,27 +121,20 @@ func (d *daemonController) pairInvite(ctx context.Context, code string) (ProbeRe
 		return ProbeResult{}, errors.New("请粘贴另一台电脑的完整配对码")
 	}
 	candidates := invite.Addresses[:min(len(invite.Addresses), 6)]
-	if invite.Relay.Valid() {
-		candidates = append(candidates, peer.RelayAddr(invite.PeerID))
-	}
 	var result ProbeResult
 	for _, raw := range candidates {
 		addr := protocol.NormalizeHostAddr(raw)
 		if addr == "" {
 			continue
 		}
-		limit := 1400 * time.Millisecond
-		if addr == peer.RelayAddr(invite.PeerID) {
-			limit = 9 * time.Second
-		}
-		attempt, cancel := context.WithTimeout(ctx, limit)
-		result = d.secureProbe(attempt, addr, invite.PeerID, "", invite.Token, invite.Relay)
+		attempt, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		result = d.secureProbe(attempt, addr, invite.PeerID, "", invite.Token)
 		cancel()
 		if result.AuthOK {
 			info := result.Info
 			d.devices.Upsert(SavedDevice{
 				PeerID: info.PeerID, Hostname: info.Hostname, MAC: info.MAC, Addr: addr,
-				Endpoints: info.Endpoints, Relay: invite.Relay, LastSeen: time.Now().Unix(),
+				Endpoints: info.Endpoints, LastSeen: time.Now().Unix(),
 			})
 			return result, nil
 		}
@@ -152,20 +145,19 @@ func (d *daemonController) pairInvite(ctx context.Context, code string) (ProbeRe
 	if result.Online {
 		return result, errors.New(result.ErrorHint)
 	}
-	return result, errors.New("暂时连不上对方。请确认双方在同一网络，或在对方电脑配置异地中继后重新复制配对码")
+	return result, errors.New("暂时连不上对方。请确认两台电脑在同一局域网，再重新复制配对码")
 }
 
 func (d *daemonController) registerPairing(mux *http.ServeMux) {
 	mux.HandleFunc("/api/hub/invite", func(w http.ResponseWriter, r *http.Request) {
 		snap := d.srv.Snapshot(true)
+		if len(snap.Endpoints) == 0 {
+			writeJSON(w, map[string]string{"error": "请先连接局域网"})
+			return
+		}
 		invite := invitation{PeerID: snap.PeerID, Name: snap.Hostname, Token: d.srv.Identity().Invite()}
 		for _, ep := range snap.Endpoints {
-			if !snap.LANAndVPNOnly || ep.Kind != "ipv6" {
-				invite.Addresses = append(invite.Addresses, ep.Addr)
-			}
-		}
-		if !snap.LANAndVPNOnly {
-			invite.Relay = snap.Relay
+			invite.Addresses = append(invite.Addresses, ep.Addr)
 		}
 		data, _ := json.Marshal(invite)
 		writeJSON(w, map[string]string{"code": "AP1-" + base64.RawURLEncoding.EncodeToString(data)})
@@ -191,25 +183,6 @@ func (d *daemonController) registerPairing(mux *http.ServeMux) {
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
-	mux.HandleFunc("/api/hub/relay", func(w http.ResponseWriter, r *http.Request) {
-		var cfg peer.RelayConfig
-		if json.NewDecoder(r.Body).Decode(&cfg) != nil || (cfg.Address != "" && (!cfg.Valid() || len(cfg.Key) < 20)) {
-			writeJSON(w, map[string]any{"ok": false, "error": "请核对中继地址、指纹和注册密钥"})
-			return
-		}
-		if cfg.Address == "" {
-			cfg = peer.RelayConfig{}
-		} else if err := d.srv.Identity().CheckRelay(r.Context(), cfg); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "中继握手失败，请核对地址、指纹和注册密钥"})
-			return
-		}
-		if err := d.srv.ConfigStore().Update(func(c *host.Config) { c.Relay = cfg }); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		d.srv.RefreshRelay()
-		writeJSON(w, map[string]bool{"ok": true})
-	})
 }
 
 // Each window gets one random loopback path bound to one authorized device.
@@ -226,50 +199,66 @@ func (d *daemonController) bridge(addr, ref string) (*windowBridge, error) {
 	if id == "" {
 		return nil, nil
 	}
-	saved, ok := d.savedPeer(id)
+	_, ok := d.savedPeer(id)
 	if !ok {
 		return nil, fmt.Errorf("请先配对这台电脑")
 	}
-	return newWindowBridge(addr, d.local.Transport(id, saved.Relay))
+	return newWindowBridge(addr, d.local.Transport(id))
 }
 
-// Standalone --files and --session windows do not own the daemon. Use its
-// identity read-only and keep each window's transport local to the process.
-func StandaloneBridge(ctx context.Context, addr, auth string) (string, func(), error) {
+// A selected LAN computer or a saved certificate takes precedence over
+// unauthenticated address lookup in standalone session and file windows.
+func (d *daemonController) probeStandalone(ctx context.Context, addr, auth, expectedID string) ProbeResult {
+	if id := authID(auth); id != "" {
+		if expectedID != "" && expectedID != id {
+			return ProbeResult{ErrorCode: "host_mismatch", ErrorHint: "设备身份不匹配，请重新选择电脑"}
+		}
+		expectedID, auth = id, ""
+	}
+	if expectedID == "" {
+		for _, dev := range d.devices.List() {
+			if dev.PeerID != "" && deviceHasAddr(dev, addr) {
+				expectedID = dev.PeerID
+				break
+			}
+		}
+	}
+	if expectedID != "" {
+		return d.secureProbe(ctx, addr, expectedID, auth, "")
+	}
+	return d.inspectHost(ctx, addr, auth, true, "")
+}
+
+// StandaloneBridge returns a local URL and the verified identity for opening
+// additional windows without passing the PIN on to another process.
+func StandaloneBridge(ctx context.Context, addr, auth, expectedID string) (base, peerID string, closeBridge func(), err error) {
 	addr = normalizeHostAddr(addr)
 	if addr == "" {
-		return "", nil, errors.New("请输入有效的电脑地址")
+		return "", "", nil, errors.New("请输入有效的电脑地址")
 	}
 	local, err := peer.Open(host.IdentityDir(""))
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
 	cli := &http.Client{Timeout: 5 * time.Second, Transport: winapi.NewDirectLANTransport()}
 	defer cli.CloseIdleConnections()
 	d := &daemonController{local: local, devices: LoadDeviceStore(), httpCli: cli, pingCli: cli}
-	for _, dev := range d.devices.List() {
-		if dev.PeerID != "" && deviceHasAddr(dev, addr) && auth == "" {
-			auth = dev.auth()
-			break
-		}
-	}
-	res := d.inspectHost(ctx, addr, auth, true, "")
+	res := d.probeStandalone(ctx, addr, auth, expectedID)
 	if !res.AuthOK || res.Info == nil {
 		if res.NeedPIN {
-			return "", nil, errors.New("请核对 PIN 或重新配对")
+			return "", "", nil, errors.New("请核对 PIN 或重新配对")
 		}
-		return "", nil, fmt.Errorf("连接失败 %s", res.ErrorHint)
+		return "", "", nil, fmt.Errorf("连接失败 %s", res.ErrorHint)
 	}
 	id := res.Info.PeerID
 	if id == "" {
-		return "", func() {}, nil
+		return "", "", func() {}, nil
 	}
-	saved, _ := d.savedPeer(id)
-	b, err := newWindowBridge(addr, local.Transport(id, saved.Relay))
+	b, err := newWindowBridge(addr, local.Transport(id))
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
-	return b.base, b.Close, nil
+	return b.base, id, b.Close, nil
 }
 
 func newWindowBridge(addr string, transport *http.Transport) (*windowBridge, error) {

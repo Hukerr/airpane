@@ -17,13 +17,14 @@ import (
 	webview2 "github.com/jchv/go-webview2"
 
 	"airpane/internal/protocol"
+	"airpane/internal/ui"
 	"airpane/internal/winapi"
 )
 
 //go:embed assets/*
 var uiAssets embed.FS
 
-// Options configures the standalone Apple Finder-style dual-pane file transfer window.
+// Options configures the dual-pane file transfer window.
 type Options struct {
 	Bridge           string
 	HostAddr         string
@@ -47,7 +48,7 @@ func Run(opts Options) error {
 		return err
 	}
 	defer ln.Close()
-	srv := &http.Server{Handler: http.FileServer(http.FS(subFS))}
+	srv := &http.Server{Handler: ui.Assets(subFS)}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
 
