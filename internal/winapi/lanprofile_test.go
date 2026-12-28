@@ -72,7 +72,20 @@ func TestReadLANProfiles(t *testing.T) {
 	if len(access.Networks) > 0 {
 		err := withNetworkCOM(func() error {
 			return ports.withFirewall(func(rules *ole.IDispatch, exe string) error {
-				return checkRuleOwners(rules, ports.rules(exe, access.Networks[0]))
+				list, err := readLANRules(rules)
+				if err != nil {
+					return err
+				}
+				defer list.release()
+				plan, err := planLANRules(list, ports.rules(exe, access.Networks[0]))
+				if errors.Is(err, ErrRuleConflict) {
+					t.Log("local policy contains a conflicting rule")
+					return nil
+				}
+				if err == nil && (len(plan.changes) != 3 || len(plan.retire) != 0) {
+					t.Fatal("would alter another installation while configuring test binary")
+				}
+				return err
 			})
 		})
 		if err != nil {
@@ -81,25 +94,28 @@ func TestReadLANProfiles(t *testing.T) {
 	}
 }
 
+// Windows validates interface aliases. Use a real alias even on CI.
+func firewallTestAdapter(t *testing.T) physicalAdapter {
+	t.Helper()
+	interfaces, err := net.Interfaces()
+	if err != nil || len(interfaces) == 0 {
+		t.Fatalf("missing adapter: %v", err)
+	}
+	nic := testAdapter("192.168.77.8")
+	nic.name = interfaces[0].Name
+	for _, i := range interfaces {
+		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 {
+			nic.name = i.Name
+			break
+		}
+	}
+	return nic
+}
+
 func TestLANFirewallRuleProperties(t *testing.T) {
 	// HNetCfg.FWRule only. No policy Add or Remove calls.
 	err := withNetworkCOM(func() error {
-		nic := testAdapter("192.168.77.8")
-		// Windows validates interface aliases, use a real alias even on CI.
-		interfaces, err := net.Interfaces()
-		if err != nil {
-			return err
-		}
-		if len(interfaces) == 0 {
-			t.Fatal("missing loopback adapter")
-		}
-		nic.name = interfaces[0].Name
-		for _, i := range interfaces {
-			if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagLoopback == 0 {
-				nic.name = i.Name
-				break
-			}
-		}
+		nic := firewallTestAdapter(t)
 		nic.nets = append(nic.nets, lan.Interface{Network: &net.IPNet{IP: net.ParseIP("fd42:acab::4"), Mask: net.CIDRMask(64, 128)}})
 		ports := LANPorts{TCP: 9477, Discovery: 9478, Media: 9479}
 		const exe = "C:\\Test\\AirPane.exe"
@@ -155,7 +171,7 @@ func TestLANFirewallRuleOwnership(t *testing.T) {
 	// Simulate a legacy allow rule and a third-party name collision without
 	// ever attaching the objects to the machine's firewall policy.
 	err := withNetworkCOM(func() error {
-		rule := lanRule{name: "AirPane Host TCP", program: `C:\Apps\AirPane.exe`, protocol: 6}
+		rule := lanRule{name: "AirPane Host TCP (LAN test)", legacy: "AirPane Host TCP", program: `C:\Apps\AirPane.exe`, protocol: 6}
 		obj, err := createDispatch("HNetCfg.FWRule")
 		if err != nil {
 			return err
@@ -168,10 +184,11 @@ func TestLANFirewallRuleOwnership(t *testing.T) {
 			}
 			result.Clear()
 		}
-		put("Name", rule.name)
+		put("Name", rule.legacy)
 		put("ApplicationName", `C:\Apps\Other.exe`)
 		put("Protocol", rule.protocol)
 		put("Direction", int32(1))
+		put("LocalPorts", "9477")
 		put("Action", int32(1))
 		put("Profiles", int32(3))
 		put("RemoteAddresses", "LocalSubnet")
@@ -189,10 +206,16 @@ func TestLANFirewallRuleOwnership(t *testing.T) {
 		}
 		for _, name := range []string{"AirPane.exe", "AirPane (1).exe", "AirPane-v1.2.1-beta.2.exe"} {
 			put("ApplicationName", `C:\Old\`+name)
-			if !rule.owns(obj) {
-				t.Fatalf("failed to recognize legacy rule for %s", name)
+			if rule.owns(obj) {
+				t.Fatalf("would change a different installation of %s", name)
+			}
+			same := rule
+			same.program = `C:\Old\` + name
+			if !same.owns(obj) {
+				t.Fatalf("failed to recognize the program's own legacy rule for %s", name)
 			}
 		}
+		put("ApplicationName", rule.program)
 		put("Description", ruleDescription+strings.Repeat("x", 64))
 		if rule.owns(obj) {
 			t.Fatal("recognized malformed rule marker")
