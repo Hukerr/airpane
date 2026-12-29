@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>AirPane · 探窗</title>
+  <defs>
+    <linearGradient id="enamel" x2=".18" y2="1">
+      <stop stop-color="#3197ff"/><stop offset=".38" stop-color="#1669ff"/><stop offset="1" stop-color="#0632ea"/>
+    </linearGradient>
+    <linearGradient id="white" x2=".13" y2="1">
+      <stop stop-color="#fff"/><stop offset=".76" stop-color="#fff5eb"/><stop offset="1" stop-color="#e7cbbc"/>
+    </linearGradient>
+    <linearGradient id="eye" x2=".25" y2="1">
+      <stop stop-color="#ffbf00"/><stop offset="1" stop-color="#fff050"/>
+    </linearGradient>
+    <radialGradient id="head" cx=".3" cy=".12" r=".78">
+      <stop stop-color="#383450"/><stop offset="1" stop-color="#090910"/>
+    </radialGradient>
+  </defs>
+  <rect x="15" y="56" width="482" height="449" rx="129" fill="url(#enamel)"/>
+  <rect x="57" y="98" width="398" height="357" rx="96" fill="#050824"/>
+  <path fill="#17162a" d="M87 253Q44 43 99 40Q128 39 227 141L242 131Q318 6 349 6Q410 6 419 191Z"/>
+  <path fill="#d76c70" d="M105 204Q80 63 109 70L184 153Z M292 122Q345 26 354 37Q375 51 389 169Z"/>
+  <path fill="url(#head)" d="M68 285C69 158 201 107 307 106C406 106 460 201 455 267C450 350 355 420 236 420Q65 420 68 285Z"/>
+  <path fill="url(#white)" d="M158 393C242 362 255 272 310 271C350 264 415 314 456 263C447 356 341 417 252 418Q192 419 158 393Z"/>
+  <g transform="rotate(-20 203 272)">
+    <ellipse cx="203" cy="272" rx="71" ry="77" fill="url(#eye)" stroke="#0c0a19" stroke-width="11"/>
+    <ellipse cx="225" cy="256" rx="34" ry="46" fill="#0b080d"/>
+    <circle cx="218" cy="231" r="15" fill="white"/>
+  </g>
+  <g transform="rotate(-24 366 212)">
+    <ellipse cx="366" cy="212" rx="59" ry="70" fill="url(#eye)" stroke="#0c0a19" stroke-width="11"/>
+    <ellipse cx="351" cy="197" rx="31" ry="44" fill="#0b080d"/>
+    <circle cx="346" cy="174" r="14" fill="white"/>
+  </g>
+  <path fill="#ff655c" d="M291 300Q293 284 333 283Q354 286 325 319Q317 328 291 300Z"/>
+  <g fill="url(#white)" stroke="#111226" stroke-width="13">
+    <path d="M128 431Q128 374 188 374Q246 374 246 428Q246 481 186 477Q128 478 128 431Z"/>
+    <path d="M282 431Q282 374 342 374Q400 374 400 428Q400 481 340 477Q282 478 282 431Z"/>
+  </g>
+  <path d="M60 394Q83 441 115 444M414 434Q438 424 451 390" fill="none" stroke="#b7e9ff" stroke-width="10" stroke-linecap="round"/>
+</svg>

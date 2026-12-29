@@ -104,18 +104,6 @@ body {
   align-items: center;
   gap: 13px;
 }
-.app-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: var(--logo-badge-bg);
-  color: var(--logo-badge-ink);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--logo-badge-ring);
-  box-shadow: 0 2px 6px #17324722;
-}
 .launcher-head h1 {
   font-size: 21px;
   font-weight: 700;
@@ -450,17 +438,6 @@ html.is-fullscreen .win-resize-top {
   padding-right: 10px;
   flex-shrink: 0;
   cursor: default;
-}
-.tb-logo {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: var(--glass-btn-pri);
-  color: #fff;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
 }
 .tb-device {
   font-size: 12px;

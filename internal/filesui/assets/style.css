@@ -66,13 +66,6 @@ html, body {
   min-width: 0;
   overflow: hidden;
 }
-.brand-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--green);
-  flex-shrink: 0;
-}
 .brand-title { font-size: 13px; font-weight: 650; flex-shrink: 0; }
 .brand-sep { color: var(--text-3); flex-shrink: 0; }
 .brand-sub {

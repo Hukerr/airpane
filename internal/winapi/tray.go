@@ -30,8 +30,6 @@ var (
 	procShowWindow          = modUser32.NewProc("ShowWindow")
 	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
 	procLoadIconW           = modUser32.NewProc("LoadIconW")
-	procCreateIcon          = modUser32.NewProc("CreateIcon")
-	procDestroyIcon         = modUser32.NewProc("DestroyIcon")
 	procCreatePopupMenu     = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW         = modUser32.NewProc("AppendMenuW")
 	procTrackPopupMenu      = modUser32.NewProc("TrackPopupMenu")
@@ -169,56 +167,6 @@ func closeToTrayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 	return r
 }
 
-// createAirPaneTrayIcon builds a crisp 16x16 blue accent icon in memory (zero external .ico file).
-func createAirPaneTrayIcon() uintptr {
-	const w, h = 16, 16
-	// 1bpp AND mask (all 0 = opaque) and 32bpp BGRA XOR mask
-	andMask := make([]byte, h*2) // 16 bits per row = 2 bytes, 4-byte aligned? CreateIcon uses WORD aligned (2 bytes)
-	xorMask := make([]byte, w*h*4)
-
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			off := (y*w + x) * 4
-			// Rounded blue square with white monitor glyph inside
-			border := (x == 0 || x == w-1) && (y == 0 || y == h-1)
-			if border {
-				// Transparent corner
-				andMask[y*2+(x/8)] |= byte(1 << (7 - (x % 8)))
-				continue
-			}
-			isGlyph := (y >= 3 && y <= 10 && (x == 3 || x == 12)) ||
-				((y == 3 || y == 10) && x >= 3 && x <= 12) ||
-				(y == 12 && x >= 5 && x <= 10) ||
-				(y == 11 && (x == 7 || x == 8))
-			if isGlyph {
-				xorMask[off+0] = 0xFF // B
-				xorMask[off+1] = 0xFF // G
-				xorMask[off+2] = 0xFF // R
-				xorMask[off+3] = 0xFF // A
-			} else {
-				xorMask[off+0] = 0xFF // B (accent #4f8cff)
-				xorMask[off+1] = 0x8C // G
-				xorMask[off+2] = 0x4F // R
-				xorMask[off+3] = 0xFF // A
-			}
-		}
-	}
-
-	hInst, _, _ := procGetModuleHandleW.Call(0)
-	icon, _, _ := procCreateIcon.Call(
-		hInst,
-		w, h,
-		1,  // planes
-		32, // bpp
-		uintptr(unsafe.Pointer(&andMask[0])),
-		uintptr(unsafe.Pointer(&xorMask[0])),
-	)
-	if icon == 0 {
-		icon, _, _ = procLoadIconW.Call(0, idiApplication)
-	}
-	return icon
-}
-
 // TrayCallbacks defines actions invoked from the Windows system tray icon.
 type TrayCallbacks struct {
 	Tooltip string
@@ -292,13 +240,6 @@ func StartSystemTray(cbs TrayCallbacks) *SystemTray {
 		}
 		defer procDestroyWindow.Call(hwnd)
 
-		icon := createAirPaneTrayIcon()
-		defer func() {
-			if icon != 0 {
-				procDestroyIcon.Call(icon)
-			}
-		}()
-
 		tbMsgStr, _ := windows.UTF16PtrFromString("TaskbarCreated")
 		tbMsg, _, _ := procRegisterWindowMsgW.Call(uintptr(unsafe.Pointer(tbMsgStr)))
 		t.taskbarCreatedId = uint32(tbMsg)
@@ -309,7 +250,7 @@ func StartSystemTray(cbs TrayCallbacks) *SystemTray {
 		nid.UID = 1
 		nid.UFlags = nifMessage | nifIcon | nifTip
 		nid.UCallbackMessage = wmTrayCallback
-		nid.HIcon = icon
+		nid.HIcon = appIcon(GetWindowDPI(hwnd), true)
 		tip := cbs.Tooltip
 		if tip == "" {
 			tip = "AirPane · 局域网远控后台运行中"
@@ -392,10 +333,15 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	}
 
-	if t != nil && t.taskbarCreatedId != 0 && msg == t.taskbarCreatedId {
-		// Re-add system tray icon automatically after explorer.exe restarts!
+	if t != nil && t.taskbarCreatedId != 0 && (msg == t.taskbarCreatedId || msg == wmDPIChanged) {
+		dpi, op := GetWindowDPI(hwnd), uintptr(nimAdd)
+		if msg == wmDPIChanged {
+			dpi, op = int(wParam&0xffff), nimModify
+		}
+		icon := appIcon(dpi, true)
 		t.nidMu.Lock()
-		procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&t.nid)))
+		t.nid.HIcon = icon
+		procShellNotifyIconW.Call(op, uintptr(unsafe.Pointer(&t.nid)))
 		t.nidMu.Unlock()
 		return 0
 	}

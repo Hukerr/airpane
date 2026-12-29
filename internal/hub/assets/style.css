@@ -22,7 +22,7 @@ h3 { font-size: 18px; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 5px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
-.btn, .link-btn, .tool-btn, .seg-btn, .set-tab, .tile, .logo, #tray {
+.btn, .link-btn, .tool-btn, .seg-btn, .set-tab, .tile, #tray {
   display: inline-flex; justify-content: center; align-items: center; gap: 6px; flex: none; white-space: nowrap;
 }
 .btn {
@@ -62,8 +62,6 @@ h3 { font-size: 18px; }
 }
 .brand, .nav-item, .dev-item, .sb-caption, .sb-footer { display: flex; align-items: center; flex: none; }
 .brand { gap: 10px; padding: 4px 4px 16px; font-size: 17px; line-height: 1; letter-spacing: -.5px; font-weight: 600; }
-.logo { width: 32px; height: 32px; border-radius: 9px; background: var(--logo-badge-bg); color: var(--logo-badge-ink); border: 1px solid var(--logo-badge-ring); box-shadow: 0 2px 6px #17324722; }
-.logo .icon { width: 21px; height: 21px; }
 #sbVersionBtn { margin-left: -4px; font: 11px var(--font-mono); color: var(--text-subtle); }
 .navigation { display: grid; gap: 5px; }
 .nav-item, .dev-item { border-radius: 12px; padding: 8px 12px; gap: 12px; width: 100%; text-align: left; color: var(--text-muted); }

@@ -80,9 +80,6 @@ SOFTWARE.
   --seg-bg: rgba(118, 118, 128, 0.11);
   --seg-active-bg: #ffffff;
   --seg-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
-  --logo-badge-bg: linear-gradient(180deg, #ffffff 0%, #eaebe7 100%);
-  --logo-badge-ink: #151619;
-  --logo-badge-ring: rgba(15, 23, 42, 0.12);
   --toggle-off: rgba(120, 120, 128, 0.25);
   --toggle-on: #34c759;
   --scroll-thumb: rgba(100, 110, 130, 0.25);
@@ -139,9 +136,6 @@ SOFTWARE.
   --seg-bg: rgba(255, 255, 255, 0.075);
   --seg-active-bg: rgba(255, 255, 255, 0.18);
   --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 6px rgba(0, 0, 0, 0.30);
-  --logo-badge-bg: linear-gradient(180deg, #fafaf7 0%, #e4e5e0 100%);
-  --logo-badge-ink: #141518;
-  --logo-badge-ring: rgba(255, 255, 255, 0.36);
   --toggle-off: rgba(120, 120, 128, 0.36);
   --toggle-on: #30d158;
   --scroll-thumb: rgba(200, 206, 220, 0.18);
@@ -173,6 +167,8 @@ SOFTWARE.
   --glass-btn-shadow: inset 0 1px #ffffff40, 0 4px 12px -5px #ac422b66;
   --toggle-on: #5db498;
 }
+.airpane-mark { display: block; flex: none; pointer-events: none; }
+
 :root[data-accent="teal"] { --tint: #13889b; }
 :root[data-accent="indigo"] { --tint: #5e5ce6; }
 :root[data-accent="purple"] { --tint: #8d48dc; }
