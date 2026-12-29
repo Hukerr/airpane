@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,7 +48,7 @@ func initCrashLog() {
 }
 
 func main() {
-	initCrashLog()
+	_ = winapi.AsOrdinary(func() error { initCrashLog(); return nil })
 	winapi.EnablePerMonitorDPI()
 
 	// Unified multi-role flags (single AirPane.exe powers daemon, Hub UI, remote session, and dual-pane files!)
@@ -58,6 +59,9 @@ func main() {
 	tray := flag.Bool("tray", false, "开机静默隐入系统托盘（0 WebView2 内存常驻）")
 	waitPID := flag.Int("wait-pid", 0, "内部参数：更新重启时等待旧进程退出后再接管")
 	adminRestart := flag.Int("admin-restart", 0, "内部参数：经被控端本机确认后以管理员身份重启")
+	controlMode := flag.String("configure-control", "", "内部参数：配置本机管理员窗口控制")
+	controlOwner := flag.Int("control-owner", 0, "内部参数：请求权限切换的本机进程")
+	controlSwitch := flag.Bool("control-switch", false, "内部参数：切换本机托盘权限")
 	standbyService := flag.Bool("standby-service", false, "Windows 登录前保持唤醒服务")
 	standbyConfig := flag.String("configure-standby", "", "安装或移除登录前待机服务")
 
@@ -84,6 +88,23 @@ func main() {
 	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
 
 	flag.Parse()
+	if *controlMode != "" || *controlOwner != 0 {
+		if flag.NFlag() != 2 || flag.NArg() != 0 || *controlOwner <= 0 || (*controlMode != "on" && *controlMode != "off") {
+			os.Exit(1)
+		}
+		done, err := hub.ConfigureControlLogin(*controlMode, *controlOwner)
+		if err != nil {
+			winapi.AdminRestartNotice(err.Error())
+			os.Exit(1)
+		}
+		if !done {
+			os.Exit(winapi.ControlDeclined)
+		}
+		return
+	}
+	if *controlSwitch && (*waitPID <= 0 || flag.NFlag() != 2 || flag.NArg() != 0) {
+		os.Exit(1)
+	}
 	if *retireLegacy != "" {
 		if err := updater.RetireElevated(*retireLegacy); err != nil {
 			log.Print(err)
@@ -206,7 +227,7 @@ func main() {
 
 	var finishUpgrade func()
 	if *configPath == "" {
-		if *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
+		if !*controlSwitch && *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
 			upgradeGuard, first, err := winapi.AcquireSingleInstance(`Local\AirPaneUpgradePrompt`)
 			if err == nil && !first {
 				return
@@ -259,8 +280,21 @@ func main() {
 	}
 
 	// Child windows and independent test instances never touch updater files.
-	if *adminRestart == 0 && *configPath == "" {
+	if !*controlSwitch && *adminRestart == 0 && *configPath == "" {
 		updater.CleanupOldBinary()
+	}
+
+	// If the UAC policy later changes, never silently launch the managed
+	// desktop and encoders with a full administrator token.
+	if *tray && winapi.IsCurrentProcessElevated() {
+		exe, exeErr := os.Executable()
+		dest, destErr := winapi.ManagedHostPath()
+		if exeErr == nil && destErr == nil && strings.EqualFold(exe, dest) {
+			if err := winapi.CheckOrdinaryAccess(); err != nil {
+				winapi.AdminRestartNotice(err.Error())
+				return
+			}
+		}
 	}
 
 	cfgStore := host.LoadConfigStore(*configPath)

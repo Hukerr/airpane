@@ -18,6 +18,7 @@ import (
 	"github.com/pion/rtp"
 
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // VideoPipeline captures a specific Windows monitor via DXGI Desktop Duplication (ddagrab)
@@ -701,7 +702,7 @@ func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udp
 	// exit can NEVER race with SetReadDeadline(time.Time{}) and deadlock udpConn.Read forever!
 	_ = udpConn.SetReadDeadline(time.Time{})
 
-	if err := cmd.Start(); err != nil {
+	if err := winapi.StartOrdinary(cmd); err != nil {
 		return false, err.Error()
 	}
 	AssignChildProcess(cmd)

@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -194,7 +195,7 @@ func probeHardwareEncoder(ffmpegPath, enc string) bool {
 		"-f", "null", "-",
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	if err := cmd.Start(); err != nil {
+	if err := winapi.StartOrdinary(cmd); err != nil {
 		return false
 	}
 	AssignChildProcess(cmd)
@@ -206,8 +207,13 @@ func runBoundedOutput(ffmpegPath string, timeout time.Duration, args ...string) 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := winapi.StartOrdinary(cmd); err != nil {
+		return "", err
+	}
+	err := cmd.Wait()
+	return out.String(), err
 }
 
 // CachedCapabilities never waits for a hardware probe on the dashboard path.

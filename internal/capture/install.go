@@ -61,7 +61,7 @@ func InstallEncoder(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("桌面组件下载失败（HTTP %d）", resp.StatusCode)
 	}
-	return installArchive(resp.Body, dest, encoderSHA)
+	return winapi.AsOrdinary(func() error { return installArchive(resp.Body, dest, encoderSHA) })
 }
 
 func installArchive(src io.Reader, dest, digest string) error {

@@ -69,6 +69,7 @@ type DashboardSnapshot struct {
 	HasOpus           bool                       `json:"has_opus"`
 	Autostart         bool                       `json:"autostart"`
 	ElevatedTask      bool                       `json:"elevated_task"`
+	AdminLoginReady   bool                       `json:"admin_login_ready"`
 	RunningAsAdmin    bool                       `json:"running_as_admin"`
 	AppInstall        winapi.AppInstallStatus    `json:"app_install"`
 	HostMemMB         float64                    `json:"host_mem_mb"`
@@ -100,10 +101,11 @@ type Server struct {
 	clipSync   sessionClipboard
 	privacy    *winapi.PrivacyScreen
 
-	mu       sync.RWMutex
-	sessions map[string]*Session
-	onChange func()
-	stopping atomic.Bool
+	loginGate sync.RWMutex // serialize interactive permission changes with incoming handshakes
+	mu        sync.RWMutex
+	sessions  map[string]*Session
+	onChange  func()
+	stopping  atomic.Bool
 
 	// PIN attempt limits per IPv4 address or IPv6 /64.
 	pinRateMu sync.Mutex
@@ -119,7 +121,7 @@ type Server struct {
 	cachedEndpoints []protocol.NetworkEndpoint
 	cachedEndpAt    time.Time
 	cachedEndpPort  int
-	cachedTask      bool
+	cachedTask      winapi.LoginState
 	cachedTaskAt    time.Time
 
 	// Latest host clipboard image for LAN HTTP fetch by clients
@@ -175,16 +177,19 @@ func appendHostLog(msg string) {
 		return
 	}
 	logPath := filepath.Join(dir, "AirPane", "host.log")
-	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
-	if info, err := os.Stat(logPath); err == nil && info.Size() > 1024*1024 {
-		_ = os.Remove(logPath)
-	}
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+	_ = winapi.AsOrdinary(func() error {
+		_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
+		if info, err := os.Stat(logPath); err == nil && info.Size() > 1024*1024 {
+			_ = os.Remove(logPath)
+		}
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+		return err
+	})
 }
 
 func (s *Server) notifyStateChanged() {
@@ -280,7 +285,7 @@ func (s *Server) getEndpointsCached(force bool) []protocol.NetworkEndpoint {
 	return out
 }
 
-func (s *Server) getElevatedTaskCached(force bool) bool {
+func (s *Server) getElevatedTaskCached(force bool) winapi.LoginState {
 	if !force {
 		s.cacheMu.RLock()
 		if !s.cachedTaskAt.IsZero() && time.Since(s.cachedTaskAt) < 15*time.Second {
@@ -290,7 +295,7 @@ func (s *Server) getElevatedTaskCached(force bool) bool {
 		}
 		s.cacheMu.RUnlock()
 	}
-	v := winapi.IsElevatedTaskInstalled()
+	v := winapi.ReadLoginState()
 	s.cacheMu.Lock()
 	s.cachedTask = v
 	s.cachedTaskAt = time.Now()
@@ -374,11 +379,11 @@ func (s *Server) Start(ctx context.Context) (string, error) {
 	mux.HandleFunc("/api/privacy", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handlePrivacy)))))
 	mux.HandleFunc("/api/signal/offer", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleOffer)))))
 	mux.HandleFunc("/api/clipboard/image", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.handleClipboardImage)))))
-	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(s.transfer.HandleUpload))))))
-	mux.HandleFunc("/api/files/list", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.transfer.HandleList)))))
-	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(s.transfer.HandleMkdir))))))
-	mux.HandleFunc("/api/files/download", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.transfer.HandleDownload)))))
-	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(s.transfer.HandleOpenFolder))))))
+	mux.HandleFunc("/api/files/upload", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(winapi.OrdinaryFiles(s.transfer.HandleUpload)))))))
+	mux.HandleFunc("/api/files/list", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(winapi.OrdinaryFiles(s.transfer.HandleList))))))
+	mux.HandleFunc("/api/files/mkdir", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(winapi.OrdinaryFiles(s.transfer.HandleMkdir)))))))
+	mux.HandleFunc("/api/files/download", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(winapi.OrdinaryFiles(s.transfer.HandleDownload))))))
+	mux.HandleFunc("/api/files/open", s.withRecovery(s.withCORS(s.withNetworkPolicy(s.withPIN(s.withControlRequired(winapi.OrdinaryFiles(s.transfer.HandleOpenFolder)))))))
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -833,6 +838,11 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "host shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	if !s.loginGate.TryRLock() {
+		http.Error(w, "本机正在确认管理员窗口控制，请稍后重试", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.loginGate.RUnlock()
 	var req protocol.SignalOfferRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
@@ -917,6 +927,23 @@ func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Freeze new handshakes while a local permission dialog is open. An
+// existing controller must not be able to accept a permanent grant.
+func (s *Server) BeginLoginChange() bool {
+	if !s.loginGate.TryLock() {
+		return false
+	}
+	s.mu.RLock()
+	free := len(s.sessions) == 0 && !s.stopping.Load()
+	s.mu.RUnlock()
+	if !free {
+		s.loginGate.Unlock()
+	}
+	return free
+}
+
+func (s *Server) EndLoginChange() { s.loginGate.Unlock() }
+
 // Snapshot builds the live state for the Host dashboard panel.
 func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 	displays, _ := s.getDisplaysCached(forceRefresh)
@@ -940,6 +967,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 	for _, ep := range endpoints {
 		ips = append(ips, ep.IP)
 	}
+	login := s.getElevatedTaskCached(forceRefresh)
 	return DashboardSnapshot{
 		Standby:           winapi.StandbyInstalled(),
 		PeerID:            s.IdentityID(),
@@ -974,7 +1002,8 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		HasHEVC:           caps.HasHEVC,
 		HasOpus:           caps.HasOpus,
 		Autostart:         winapi.IsAutostartEnabled(),
-		ElevatedTask:      s.getElevatedTaskCached(forceRefresh),
+		ElevatedTask:      login.Installed,
+		AdminLoginReady:   login.Enabled,
 		RunningAsAdmin:    winapi.IsCurrentProcessElevated(),
 		AppInstall:        winapi.GetAppInstallStatus(),
 		HostMemMB:         winapi.CurrentWorkingSetMB(),

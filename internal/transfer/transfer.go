@@ -30,7 +30,7 @@ func NewManager(receiveDir string) *Manager {
 		kf := winapi.GetKnownUserFolders()
 		receiveDir = filepath.Join(kf.Desktop, "AirPane_Received")
 	}
-	_ = os.MkdirAll(receiveDir, 0o755)
+	_ = winapi.AsOrdinary(func() error { return os.MkdirAll(receiveDir, 0o755) })
 	return &Manager{receiveDir: receiveDir}
 }
 
@@ -44,7 +44,7 @@ func (m *Manager) SetReceiveDir(dir string) {
 	if dir == "" {
 		return
 	}
-	_ = os.MkdirAll(dir, 0o755)
+	_ = winapi.AsOrdinary(func() error { return os.MkdirAll(dir, 0o755) })
 	m.mu.Lock()
 	m.receiveDir = dir
 	m.mu.Unlock()
@@ -516,7 +516,7 @@ func (m *Manager) HandleOpenFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd := exec.Command("explorer.exe", absDir)
-	if cmd.Start() == nil {
+	if winapi.StartOrdinary(cmd) == nil {
 		go func() { _ = cmd.Wait() }()
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -48,7 +48,7 @@ func (d *daemonController) startAdminRestart() error {
 	}
 	progress, _ := d.upd.Status()
 	switch progress.Stage {
-	case "downloading", "verifying", "applying", "restarting":
+	case "checking", "downloading", "verifying", "applying", "restarting":
 		return errors.New("AirPane 正在更新，请稍后重试")
 	}
 	exe, err := os.Executable()

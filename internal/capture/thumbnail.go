@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // CaptureThumbnailJPEG grabs a single lightweight JPEG preview frame of a host display
@@ -81,7 +82,7 @@ func CaptureThumbnailJPEG(ctx context.Context, disp protocol.DisplayInfo, maxWid
 		var outBuf, errBuf bytes.Buffer
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
-		if err := cmd.Start(); err != nil {
+		if err := winapi.StartOrdinary(cmd); err != nil {
 			cancel()
 			errs = append(errs, fmt.Sprintf("cand%d start: %v", idx, err))
 			continue

@@ -182,6 +182,44 @@ func (p LANPorts) apply(token string) error {
 	})
 }
 
+// CopyApprovedAccess only carries a complete existing allow-list across a
+// local move to the protected AirPane path. No input specifies a new path.
+func (p LANPorts) CopyApprovedAccess(token string) error {
+	if token == "" || !p.valid() {
+		return nil
+	}
+	dest, err := ManagedHostPath()
+	if err != nil {
+		return err
+	}
+	return withNetworkCOM(func() error {
+		live, err := findNetwork(token, currentProfiles)
+		if errors.Is(err, ErrNetworkChanged) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return p.withFirewall(func(rules *ole.IDispatch, exe string) error {
+			if strings.EqualFold(exe, dest) {
+				return nil
+			}
+			list, err := readLANRules(rules)
+			if err != nil {
+				return err
+			}
+			defer list.release()
+			plan, err := planLANRules(list, p.rules(exe, live))
+			if err != nil || !plan.ready() {
+				return nil
+			}
+			return configureLAN(token, currentProfiles, func(fresh LANProfile) error {
+				return installRules(rules, p.rules(dest, fresh))
+			})
+		})
+	})
+}
+
 // The elevated helper never accepts an interface, address or profile mask
 // from the caller. Derive all three from the selected, still-live network.
 func configureLAN(token string, read func() ([]LANProfile, error), firewall func(LANProfile) error) error {

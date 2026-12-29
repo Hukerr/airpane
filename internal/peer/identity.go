@@ -17,6 +17,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"airpane/internal/winapi"
 )
 
 var ErrIdentityChanged = errors.New("对方设备身份已改变")
@@ -47,6 +49,16 @@ func Fingerprint(cert *x509.Certificate) string {
 }
 
 func Open(dir string) (*Identity, error) {
+	var identity *Identity
+	err := winapi.AsOrdinary(func() error {
+		var err error
+		identity, err = openIdentity(dir)
+		return err
+	})
+	return identity, err
+}
+
+func openIdentity(dir string) (*Identity, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -186,12 +198,7 @@ func (i *Identity) save(next []Grant) error {
 	if err != nil {
 		return err
 	}
-	tmp := i.path + ".tmp"
-	defer os.Remove(tmp)
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, i.path); err != nil {
+	if err := winapi.WriteUserData(i.path, data); err != nil {
 		return err
 	}
 	i.grants = next

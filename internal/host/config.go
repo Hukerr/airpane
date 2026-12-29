@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // Config holds persisted host settings stored under %APPDATA%\AirPane\host.json.
@@ -57,6 +58,18 @@ func defaultConfigPath() string {
 		dir, _ = os.UserHomeDir()
 	}
 	return filepath.Join(dir, "AirPane", "host.json")
+}
+
+// Read the standard host grant for the local installer without creating
+// a PIN, rewriting the configuration, or trusting custom command arguments.
+func SavedLANGrant() (string, winapi.LANPorts) {
+	var cfg rawConfigJSON
+	var p winapi.LANPorts
+	b, err := os.ReadFile(defaultConfigPath())
+	if err != nil || json.Unmarshal(b, &cfg) != nil || cfg.SharedNetwork == "" {
+		return "", p
+	}
+	return cfg.SharedNetwork, winapi.LANPorts{TCP: cfg.Port, Discovery: cfg.DiscoverPort, Media: protocol.DefaultWebRTCUDPPort}
 }
 
 func IdentityDir(configPath string) string {
@@ -159,14 +172,9 @@ func (s *ConfigStore) Save() error {
 }
 
 func (s *ConfigStore) writeFile(cfg Config) error {
-	_ = os.MkdirAll(filepath.Dir(s.path), 0o755)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return winapi.WriteUserData(s.path, data)
 }

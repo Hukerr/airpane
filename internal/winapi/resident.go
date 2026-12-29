@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
-	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -481,6 +479,10 @@ func (e helperExitError) Error() string {
 // ShellExecuteRunAs launches an executable with native Windows UAC elevation ("runas")
 // via shell32!ShellExecuteExW — completely avoiding PowerShell or cmd.exe wrappers.
 func ShellExecuteRunAs(exe, params string, wait bool) error {
+	return shellExecuteRunAs(exe, params, wait, 30000)
+}
+
+func shellExecuteRunAs(exe, params string, wait bool, timeout uint32) error {
 	verbPtr, err := windows.UTF16PtrFromString("runas")
 	if err != nil {
 		return err
@@ -521,7 +523,7 @@ func ShellExecuteRunAs(exe, params string, wait bool) error {
 		hProc := windows.Handle(sei.hProcess)
 		defer windows.CloseHandle(hProc)
 		if wait {
-			status, err := windows.WaitForSingleObject(hProc, 30000)
+			status, err := windows.WaitForSingleObject(hProc, timeout)
 			if err != nil {
 				return err
 			}
@@ -577,23 +579,14 @@ func parsePortList(csv string) ([]int, error) {
 
 const scheduledTaskName = "AirPaneHostResident"
 
-// IsElevatedTaskInstalled checks whether the high-privilege Windows Scheduled Task watchdog exists.
-func IsElevatedTaskInstalled() bool {
-	cmd := exec.Command("schtasks.exe", "/Query", "/TN", scheduledTaskName)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-	return cmd.Run() == nil
-}
-
 func xmlEscape(s string) string {
 	var b bytes.Buffer
 	_ = xml.EscapeText(&b, []byte(s))
 	return b.String()
 }
 
-// buildScheduledTaskXML builds a UTF-16LE (with BOM) Windows Task Scheduler 1.2 XML definition
-// supporting Chinese paths, battery operation, unlimited runtime, and 1-minute crash auto-restart.
-func buildScheduledTaskXML(exePath, workDir, userID string) []byte {
-	doc := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+func scheduledTaskXML(exePath, workDir, userID string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <LogonTrigger>
@@ -630,47 +623,16 @@ func buildScheduledTaskXML(exePath, workDir, userID string) []byte {
   </Actions>
 </Task>
 `, xmlEscape(userID), xmlEscape(userID), xmlEscape(exePath), xmlEscape(workDir))
+}
 
-	u16 := utf16.Encode([]rune(doc))
+// Retain the UTF-16 export for compatibility. Registration uses a COM BSTR
+// directly so no writable intermediate XML file is necessary.
+func buildScheduledTaskXML(exePath, workDir, userID string) []byte {
+	u16 := utf16.Encode([]rune(scheduledTaskXML(exePath, workDir, userID)))
 	raw := make([]byte, 2+len(u16)*2)
 	raw[0], raw[1] = 0xFF, 0xFE // UTF-16LE BOM
 	for i, v := range u16 {
 		binary.LittleEndian.PutUint16(raw[2+i*2:2+i*2+2], v)
 	}
 	return raw
-}
-
-// RequestInstallElevatedTask registers or removes the high-privilege Windows Scheduled Task
-// natively via ShellExecuteExW("runas", "schtasks.exe", ...) without any PowerShell script.
-func RequestInstallElevatedTask(enable bool) error {
-	if !enable {
-		if !IsElevatedTaskInstalled() {
-			return nil
-		}
-		return ShellExecuteRunAs("schtasks.exe", fmt.Sprintf(`/Delete /TN "%s" /F`, scheduledTaskName), true)
-	}
-
-	exePath, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	u, err := user.Current()
-	if err != nil || strings.TrimSpace(u.Username) == "" {
-		return fmt.Errorf("无法获取当前 Windows 用户名: %w", err)
-	}
-
-	tmpDir := filepath.Join(os.TempDir(), "AirPane")
-	_ = os.MkdirAll(tmpDir, 0o755)
-	xmlPath := filepath.Join(tmpDir, fmt.Sprintf("task_register_%d.xml", os.Getpid()))
-	if err := os.WriteFile(xmlPath, buildScheduledTaskXML(exePath, filepath.Dir(exePath), u.Username), 0o600); err != nil {
-		return err
-	}
-	defer os.Remove(xmlPath)
-
-	if err := ShellExecuteRunAs("schtasks.exe", fmt.Sprintf(`/Create /TN "%s" /XML "%s" /F`, scheduledTaskName, xmlPath), true); err != nil {
-		return err
-	}
-	// Clean redundant HKCU Run entry natively via Windows registry ONLY after elevated task succeeded
-	_ = SetAutostart(false)
-	return nil
 }

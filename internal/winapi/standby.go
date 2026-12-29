@@ -179,7 +179,7 @@ func OpenWindowsLogin(addr string) error {
 		return err
 	}
 	cmd := exec.Command(filepath.Join(dir, "mstsc.exe"), "/prompt", "/public", "/v:"+net.JoinHostPort(ip.String(), "3389"))
-	if err := cmd.Start(); err != nil {
+	if err := StartOrdinary(cmd); err != nil {
 		return fmt.Errorf("无法打开 Windows 远程桌面: %w", err)
 	}
 	go cmd.Wait()

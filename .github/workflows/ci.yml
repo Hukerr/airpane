@@ -63,9 +63,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "test compilation failed" }
           go test -count=1 ./internal/protocol ./internal/discovery ./internal/lan ./internal/transfer ./internal/updater ./internal/filesui ./internal/hub ./internal/client ./internal/peer
           if ($LASTEXITCODE -ne 0) { throw "core unit tests failed" }
-          go test -count=1 -run "TestStructSizes|TestInput|TestClipboard|TestWebViewGroupOwnership|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestResolveWindowsProxy|TestNewDirectLAN|TestLANProfileIdentity|TestLANFirewallRule|TestConfigureLAN" ./internal/winapi
+          go test -count=1 -run "TestStructSizes|TestInput|TestControlLogin|TestClipboard|TestWebViewGroupOwnership|TestCurrentWorkingSetMB|TestResidentGuards|TestWASAPIPCMConversions|TestResolveWindowsProxy|TestNewDirectLAN|TestLANProfileIdentity|TestLANFirewallRule|TestConfigureLAN" ./internal/winapi
           if ($LASTEXITCODE -ne 0) { throw "winapi unit tests failed" }
-          go test -count=1 -run "TestRTPNormalizer|TestMediaResource|TestMediaClipboardCache|TestAudioFanout|TestPacer|TestLANVideo|TestChooseH264|TestDeviceName|TestClipboardReceipt|TestHostSecurity|TestHostPortRecovery|TestLANPolicy|TestUDPMuxExcludes|TestPairingPolicy|TestResolveDisplay|TestDynamicDualStackUDPMuxHot|TestCachedCapabilities|TestInstallArchive|TestZeroCopy" ./internal/host ./internal/capture
+          go test -count=1 -run "TestRTPNormalizer|TestControlLogin|TestMediaResource|TestMediaClipboardCache|TestAudioFanout|TestPacer|TestLANVideo|TestChooseH264|TestDeviceName|TestClipboardReceipt|TestHostSecurity|TestHostPortRecovery|TestLANPolicy|TestUDPMuxExcludes|TestPairingPolicy|TestResolveDisplay|TestDynamicDualStackUDPMuxHot|TestCachedCapabilities|TestInstallArchive|TestZeroCopy" ./internal/host ./internal/capture
           if ($LASTEXITCODE -ne 0) { throw "host unit tests failed" }
 
       - name: Build AirPane.exe

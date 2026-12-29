@@ -101,24 +101,85 @@ test('an administrator restart requires an explicit local action and never chang
   assert.equal(button.disabled, false);
 });
 
-test('migrated login startup stays visible and can be disabled without requesting elevation', async () => {
-  for (const [regular, elevated, actions] of [
-    [true, false, ['autostart']],
-    [false, true, ['elevated-task']],
-    [true, true, ['elevated-task', 'autostart']],
-  ]) {
-    const { context, calls, model, element } = hub();
-    model.hostSnap = { autostart: regular, elevated_task: elevated };
-    context.refreshState = () => {};
-    context.renderHostViews();
-    const target = element('swElevatedTask');
-    assert.equal(target.checked, true);
-    if (regular && !elevated) assert.match(element('loginStartupDesc').textContent, /普通用户/);
-    target.checked = false;
-    await target.change({ target });
-    assert.deepEqual(calls.map(c => c.route), actions.map(a => '/api/hub/host/' + a));
-    assert.ok(calls.every(c => c.request.enable === false));
+test('ordinary login and its migration never request administrative access', async () => {
+  const { context, calls, model, element } = hub();
+  model.hostSnap = { autostart: true, elevated_task: false, allow_control: true };
+  context.renderHostViews();
+  const toggle = element('swAutostart');
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
+  assert.match(element('loginStartupDesc').textContent, /普通用户/);
+  assert.equal(calls.length, 0);
+  for (const enabled of [false, true]) {
+    toggle.checked = enabled;
+    await toggle.change({ target: toggle });
+    assert.equal(toggle.checked, enabled);
+    assert.equal(model.hostSnap.autostart, enabled);
   }
+  assert.deepEqual(calls.map(c => [c.route, JSON.stringify(c.request)]), [
+    ['/api/hub/host/autostart', '{"enable":false}'],
+    ['/api/hub/host/autostart', '{"enable":true}'],
+  ]);
+});
+
+test('persistent control is explicit, exclusive and requires no active viewer or updater', async () => {
+  const { context, calls, model, element } = hub();
+  const button = element('btnAdminLogin');
+  model.hostSnap = { allow_control: true };
+  for (const [allow, connected, updating] of [[false, false, false], [true, true, false], [true, false, true]]) {
+    model.hostSnap.allow_control = allow;
+    model.hostSnap.sessions = connected ? [{}] : [];
+    model.updateActive = updating;
+    context.renderHostViews();
+    assert.equal(button.disabled, true);
+    await button.click();
+  }
+  assert.equal(calls.length, 0);
+  model.updateActive = false;
+  context.renderHostViews();
+  assert.equal(button.disabled, false);
+  assert.match(element('adminLoginDesc').textContent, /所有获准/);
+  const first = button.click();
+  assert.equal(element('btnAdminRestart').disabled, true);
+  assert.equal(element('swAutostart').disabled, true);
+  await button.click();
+  await element('btnAdminRestart').click();
+  await first;
+  assert.equal(button.disabled, true);
+  assert.deepEqual(calls.map(c => [c.route, JSON.stringify(c.request)]),
+    [['/api/hub/host/elevated-task', '{"enable":true,"confirm":true}']]);
+});
+
+test('login ownership, current elevation and cancellation are independent', async () => {
+  const { context, model, element, calls } = hub();
+  const toggle = element('swAutostart');
+  const button = element('btnAdminLogin');
+  model.hostSnap = { allow_control: true, elevated_task: true, admin_login_ready: true, running_as_admin: false };
+  context.renderHostViews();
+  assert.match(element('adminLoginState').textContent, /下次登录/);
+  assert.equal(toggle.disabled, true);
+  await toggle.change({ target: { checked: true } });
+  assert.equal(calls.length, 0);
+  model.hostSnap.running_as_admin = true;
+  context.renderHostViews();
+  assert.equal(element('adminLoginState').textContent, '已开启');
+  assert.ok(element('adminOnceRow').classList.contains('hidden'));
+  model.hostSnap.admin_login_ready = false;
+  model.hostSnap.allow_control = false;
+  context.renderHostViews();
+  assert.match(element('adminLoginState').textContent, /停用/);
+  assert.equal(button.disabled, false);
+  context.refreshState = () => {};
+  const post = context.apiPost;
+  context.apiPost = async () => ({ ok: false, error: '已取消' });
+  await button.click();
+  assert.equal(element('toast').textContent, '已取消');
+  assert.equal(button.disabled, false);
+  assert.equal(model.hostSnap.elevated_task, true);
+  context.apiPost = post;
+  await button.click();
+  assert.deepEqual(calls.map(c => [c.route, JSON.stringify(c.request)]),
+    [['/api/hub/host/elevated-task', '{"enable":false,"confirm":true}']]);
 });
 
 test('creating shortcuts does not request a second installation', async () => {

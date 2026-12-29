@@ -14,6 +14,7 @@ import (
 
 	"airpane/internal/peer"
 	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // SavedDevice stores a remembered/favorite host PC in %APPDATA%\AirPane\devices.json
@@ -576,11 +577,7 @@ func (s *DeviceStore) saveLocked() {
 	for _, d := range s.devices {
 		list = append(list, d)
 	}
-	_ = os.MkdirAll(filepath.Dir(s.path), 0o755)
 	if b, err := json.MarshalIndent(list, "", "  "); err == nil {
-		tmp := s.path + ".tmp"
-		if os.WriteFile(tmp, b, 0o600) == nil {
-			_ = os.Rename(tmp, s.path)
-		}
+		_ = winapi.WriteUserData(s.path, b)
 	}
 }

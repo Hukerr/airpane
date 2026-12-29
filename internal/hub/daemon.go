@@ -134,12 +134,8 @@ func daemonIPCFilePath() string {
 
 func writeDaemonIPCInfo(info daemonIPCInfo) {
 	p := daemonIPCFilePath()
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
 	if b, err := json.Marshal(info); err == nil {
-		tmp := p + ".tmp"
-		if os.WriteFile(tmp, b, 0o600) == nil {
-			_ = os.Rename(tmp, p)
-		}
+		_ = winapi.WriteUserData(p, b)
 	}
 }
 
@@ -288,7 +284,7 @@ func (d *daemonController) openOrFocusHub() {
 	cmd := exec.Command(exe, "--hub", d.hubAPIBase)
 	cmd.Env = append(os.Environ(), d.webViewEnv, "AIRPANE_HUB_TOKEN="+d.hubToken)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-	if err := cmd.Start(); err != nil {
+	if err := winapi.StartOrdinary(cmd); err != nil {
 		return
 	}
 	if d.childJob != nil {
@@ -494,7 +490,7 @@ func (d *daemonController) launchSession(req launchSessionReq) (OutgoingSession,
 		cmd.Env = append(cmd.Env, "AIRPANE_BRIDGE="+bridge.base)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-	if err := cmd.Start(); err != nil {
+	if err := winapi.StartOrdinary(cmd); err != nil {
 		bridge.Close()
 		return OutgoingSession{}, false, err
 	}
@@ -580,7 +576,7 @@ func (d *daemonController) launchFiles(addr, pin, alias, remoteDir string) (bool
 		cmd.Env = append(cmd.Env, "AIRPANE_BRIDGE="+bridge.base)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
-	if err := cmd.Start(); err != nil {
+	if err := winapi.StartOrdinary(cmd); err != nil {
 		bridge.Close()
 		return false, err
 	}
@@ -1318,7 +1314,7 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 		hubToken:     generateHubToken(),
 		webViewEnv:   webViewEnv,
 		quitCh:       make(chan struct{}),
-		customConfig: slices.Contains(relaunchArgs, "--config"),
+		customConfig: slices.Contains(relaunchArgs, "--config") || slices.Contains(relaunchArgs, "--port"),
 		httpCli:      &http.Client{Timeout: 5500 * time.Millisecond, Transport: lanTr},
 		pingCli:      &http.Client{Timeout: 2500 * time.Millisecond, Transport: lanTr},
 		outgoing:     make(map[string]*OutgoingSession),
@@ -1511,7 +1507,12 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		prefs, err := protocol.PatchUIPrefs(patch)
+		var prefs protocol.UIPrefs
+		err := winapi.AsOrdinary(func() error {
+			var err error
+			prefs, err = protocol.PatchUIPrefs(patch)
+			return err
+		})
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "prefs": prefs})
 			return
@@ -2050,29 +2051,29 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/host/autostart", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Enable bool `json:"enable"`
+			Enable *bool `json:"enable"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := winapi.SetAutostart(req.Enable); err != nil {
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&req) != nil || req.Enable == nil {
+			http.Error(w, "缺少启动选项", http.StatusBadRequest)
+			return
+		}
+		if !d.adminMu.TryLock() {
+			writeJSON(w, map[string]any{"ok": false, "error": "正在等待本机确认"})
+			return
+		}
+		defer d.adminMu.Unlock()
+		if winapi.ReadLoginState().Installed {
+			writeJSON(w, map[string]any{"ok": false, "error": "请先关闭管理员窗口控制，再设置普通自启"})
+			return
+		}
+		if err := winapi.SetAutostart(*req.Enable); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(false)})
 	})
 
-	mux.HandleFunc("/api/hub/host/elevated-task", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Enable bool `json:"enable"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		err := winapi.RequestInstallElevatedTask(req.Enable)
-		d.srv.InvalidateTaskCache()
-		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true})
-	})
+	mux.HandleFunc("/api/hub/host/elevated-task", d.configureLogin)
 
 	mux.HandleFunc("/api/hub/host/network", func(w http.ResponseWriter, r *http.Request) {
 		access, err := d.srv.NetworkAccess()
@@ -2107,16 +2108,24 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/host/open-recv", func(w http.ResponseWriter, r *http.Request) {
 		dir := d.srv.TransferManager().GetReceiveDir()
-		_ = os.MkdirAll(dir, 0o755)
+		if err := winapi.AsOrdinary(func() error { return os.MkdirAll(dir, 0o755) }); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 		cmd := exec.Command("explorer.exe", dir)
-		if cmd.Start() == nil {
+		if winapi.StartOrdinary(cmd) == nil {
 			go func() { _ = cmd.Wait() }()
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("/api/hub/app/install-shortcuts", func(w http.ResponseWriter, r *http.Request) {
-		st, err := winapi.InstallAppShortcuts()
+		var st winapi.AppInstallStatus
+		err := winapi.AsOrdinary(func() error {
+			var err error
+			st, err = winapi.InstallAppShortcuts()
+			return err
+		})
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": st})
 			return
@@ -2125,7 +2134,12 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/app/uninstall-shortcuts", func(w http.ResponseWriter, r *http.Request) {
-		st, err := winapi.UninstallAppShortcuts()
+		var st winapi.AppInstallStatus
+		err := winapi.AsOrdinary(func() error {
+			var err error
+			st, err = winapi.UninstallAppShortcuts()
+			return err
+		})
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "status": st})
 			return
@@ -2163,6 +2177,11 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/api/hub/update/apply", func(w http.ResponseWriter, r *http.Request) {
+		if !d.adminMu.TryLock() {
+			writeJSON(w, map[string]any{"ok": false, "error": "正在切换本机权限，请稍后重试"})
+			return
+		}
+		defer d.adminMu.Unlock()
 		var req struct {
 			Force bool `json:"force"`
 		}
@@ -2186,7 +2205,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			return
 		}
 		cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", u.String())
-		if cmd.Start() == nil {
+		if winapi.StartOrdinary(cmd) == nil {
 			go func() { _ = cmd.Wait() }()
 		}
 		writeJSON(w, map[string]any{"ok": true})

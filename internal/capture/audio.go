@@ -204,7 +204,7 @@ func (b *AudioBroadcaster) runOnce(parentCtx context.Context, myGen uint64, ffmp
 	cmd := exec.CommandContext(runCtx, ffmpegPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow | aboveNormalPriorityClass}
 	cmd.Stdin = pr
-	if err := cmd.Start(); err != nil {
+	if err := winapi.StartOrdinary(cmd); err != nil {
 		runCancel()
 		_ = udpConn.Close()
 		_ = pr.Close()

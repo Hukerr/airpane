@@ -2224,7 +2224,7 @@ function renderInputNotice() {
   const higher = state.inputIssue === 'higher';
   $('inputNoticeTitle').textContent = higher ? '当前窗口的权限高于 AirPane' : 'Windows 未接收部分键鼠操作';
   $('inputNoticeHelp').textContent = higher
-    ? '可先显示桌面。要操控此窗口，请在被控电脑打开 AirPane → 设置 → 安全 → 以管理员身份重启。'
+    ? '可先显示桌面。要远程操作任务管理器，请断开连接，在被控电脑的「设置 → 安全」开启「允许控制管理员窗口」。'
     : '请尝试显示桌面，或在被控电脑按 Alt + Tab 切回普通窗口。';
 }
 

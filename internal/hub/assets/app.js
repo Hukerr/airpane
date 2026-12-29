@@ -28,6 +28,8 @@ const app = {
   editBusy: false,
   currentVersion: '',
   updateActive: false,
+  loginPending: false,
+  adminPending: false,
   updatePollFails: 0,
   lastSidebarSig: '',
   lastMonitorsSig: '',
@@ -1273,6 +1275,73 @@ function offerSetup() {
   if (!openNameDialog(true)) return checkNetwork();
 }
 
+function renderLoginControls(h) {
+  const installed = !!h.elevated_task;
+  const active = installed && !!h.admin_login_ready;
+  const current = !!h.running_as_admin;
+  const busy = app.adminPending || app.loginPending || app.updateActive;
+  const connected = !!h.sessions?.length;
+  const toggle = $('swAutostart');
+  toggle.checked = app.loginPending === 'regular' ? toggle.checked : !!h.autostart;
+  $('btnLocalAdmin').classList.toggle('hidden', installed || !h.allow_control || current || !h.ffmpeg_path);
+  toggle.disabled = !!busy || installed;
+  $('loginStartupDesc').textContent = installed
+    ? '管理员窗口控制已接管登录启动。关闭后可在此设置普通自启。'
+    : '以普通用户权限启动，在托盘等待连接。';
+  $('btnLoginSecurity').textContent = installed ? '管理登录权限' : '需要远程操作任务管理器？';
+  const status = $('adminLoginState');
+  status.classList.toggle('on', active && current && !!h.allow_control);
+  status.textContent = installed
+    ? !active ? '任务已停用' : !current ? '下次登录生效' : !h.allow_control ? '键鼠已关闭' : '已开启'
+    : '未开启';
+  const action = $('btnAdminLogin');
+  action.disabled = !!busy || connected || (!installed && !h.allow_control);
+  action.textContent = app.loginPending === 'admin' ? '等待确认…'
+    : installed ? '关闭并重启' : '开启并重启';
+  $('adminLoginDesc').textContent = app.loginPending === 'admin'
+    ? '请在这台电脑上完成 Windows 和 AirPane 的确认。'
+    : connected ? '切换权限前，请先断开下方的连入设备。'
+    : installed && !active ? 'Windows 已停用登录任务。请先关闭此选项，再重新开启。'
+    : !h.allow_control ? '请先允许远端操控键鼠。'
+    : !installed ? '在本机授权一次，以后登录就能远程操作任务管理器。所有获准操控本机的设备都将获得此权限。'
+    : !current ? '当前以普通权限运行。下次登录 Windows 生效，也可在下方临时重启。'
+    : '登录 Windows 后自动生效。安全桌面上的确认仍需在本机完成。关闭会移除登录自启。';
+  $('adminOnceRow').classList.toggle('hidden', installed && current);
+  $('btnAdminRestart').classList.toggle('hidden', current);
+  $('btnAdminRestart').disabled = !h.allow_control || !!busy;
+  $('adminStatus').textContent = current
+    ? '当前以管理员身份运行。彻底退出后普通启动即可恢复。'
+    : !h.allow_control ? '请先允许远端操控键鼠。'
+    : '重启 AirPane 会中断远控和文件传输，不更改登录设置。';
+}
+
+async function changeLogin(admin, enable) {
+  const h = app.hostSnap;
+  if (!h || app.adminPending || app.loginPending || app.updateActive) return;
+  if (admin ? (enable === !!h.elevated_task || h.sessions?.length || (enable && !h.allow_control)) : h.elevated_task) {
+    renderLoginControls(h);
+    return;
+  }
+  app.loginPending = admin ? 'admin' : 'regular';
+  renderLoginControls(h);
+  try {
+    const result = await apiPost('/api/hub/host/' + (admin ? 'elevated-task' : 'autostart'),
+      admin ? { enable, confirm: true } : { enable });
+    if (!result.ok) throw new Error(result.error || '登录设置未生效');
+    if (admin) {
+      showToast('正在切换权限并重启 AirPane…');
+      return; // Keep both controls locked until the old window closes.
+    }
+    app.hostSnap = result.host || { ...app.hostSnap, autostart: enable };
+    showToast(enable ? '已开启普通登录自启' : '已关闭普通登录自启');
+  } catch (err) {
+    showToast(err.message || '无法切换权限');
+    refreshState(true);
+  }
+  app.loginPending = false;
+  renderLoginControls(app.hostSnap);
+}
+
 function renderHostViews() {
   const h = app.hostSnap;
   if (!h) return;
@@ -1337,19 +1406,10 @@ function renderHostViews() {
   $('tpRecvDir').title = h.receive_dir || '';
 
   $('swAllowControl').checked = !!h.allow_control;
-  $('btnAdminRestart').classList.toggle('hidden', !!h.running_as_admin);
-  $('btnAdminRestart').disabled = !h.allow_control || !!app.adminPending || app.updateActive;
-  $('adminStatus').textContent = h.running_as_admin
-    ? 'AirPane 当前以管理员身份运行。Windows 安全确认仍需在本机完成。'
-    : !h.allow_control ? '请先允许远端操控键鼠。'
-      : '需在本机确认。重启 AirPane 会中断远控和文件传输，不会更改开机自启。';
+  renderLoginControls(h);
   $('swAllowPreview').checked = !!h.allow_preview;
   $('swAutoPrivacy').checked = !!h.auto_privacy_screen;
   $('swAudio').checked = !!h.audio_enabled;
-  if (!$('swElevatedTask').disabled) $('swElevatedTask').checked = !!(h.elevated_task || h.autostart);
-  $('loginStartupDesc').textContent = h.autostart && !h.elevated_task
-    ? '已从旧版迁移，登录后以普通用户权限在托盘运行'
-    : '通过计划任务以管理员权限在托盘常驻';
   if (!$('swStandby').disabled) $('swStandby').checked = !!h.standby;
   $('swPreventSleep').checked = !!h.prevent_sleep;
 
@@ -1548,6 +1608,7 @@ async function checkForUpdates(silent = false) {
 }
 
 async function startAutoUpdate() {
+  if (app.loginPending || app.adminPending || app.updateActive) return;
   if (!window.confirm('更新后 AirPane 将自动重启，当前远控和文件传输会中断。更新时将清理可识别的旧版程序，保留设置和配对记录。现在更新吗？')) return;
   const res = await apiPost('/api/hub/update/apply', { force: false });
   if (!res.ok) {
@@ -2120,9 +2181,9 @@ function bindEvents() {
 
   $('btnAdminRestart').addEventListener('click', async () => {
     const h = app.hostSnap;
-    if (!h?.allow_control || h.running_as_admin || app.adminPending || app.updateActive) return;
+    if (!h?.allow_control || h.running_as_admin || app.adminPending || app.loginPending || app.updateActive) return;
     app.adminPending = true;
-    $('btnAdminRestart').disabled = true;
+    renderLoginControls(h);
     try {
       const result = await apiPost('/api/hub/host/restart-admin', { confirm: true });
       if (!result.ok) throw new Error(result.error || '无法请求管理员权限');
@@ -2131,7 +2192,7 @@ function bindEvents() {
       showToast(err.message || '无法请求管理员权限');
     } finally {
       app.adminPending = false;
-      $('btnAdminRestart').disabled = !app.hostSnap?.allow_control || app.updateActive;
+      renderLoginControls(app.hostSnap);
     }
   });
 
@@ -2154,28 +2215,15 @@ function bindEvents() {
       refreshState(true);
     }
   });
-  $('swElevatedTask').addEventListener('change', async (e) => {
-    const toggle = e.target;
-    const enable = toggle.checked;
-    const h = app.hostSnap || {};
-    toggle.disabled = true;
-    try {
-      const actions = [];
-      if (enable || h.elevated_task) actions.push('elevated-task');
-      if (!enable && h.autostart) actions.push('autostart');
-      for (const action of actions) {
-        const r = await apiPost('/api/hub/host/' + action, { enable });
-        if (!r.ok) throw new Error(r.error || '无法设置登录启动');
-      }
-      showToast(enable ? '已启用登录后自动启动' : '已关闭登录后自动启动');
-    } catch (err) {
-      toggle.checked = !enable;
-      showToast('设置失败：' + err.message);
-    } finally {
-      toggle.disabled = false;
-      refreshState(true);
-    }
-  });
+  for (const id of ['btnLoginSecurity', 'btnLocalAdmin']) {
+    $(id).addEventListener('click', () => {
+      switchView('settings', 'security');
+      $('adminLoginRow').scrollIntoView?.({ block: 'center' });
+      $('btnAdminLogin').focus();
+    });
+  }
+  $('swAutostart').addEventListener('change', (e) => changeLogin(false, e.target.checked));
+  $('btnAdminLogin').addEventListener('click', () => changeLogin(true, !app.hostSnap?.elevated_task));
 
   // Settings
   document.querySelectorAll('#themeSeg .seg-btn').forEach((b) => b.addEventListener('click', () => applyTheme(b.dataset.theme)));

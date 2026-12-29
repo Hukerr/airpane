@@ -9,11 +9,8 @@ import (
 	"github.com/go-ole/go-ole/oleutil"
 )
 
-// Schedule.Service always targets this PC. Never execute or import task XML.
-func withAppTask(name string, visit func(*ole.IDispatch, string) error) error {
-	if name != scheduledTaskName && name != "SaveMMHostResident" {
-		return errors.New("未知常驻任务")
-	}
+// Only access Task Scheduler on this computer.
+func withTaskRoot(visit func(*ole.IDispatch) error) error {
 	return withNetworkCOM(func() error {
 		service, err := createDispatch("Schedule.Service")
 		if err != nil {
@@ -30,7 +27,16 @@ func withAppTask(name string, visit func(*ole.IDispatch, string) error) error {
 			return err
 		}
 		defer root.Clear()
-		task, err := oleutil.CallMethod(root.ToIDispatch(), "GetTask", name)
+		return visit(root.ToIDispatch())
+	})
+}
+
+func withAppTask(name string, visit func(*ole.IDispatch, string) error) error {
+	if name != scheduledTaskName && name != "SaveMMHostResident" {
+		return errors.New("未知常驻任务")
+	}
+	return withTaskRoot(func(root *ole.IDispatch) error {
+		task, err := oleutil.CallMethod(root, "GetTask", name)
 		if err != nil {
 			return err
 		}
@@ -40,7 +46,7 @@ func withAppTask(name string, visit func(*ole.IDispatch, string) error) error {
 			return err
 		}
 		defer doc.Clear()
-		return visit(root.ToIDispatch(), doc.ToString())
+		return visit(root, doc.ToString())
 	})
 }
 
