@@ -1,0 +1,10 @@
+{
+  "format": "quietshift/auto/1",
+  "id": "app.hukerr.airpane",
+  "kind": "tauri",
+  "mode": "standard",
+  "target": "win32-x64",
+  "repository": "Hukerr/airpane",
+  "url": "https://raw.githubusercontent.com/Hukerr/airpane/quietshift-updates/latest.qsu",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAwXF1JAZJ5i/XHH3vG8c2dE/cT02JeJuoyCM2Whc5zNc=\n-----END PUBLIC KEY-----\n"
+}

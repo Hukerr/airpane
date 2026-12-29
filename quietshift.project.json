@@ -1,0 +1,10 @@
+{
+  "format": "quietshift/project/1",
+  "id": "app.hukerr.airpane",
+  "mode": "standard",
+  "kind": "tauri",
+  "entry": "AirPane.exe",
+  "files": [
+    "AirPane.exe"
+  ]
+}
