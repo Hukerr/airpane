@@ -64,6 +64,35 @@ func TestControlLoginCached(t *testing.T) {
 	}
 }
 
+func TestControlLoginChoice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host.json")
+	store := LoadConfigStore(path)
+	before := store.Get()
+	if before.ControlPrompted {
+		t.Fatal("new host marked as prompted")
+	}
+	if err := store.RememberControlChoice("wrong"); err == nil || store.Get() != before {
+		t.Fatal("malformed token changed host settings")
+	}
+	if err := store.RememberControlChoice(""); err != nil {
+		t.Fatal(err)
+	}
+	before.ControlPrompted = true
+	if LoadConfigStore(path).Get() != before {
+		t.Fatal("dismissal changed host permissions or PIN")
+	}
+	before.SharedNetwork = strings.Repeat("a", 64)
+	if err := store.RememberControlChoice(before.SharedNetwork); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RememberControlChoice(""); err != nil {
+		t.Fatal(err)
+	}
+	if LoadConfigStore(path).Get() != before {
+		t.Fatal("saved network lost, or an unrelated setting changed")
+	}
+}
+
 func TestControlLoginPairingSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "host.json")

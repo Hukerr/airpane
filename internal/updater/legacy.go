@@ -26,6 +26,7 @@ var (
 type oldApp struct {
 	path, label string
 	info        os.FileInfo
+	unified     bool
 }
 
 func localFile(path string) bool {
@@ -114,7 +115,7 @@ func inspectOld(path, current string, self os.FileInfo) (oldApp, bool) {
 	}
 	product, version := winapi.AppVersion(path)
 	label := oldLabel(bi.Path, bi.Main.Path, product, version, current)
-	return oldApp{path, label, fi}, label != ""
+	return oldApp{path: path, label: label, info: fi, unified: bi.Path == "airpane/cmd/airpane"}, label != ""
 }
 
 func (a oldApp) unchanged() bool {

@@ -28,6 +28,7 @@ type Config struct {
 	SharedNetwork     string `json:"shared_network,omitempty"`
 	DeviceName        string `json:"device_name,omitempty"`
 	NamePrompted      bool   `json:"name_prompted,omitempty"`
+	ControlPrompted   bool   `json:"control_prompted,omitempty"`
 }
 
 type rawConfigJSON struct {
@@ -44,6 +45,7 @@ type rawConfigJSON struct {
 	SharedNetwork     string `json:"shared_network,omitempty"`
 	DeviceName        string `json:"device_name,omitempty"`
 	NamePrompted      bool   `json:"name_prompted,omitempty"`
+	ControlPrompted   bool   `json:"control_prompted,omitempty"`
 }
 
 type ConfigStore struct {
@@ -60,14 +62,19 @@ func defaultConfigPath() string {
 	return filepath.Join(dir, "AirPane", "host.json")
 }
 
-// Read the standard host grant for the local installer without creating
-// a PIN, rewriting the configuration, or trusting custom command arguments.
+// The helper needs the configured ports even before the first network grant.
+// Never take ports, paths, or an interface name from the dashboard.
 func SavedLANGrant() (string, winapi.LANPorts) {
 	var cfg rawConfigJSON
-	var p winapi.LANPorts
-	b, err := os.ReadFile(defaultConfigPath())
-	if err != nil || json.Unmarshal(b, &cfg) != nil || cfg.SharedNetwork == "" {
-		return "", p
+	err := winapi.AsOrdinary(func() error {
+		b, err := os.ReadFile(defaultConfigPath())
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(b, &cfg)
+	})
+	if err != nil || (cfg.AllowControl != nil && !*cfg.AllowControl) {
+		return "", winapi.LANPorts{}
 	}
 	return cfg.SharedNetwork, winapi.LANPorts{TCP: cfg.Port, Discovery: cfg.DiscoverPort, Media: protocol.DefaultWebRTCUDPPort}
 }
@@ -112,6 +119,7 @@ func LoadConfigStore(customPath string) *ConfigStore {
 			cfg.SharedNetwork = loaded.SharedNetwork
 			cfg.DeviceName, _ = normalizeDeviceName(loaded.DeviceName)
 			cfg.NamePrompted = loaded.NamePrompted || cfg.DeviceName != ""
+			cfg.ControlPrompted = loaded.ControlPrompted
 			if loaded.Port > 0 {
 				cfg.Port = loaded.Port
 			}
@@ -163,6 +171,20 @@ func (s *ConfigStore) Update(fn func(*Config)) error {
 	}
 	s.cfg = next
 	return nil
+}
+
+// An empty token records a decision only. A nonempty token is supplied
+// solely by the local owner after a successful managed network setup.
+func (s *ConfigStore) RememberControlChoice(token string) error {
+	if token != "" && !winapi.ValidControlNetwork(token) {
+		return winapi.ErrNetworkChanged
+	}
+	return s.Update(func(c *Config) {
+		c.ControlPrompted = true
+		if token != "" {
+			c.SharedNetwork = token
+		}
+	})
 }
 
 func (s *ConfigStore) Save() error {

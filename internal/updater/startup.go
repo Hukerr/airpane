@@ -30,6 +30,22 @@ func runTarget(value string) string {
 	return filepath.Clean(args[0])
 }
 
+// Only accept a regular, older unified AirPane launch. Read the binary
+// metadata with the ordinary user's access. Never execute registry data.
+func IsOlderAirPaneLogin(value string) bool {
+	path := runTarget(value)
+	if path == "" {
+		return false
+	}
+	var match bool
+	err := winapi.AsOrdinary(func() error {
+		app, ok := inspectOld(path, protocol.Version, nil)
+		match = ok && app.unified
+		return nil
+	})
+	return err == nil && match
+}
+
 func oldRunEntries(p *upgradePlan) []startupEntry {
 	key, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
 	if err != nil {

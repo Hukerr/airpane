@@ -17,9 +17,9 @@ const (
 	runRegValue = "AirPaneHost"
 )
 
-// ReplaceOrdinaryLogin removes only the current executable's --tray
-// entry after registration. Restore it if the handoff cannot be launched.
-func ReplaceOrdinaryLogin(start func() error) error {
+// A confirmed installation replaces the current or a verified older AirPane
+// tray entry. Leave unknown commands and custom startup arguments alone.
+func ReplaceOrdinaryLogin(older func(string) bool, start func() error) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -39,8 +39,11 @@ func ReplaceOrdinaryLogin(start func() error) error {
 	if err != nil {
 		return err
 	}
-	if kind != registry.SZ || !matchesRunEntry(exe, value) {
-		return errors.New("已有其他版本的普通自启项，请先在原程序中关闭普通自启")
+	if kind != registry.SZ || (!matchesRunEntry(exe, value) && !older(value)) {
+		return errors.New("无法确认普通登录启动项的来源，已保留原设置")
+	}
+	if check, typ, err := k.GetStringValue(runRegValue); err != nil || typ != kind || value != check {
+		return errors.New("登录启动项有变化，请重新确认")
 	}
 	if err := k.DeleteValue(runRegValue); err != nil {
 		return err

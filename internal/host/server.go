@@ -43,6 +43,7 @@ type DashboardSnapshot struct {
 	DeviceName        string                     `json:"device_name"`
 	SystemName        string                     `json:"system_name"`
 	NamePrompted      bool                       `json:"name_prompted"`
+	ControlPrompted   bool                       `json:"control_prompted"`
 	LANIP             string                     `json:"lan_ip"`
 	LANIPs            []string                   `json:"lan_ips,omitempty"`
 	Endpoints         []protocol.NetworkEndpoint `json:"endpoints,omitempty"`
@@ -977,6 +978,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		DeviceName:        cfg.DeviceName,
 		SystemName:        systemName(),
 		NamePrompted:      cfg.NamePrompted,
+		ControlPrompted:   cfg.ControlPrompted,
 		LANIP:             ip,
 		LANIPs:            ips,
 		Endpoints:         endpoints,

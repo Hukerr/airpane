@@ -269,6 +269,142 @@ function networkFixture(category = 'public', ready = false) {
   return Object.assign(fixture, { profile, access, writes, checks, dialog });
 }
 
+// Simulate a supported Windows account. Keep the controller offline.
+function controlFixture(ready = false) {
+  const f = networkFixture('private', ready);
+  Object.assign(f.model.hostSnap, { allow_control: true, control_prompted: false, ffmpeg_path: 'fixture' });
+  const post = f.context.apiPost;
+  f.requests = [];
+  f.context.apiPost = async (path, body) => {
+    if (path.endsWith('/network')) return { ...await post(path, body), control_available: true };
+    f.requests.push([path, structuredClone(body)]);
+    if (path.endsWith('/elevated-task')) return f.onControl ? f.onControl() : { ok: true };
+    if (path.endsWith('/dismiss-control')) return { ok: true };
+    return post(path, body);
+  };
+  return f;
+}
+
+test('first LAN approval can cover the selected network and admin windows in one local request', async () => {
+  const { model, context, requests, access, element, dialog } = controlFixture();
+  access.networks.push({ name: '工作网络', adapter: 'Wi-Fi', token: 'b'.repeat(64), category: 'private' });
+  await context.offerSetup();
+  assert.equal(dialog.open, true);
+  assert.equal(model.view, 'device');
+  assert.equal(element('networkControlInfo').classList.contains('hidden'), false);
+  assert.match(element('networkPairing').textContent, /PIN/);
+  assert.equal(element('btnNetworkAllow').textContent, '普通连接');
+  assert.equal(requests.length, 0);
+  element('networkChoice').value = access.networks[1].token;
+  element('networkChoice').change();
+  const action = element('btnNetworkFull');
+  const first = action.click();
+  assert.ok(action.disabled && element('btnNetworkAllow').disabled && element('networkChoice').disabled);
+  await element('btnNetworkAllow').click();
+  await element('btnNetworkLater').click();
+  await action.click();
+  await first;
+  assert.deepEqual(requests, [['/api/hub/host/elevated-task',
+    { enable: true, confirm: true, network_token: access.networks[1].token }]]);
+  assert.match(element('networkResult').textContent, /重启/);
+  assert.ok(action.disabled);
+});
+
+test('a controller can skip, or explicitly allow only regular inbound connections without installing anything', async () => {
+  const { context, profile, requests, element, model } = controlFixture();
+  await context.offerSetup();
+  await element('btnNetworkLater').click();
+  assert.equal(requests.length, 0);
+  assert.equal(profile.ready, false);
+  await element('localState').click();
+  await element('btnNetworkAllow').click();
+  assert.deepEqual(requests, [['/api/hub/host/firewall', { confirm: true, token: profile.token, ordinary: true }]]);
+  assert.equal(model.hostSnap.control_prompted, true);
+  assert.equal(profile.ready, true);
+  assert.equal(element('networkDialog').open, false);
+});
+
+test('already shared users get one optional upgrade and can reopen it from the device page after a restart', async () => {
+  const f = controlFixture(true);
+  await f.context.offerSetup();
+  assert.equal(f.dialog.open, true);
+  assert.match(f.element('networkTitle').textContent, /任务管理器/);
+  assert.equal(f.element('btnNetworkLater').textContent, '保持普通连接');
+  await f.element('btnNetworkLater').click();
+  assert.deepEqual(f.requests, [['/api/hub/host/dismiss-control', {}]]);
+  assert.equal(f.profile.ready, true);
+  const next = controlFixture(true);
+  next.model.hostSnap.control_prompted = f.model.hostSnap.control_prompted;
+  await next.context.offerSetup();
+  assert.equal(next.dialog.open, false);
+  assert.equal(next.element('btnLocalAdmin').classList.contains('hidden'), false);
+  await next.element('btnLocalAdmin').click();
+  assert.equal(next.model.view, 'device');
+  assert.equal(next.dialog.open, true);
+  assert.equal(next.requests.length, 0);
+  await next.element('btnNetworkFull').click();
+  assert.deepEqual(next.requests, [['/api/hub/host/elevated-task',
+    { enable: true, confirm: true, network_token: next.profile.token }]]);
+});
+
+test('denying full control neither opens the firewall nor silently retries after refresh', async () => {
+  const f = controlFixture();
+  f.onControl = async () => ({ ok: false, error: '已取消管理员授权' });
+  await f.context.checkNetwork();
+  await f.element('btnNetworkFull').click();
+  await f.context.checkNetwork();
+  assert.match(f.element('networkResult').textContent, /取消/);
+  assert.ok(!f.element('btnNetworkAllow').disabled && !f.model.loginPending);
+  assert.equal(f.profile.ready, false);
+  assert.equal(f.model.hostSnap.control_prompted, false);
+  assert.equal(f.requests.length, 1);
+  await f.element('btnNetworkAllow').click();
+  assert.equal(f.requests[1][0], '/api/hub/host/firewall');
+  assert.equal(f.requests.length, 2);
+});
+
+test('changing LAN during full-control consent requires another explicit decision about the new network', async () => {
+  const f = controlFixture();
+  const original = f.profile.token;
+  f.onControl = async () => {
+    Object.assign(f.profile, { name: '新网络', token: 'c'.repeat(64) });
+    return { ok: false, changed: true, error: '请重新确认网络名称' };
+  };
+  await f.context.offerSetup();
+  await f.element('btnNetworkFull').click();
+  assert.equal(f.requests[0][1].network_token, original);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.element('networkName').textContent, '新网络');
+  assert.match(f.element('networkResult').textContent, /重新确认/);
+  assert.equal(f.dialog.open, true);
+  assert.equal(f.profile.ready, false);
+});
+
+test('do not offer or activate persistent control during a live session, a restricted mode or an update', async () => {
+  for (const change of [
+    m => { m.hostSnap.sessions = [{ id: 'viewer' }]; },
+    m => { m.outgoing = [{}]; },
+    m => { m.updateActive = true; },
+    m => { m.hostSnap.running_as_admin = true; },
+    m => { m.hostSnap.allow_control = false; },
+    m => { m.hostSnap.elevated_task = true; },
+  ]) {
+    const f = controlFixture(true);
+    change(f.model);
+    await f.context.offerSetup();
+    assert.equal(f.dialog.open, false);
+    await f.element('localState').click();
+    assert.ok(f.element('btnNetworkFull').classList.contains('hidden'));
+    await f.element('btnNetworkFull').click();
+    assert.equal(f.requests.length, 0);
+    const race = controlFixture(true);
+    await race.context.checkNetwork();
+    change(race.model);
+    await race.element('btnNetworkFull').click();
+    assert.equal(race.requests.length, 0);
+  }
+});
+
 test('LAN consent is optional and remains dismissed until requested or the network changes', async () => {
   const { context, element, dialog, writes, profile } = networkFixture();
   await context.checkNetwork();
@@ -1115,6 +1251,8 @@ test('elevated foreground warns without closing video and offers a manual deskto
   assert.equal(notice.classList.contains('hidden'), false);
   assert.match(element('inputNoticeTitle').textContent, /权限高于/);
   assert.match(element('inputNoticeHelp').textContent, /被控电脑.*管理员/);
+  assert.match(element('inputNoticeHelp').textContent, /首页.*允许完整控制/);
+  assert.doesNotMatch(element('inputNoticeHelp').textContent, /设置 → 安全/);
   receive({ t: 'input_status', txt: 'higher' });
   assert.deepEqual(sent, [{ t: 'release_all_keys' }]);
   element('btnShowDesktop').click();

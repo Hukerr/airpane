@@ -49,7 +49,7 @@ func (s *Server) NetworkAccess() (winapi.LANAccess, error) {
 	return access, err
 }
 
-func (s *Server) AllowNetwork(token string) error {
+func (s *Server) AllowNetwork(token string, ordinaryChoice bool) error {
 	ports := s.LANPorts()
 	if err := ports.Request(token); err != nil {
 		return err
@@ -57,7 +57,12 @@ func (s *Server) AllowNetwork(token string) error {
 	if p, err := s.resolveLAN(token); err != nil || p.Token != token || ports != s.LANPorts() {
 		return winapi.ErrNetworkChanged
 	}
-	if err := s.cfgStore.Update(func(c *Config) { c.SharedNetwork = token }); err != nil {
+	if err := s.cfgStore.Update(func(c *Config) {
+		c.SharedNetwork = token
+		if ordinaryChoice {
+			c.ControlPrompted = true
+		}
+	}); err != nil {
 		return errors.New("防火墙已配置，但未能保存共享权限，请重试")
 	}
 	s.cacheMu.Lock()

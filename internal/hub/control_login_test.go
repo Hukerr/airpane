@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"airpane/internal/winapi"
 )
 
 func TestControlLoginIPC(t *testing.T) {
@@ -18,6 +20,7 @@ func TestControlLoginIPC(t *testing.T) {
 	d.registerAPI(mux)
 	handler := d.wrapIPC(mux)
 	const approved = `{"enable":true,"confirm":true}`
+	selected := strings.Repeat("e", 64)
 	for _, v := range []struct {
 		method, token, body string
 		status              int
@@ -27,6 +30,10 @@ func TestControlLoginIPC(t *testing.T) {
 		{"POST", "test-only", `{"enable":true}`, 400},
 		{"POST", "test-only", `{"enable":false,"confirm":false}`, 400},
 		{"POST", "test-only", `{"confirm":true}`, 400},
+		{"POST", "test-only", `{"enable":true,"confirm":true,"network_token":""}`, 400},
+		{"POST", "test-only", `{"enable":false,"confirm":true,"network_token":"` + selected + `"}`, 400},
+		{"POST", "test-only", `{"enable":true,"confirm":true,"network_token":"` + selected[:60] + ` --x"}`, 400},
+		{"POST", "test-only", `{"enable":true,"confirm":true,"network_token":"` + selected + `"}`, 200},
 		{"POST", "test-only", approved, 200},
 		{"POST", "test-only", `{"enable":false,"confirm":true}`, 200},
 	} {
@@ -36,6 +43,43 @@ func TestControlLoginIPC(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != v.status || (rec.Code == 200 && (!strings.Contains(rec.Body.String(), "默认方式") || !strings.Contains(rec.Body.String(), `"ok":false`))) {
 			t.Fatalf("%+v got %d %s", v, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestControlLoginNetworkApproval(t *testing.T) {
+	token := strings.Repeat("a", 64)
+	other := strings.Repeat("b", 64)
+	cancelled := errors.New("cancelled")
+	for _, tc := range []struct {
+		enable         bool
+		token, live    string
+		lookups, calls int
+		want           error
+	}{
+		{true, token, token, 1, 1, cancelled},
+		{true, token, other, 1, 0, winapi.ErrNetworkChanged},
+		{false, token, token, 0, 0, winapi.ErrNetworkChanged},
+		{true, token[:60] + " --x", token, 0, 0, winapi.ErrNetworkChanged},
+		{true, "", "", 0, 1, cancelled},
+		{false, "", "", 0, 1, cancelled},
+	} {
+		lookups, calls := 0, 0
+		err := requestControlSetup(tc.enable, tc.token, func(id string) (winapi.LANProfile, error) {
+			lookups++
+			if id != tc.token {
+				t.Fatal("wrong adapter")
+			}
+			return winapi.LANProfile{Token: tc.live}, nil
+		}, func(on bool, id string) error {
+			calls++
+			if on != tc.enable || id != tc.token {
+				t.Fatal("approval changed")
+			}
+			return cancelled
+		})
+		if lookups != tc.lookups || calls != tc.calls || !errors.Is(err, tc.want) {
+			t.Fatalf("case %+v: lookups=%d requests=%d error=%v", tc, lookups, calls, err)
 		}
 	}
 }

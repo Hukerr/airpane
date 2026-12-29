@@ -18,14 +18,28 @@ import (
 	"airpane/internal/winapi"
 )
 
+// A managed restart will rebind the saved ports. Never authorize a guessed
+// port on machines using temporary listeners or custom launch options.
+func (d *daemonController) controlSetupAvailable() bool {
+	if d.customConfig || !winapi.SupportsControlLogin() {
+		return false
+	}
+	c := d.srv.ConfigStore().Get()
+	return c.AllowControl && d.srv.LANPorts() == (winapi.LANPorts{
+		TCP: c.Port, Discovery: c.DiscoverPort, Media: protocol.DefaultWebRTCUDPPort,
+	})
+}
+
 // The authenticated dashboard can request a choice, never supply a path,
 // account, command, or task. A second, native local confirmation is required.
 func (d *daemonController) configureLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Enable  *bool `json:"enable"`
-		Confirm bool  `json:"confirm"`
+		Enable  *bool   `json:"enable"`
+		Confirm bool    `json:"confirm"`
+		Network *string `json:"network_token"`
 	}
-	if r.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&req) != nil || req.Enable == nil || !req.Confirm {
+	if r.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&req) != nil || req.Enable == nil || !req.Confirm ||
+		(req.Network != nil && (!*req.Enable || !winapi.ValidControlNetwork(*req.Network))) {
 		http.Error(w, "请在本机确认要切换的选项", http.StatusBadRequest)
 		return
 	}
@@ -35,6 +49,11 @@ func (d *daemonController) configureLogin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer d.adminMu.Unlock()
+	if !d.networkMu.TryLock() {
+		fail("正在配置本机网络，请稍后重试")
+		return
+	}
+	defer d.networkMu.Unlock()
 	if d.customConfig {
 		fail("使用指定端口或配置文件时无法切换，请按默认方式打开 AirPane")
 		return
@@ -43,6 +62,18 @@ func (d *daemonController) configureLogin(w http.ResponseWriter, r *http.Request
 	if enable && !d.srv.ConfigStore().Get().AllowControl {
 		fail("请先允许远端操控键鼠")
 		return
+	}
+	var network string
+	if req.Network != nil {
+		if !d.controlSetupAvailable() {
+			fail("当前账户或监听端口不支持完整控制，请选择普通连接")
+			return
+		}
+		if len(d.listOutgoing()) != 0 {
+			fail("请先结束正在进行的远程连接")
+			return
+		}
+		network = *req.Network
 	}
 	progress, _ := d.upd.Status()
 	switch progress.Stage {
@@ -55,21 +86,46 @@ func (d *daemonController) configureLogin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// On success, keep new sessions out until the old listeners close.
-	if err := winapi.RequestControlLogin(enable); err != nil {
+	err := requestControlSetup(enable, network, winapi.ApprovedLAN, winapi.RequestControlLogin)
+	if err != nil {
 		d.srv.EndLoginChange()
 		d.srv.InvalidateTaskCache()
-		fail(err.Error())
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "changed": errors.Is(err, winapi.ErrNetworkChanged)})
 		return
+	}
+	// Only the owner writes the local configuration. The replacement waits
+	// for our exit and cannot accept a connection before loading this grant.
+	if err := d.srv.ConfigStore().RememberControlChoice(network); err != nil && network != "" {
+		winapi.AdminRestartNotice("完整控制已启用，但当前网络未保存。重启后请重新检查网络。")
 	}
 	writeJSON(w, map[string]any{"ok": true})
 	d.triggerQuit()
 }
 
+// Ignore stale UI choices before asking Windows for consent. The elevated
+// process re-resolves this same ID for its prompt and firewall transaction.
+func requestControlSetup(enable bool, token string, lookup func(string) (winapi.LANProfile, error), request func(bool, string) error) error {
+	if token != "" {
+		if !enable || !winapi.ValidControlNetwork(token) {
+			return winapi.ErrNetworkChanged
+		}
+		live, err := lookup(token)
+		if err != nil {
+			return err
+		}
+		if live.Token != token {
+			return winapi.ErrNetworkChanged
+		}
+	}
+	return request(enable, token)
+}
+
 // The brief installer exits before the regular single-instance tray takes
 // over. There is no background helper, polling loop or additional socket.
-func ConfigureControlLogin(mode string, owner int) (bool, error) {
-	if (mode != "on" && mode != "off") || !winapi.IsCurrentProcessElevated() || !updater.SameAppProcess(owner) {
-		return false, errors.New("请用当前已登录的 Windows 管理员账户，在本机 AirPane 设置中确认")
+func ConfigureControlLogin(mode string, owner int, network string) (bool, error) {
+	if (mode != "on" && mode != "off") || (network != "" && (mode != "on" || !winapi.ValidControlNetwork(network))) ||
+		!winapi.IsCurrentProcessElevated() || !updater.SameAppProcess(owner) {
+		return false, errors.New("请用当前已登录的 Windows 管理员账户，在这台电脑上确认")
 	}
 	guard, first, err := winapi.AcquireSingleInstance("Local\\AirPaneAdminConfirmation")
 	if err != nil || !first {
@@ -85,11 +141,25 @@ func ConfigureControlLogin(mode string, owner int) (bool, error) {
 			return false, errors.New("当前已有登录任务，请先关闭已有的管理员窗口控制")
 		}
 	}
-	if !winapi.ApproveControlLogin(enable) {
+	var selected winapi.LANProfile
+	if network != "" {
+		selected, err = winapi.ApprovedLAN(network)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !winapi.ApproveControlLogin(enable, selected) {
 		return false, nil
 	}
 	if !updater.SameAppProcess(owner) {
-		return false, errors.New("原来的 AirPane 已退出，请重新打开设置")
+		return false, errors.New("原来的 AirPane 已退出，请重新打开 AirPane")
+	}
+	// Wi-Fi can also change while the native confirmation is visible.
+	// Recheck before installing files or creating a login task.
+	if network != "" {
+		if _, err := winapi.ApprovedLAN(network); err != nil {
+			return false, err
+		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -118,12 +188,17 @@ func ConfigureControlLogin(mode string, owner int) (bool, error) {
 		return nil
 	}
 	activate := func() error {
-		// Carry over only the current executable's previously approved LAN.
+		// Explicit setup authorizes exactly the selected adapter. A legacy
+		// settings-only request may only carry an existing complete grant.
 		token, ports := host.SavedLANGrant()
-		if err := ports.CopyApprovedAccess(token); err != nil {
+		if network != "" {
+			if err := ports.AllowManagedNetwork(network); err != nil {
+				return err
+			}
+		} else if err := ports.CopyApprovedAccess(token); err != nil {
 			return err
 		}
-		return winapi.ReplaceOrdinaryLogin(start)
+		return winapi.ReplaceOrdinaryLogin(updater.IsOlderAirPaneLogin, start)
 	}
 	err = switchLogin(enable, winapi.RegisterHostLogin, winapi.RemoveHostLogin, activate, start)
 	return err == nil, err

@@ -242,6 +242,12 @@ input:disabled + .slider { opacity: .45; }
 .network-name select { color: var(--text-ink); background: var(--bg-solid); border: 1px solid var(--line-border-strong); font: inherit; padding: 5px; border-radius: 7px; width: 100%; min-width: 0; }
 .network-dialog p { line-height: 1.7; overflow-wrap: anywhere; }
 #networkGuide { font-weight: 600; margin-bottom: 9px; }
+#networkControlInfo { margin-top: 13px; background: var(--bg-sub-tile); border: 1px solid var(--line-border); border-radius: 12px; padding: 12px 14px; }
+#networkControlInfo strong { display: block; font-size: 14px; font-weight: 600; }
+#networkControlInfo p { margin-top: 4px; font-size: 13px; color: var(--text-muted); }
+#networkDialog .modal-actions { flex-wrap: wrap; }
+#networkDialog .modal-actions .btn:first-child { margin-right: auto; }
+#networkDialog .modal-actions .btn { padding-inline: 12px; }
 #networkPairing, #networkResult { margin-top: 9px; font-size: 12px; color: var(--text-muted); }
 #networkResult { color: var(--accent-main); }
 #networkResult.err { color: var(--status-danger); }

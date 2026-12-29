@@ -1283,7 +1283,6 @@ function renderLoginControls(h) {
   const connected = !!h.sessions?.length;
   const toggle = $('swAutostart');
   toggle.checked = app.loginPending === 'regular' ? toggle.checked : !!h.autostart;
-  $('btnLocalAdmin').classList.toggle('hidden', installed || !h.allow_control || current || !h.ffmpeg_path);
   toggle.disabled = !!busy || installed;
   $('loginStartupDesc').textContent = installed
     ? '管理员窗口控制已接管登录启动。关闭后可在此设置普通自启。'
@@ -1706,7 +1705,19 @@ async function scanDevices(background) {
 
 // Only a click on the dialog's confirmation button can request elevation.
 // A network change invalidates the token, including while UAC is on screen.
-const network = { access: null, checking: null, failed: false, busy: false, prompted: new Set() };
+const network = { access: null, checking: null, failed: false, busy: false, prompted: new Set(),
+  controlAvailable: false, offerControl: false, manual: false };
+
+function canSetUpControl() {
+  const h = app.hostSnap;
+  return network.controlAvailable && h?.allow_control && !h.elevated_task && !h.running_as_admin &&
+    !h.sessions?.length && !app.outgoing.length && !app.updateActive && !app.encoderBusy &&
+    !app.pendingAction && !app.adminPending && !app.loginPending;
+}
+
+function offerFullControl() {
+  return canSetUpControl() && (network.manual || !app.hostSnap.control_prompted);
+}
 const networkKinds = { public: '公用', private: '专用', domain: '域网络' };
 
 function networkReady(profile) {
@@ -1722,6 +1733,7 @@ function renderNetworkStatus() {
   const connected = !!formatHostPort(h.lan_ip, h.port);
   const unavailable = network.failed || (connected && network.access && !profiles.length);
   const status = $('localState');
+  $('btnLocalAdmin').classList.toggle('hidden', !ready || !canSetUpControl() || !h.ffmpeg_path);
   status.textContent = h.sessions?.length ? '有设备连入' : unavailable ? '检查网络'
     : needsAccess ? '允许连接' : !connected ? '网络未连接'
     : h.discover_ok === false ? '发现受限' : '在线';
@@ -1753,31 +1765,40 @@ function renderNetworkChoice() {
   const switching = !ready && network.access.networks.some(networkReady);
   $('networkName').textContent = profile.name || profile.adapter;
   $('networkKind').textContent = profile.adapter + ' · ' + networkKinds[profile.category];
-  $('networkTitle').textContent = ready ? '已允许局域网连接' : '允许其他电脑连接这台电脑？';
+  const full = !switching && offerFullControl();
+  network.offerControl = full;
+  $('networkTitle').textContent = ready
+    ? full ? '也允许远程操作任务管理器？' : '已允许局域网连接'
+    : '允许其他电脑连接这台电脑？';
+  $('networkControlInfo').classList.toggle('hidden', !full);
   $('networkGuide').classList.toggle('hidden', ready || switching);
   $('networkExplanation').textContent = ready
-    ? '只允许所选网络同一子网内的设备连接。Windows 网络类型和其他应用的防火墙规则保持不变。'
+    ? full ? '普通连接已开启。保留此选项可继续操作普通窗口。' : '只允许所选网络同一子网内的设备连接。Windows 网络类型和其他应用的防火墙规则保持不变。'
     : (profile.category === 'public' ? '请确认这是你信任的网络。' : '') +
       '仅向本子网开放 AirPane。保留 Windows 当前网络类型，不改其他应用的防火墙规则。' +
       (switching ? '切换后，原网络上的共享和传输会中断。' : '');
   $('networkPairing').textContent = (app.hostSnap?.paired_only
     ? '新设备仍需一次性配对码。' : '新设备仍需输入本机 PIN。') +
-    (ready ? '' : '如果 Windows 弹出授权窗口，请点「是」。');
+    (full ? '选择完整控制后，请在本机完成授权。' : ready ? '' : '如果 Windows 弹出授权窗口，请点「是」。');
   $('btnNetworkAllow').classList.toggle('hidden', !!ready);
-  $('btnNetworkAllow').textContent = switching ? '切换并允许' : '允许连接';
-  $('btnNetworkLater').textContent = ready ? '完成' : switching ? '取消' : '暂不允许';
+  $('btnNetworkAllow').classList.toggle('btn-primary', !full);
+  $('btnNetworkFull').classList.toggle('hidden', !full);
+  $('btnNetworkAllow').textContent = switching ? '切换并允许' : full ? '普通连接' : '允许连接';
+  $('btnNetworkLater').textContent = ready ? full ? '保持普通连接' : '完成' : switching ? '取消' : '暂不允许';
   networkMessage();
 }
 
 async function checkNetwork(manual = false) {
-  if (network.busy || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return;
+  if (app.loginPending || app.adminPending || network.busy || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return;
   if (!network.checking) {
     network.checking = apiPost('/api/hub/host/network', {}).catch(() => null)
       .finally(() => { network.checking = null; });
   }
   const response = await network.checking;
-  if (network.busy || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return;
+  if (app.loginPending || app.adminPending || network.busy || $('networkDialog').open || $('nameDialog').open || dashboardHidden()) return;
   network.failed = !response?.ok || !Array.isArray(response.access?.networks);
+  network.manual = manual;
+  network.controlAvailable = !network.failed && response.control_available === true;
   if (network.failed) {
     network.access = null;
     renderNetworkStatus();
@@ -1793,8 +1814,9 @@ async function checkNetwork(manual = false) {
   }
   // A confirmed public network is as ready as any other approved network.
   const choice = profiles.find(networkReady) || profiles.find(p => p.category !== 'public') || profiles[0];
-  if (!manual && (profiles.some(networkReady) || network.prompted.has(choice.token) ||
-      app.view !== 'device' || app.cmOpen || app.hostSnap?.sessions?.length ||
+  if (!manual && ((networkReady(choice) && !offerFullControl()) || network.prompted.has(choice.token) ||
+      app.view !== 'device' || app.cmOpen || app.hostSnap?.sessions?.length || app.outgoing.length ||
+      app.pendingAction || app.updateActive || app.encoderBusy ||
       document.querySelector?.('.modal-backdrop:not(.hidden)') || $('inlinePinInput').value)) return;
 
   for (const p of profiles) network.prompted.add(p.token);
@@ -1809,27 +1831,62 @@ async function checkNetwork(manual = false) {
 }
 
 function closeNetworkDialog() {
-  if (network.busy) return;
+  if (network.busy || !$('networkDialog').open) return;
+  const remember = network.offerControl && networkReady(selectedNetwork()) && !app.hostSnap?.control_prompted;
   $('networkDialog').close();
   if (app.view === 'device' && getSelectedDevice()) focusPairingField();
+  // This decision only suppresses the upgrade offer. It never changes the LAN grant.
+  if (remember) {
+    app.hostSnap.control_prompted = true;
+    return apiPost('/api/hub/host/dismiss-control', {}).then(result => {
+      if (!result.ok) showToast('未能记住选择，下次可能再次提示');
+    }).catch(() => showToast('未能记住选择，下次可能再次提示'));
+  }
 }
 
-async function allowNetwork() {
+async function allowNetwork(full = false) {
   const selected = selectedNetwork();
-  if (network.busy || !$('networkDialog').open || !selected || networkReady(selected)) return;
+  if (network.busy || !$('networkDialog').open || !selected || app.loginPending || app.adminPending) return;
+  if (full) {
+    if (!network.offerControl) return;
+    if (!canSetUpControl()) {
+      networkMessage('请先结束远程连接或更新，再重试完整控制。', true);
+      return;
+    }
+  } else if (networkReady(selected)) return;
   network.busy = true;
-  const controls = [$('networkChoice'), $('btnNetworkLater'), $('btnNetworkAllow')];
+  const controls = [$('networkChoice'), $('btnNetworkLater'), $('btnNetworkAllow'), $('btnNetworkFull')];
   controls.forEach(el => { el.disabled = true; });
-  networkMessage('正在等待 Windows 确认…');
+  networkMessage(full ? '请在本机确认 Windows 和 AirPane 的授权提示。' : '正在等待 Windows 确认…');
   let result;
   try {
-    result = await apiPost('/api/hub/host/firewall', { confirm: true, token: selected.token });
+    if (full) {
+      app.loginPending = 'admin';
+      renderLoginControls(app.hostSnap);
+      result = await apiPost('/api/hub/host/elevated-task',
+        { enable: true, confirm: true, network_token: selected.token });
+      if (result.ok) {
+        networkMessage('已授权，正在重启 AirPane…');
+        return;
+      }
+    } else {
+      const request = { confirm: true, token: selected.token };
+      if (network.offerControl) request.ordinary = true;
+      result = await apiPost('/api/hub/host/firewall', request);
+      if (result.ok && request.ordinary) app.hostSnap.control_prompted = true;
+    }
   } catch (_) {
     networkMessage('暂时无法确认配置结果，请稍后重新检查。', true);
     return;
   } finally {
-    network.busy = false;
-    controls.forEach(el => { el.disabled = false; });
+    if (!full || !result?.ok) {
+      if (full) {
+        app.loginPending = false;
+        renderLoginControls(app.hostSnap);
+      }
+      network.busy = false;
+      controls.forEach(el => { el.disabled = false; });
+    }
   }
   if (!result.ok) {
     if (result.changed) {
@@ -1840,7 +1897,7 @@ async function allowNetwork() {
       return;
     }
     networkMessage(result.error || '配置未完成，请重试。', true);
-    $('btnNetworkAllow').textContent = '重试';
+    if (!full && !network.offerControl) $('btnNetworkAllow').textContent = '重试';
     return;
   }
   closeNetworkDialog();
@@ -2152,11 +2209,12 @@ function bindEvents() {
     saveHostConfig('PIN 码已更新');
   });
   $('btnTpOpenRecv').addEventListener('click', () => apiPost('/api/hub/host/open-recv', {}));
-  for (const id of ['btnTpFirewall', 'localState']) {
+  for (const id of ['btnTpFirewall', 'localState', 'btnLocalAdmin']) {
     $(id).addEventListener('click', () => checkNetwork(true));
   }
   $('networkChoice').addEventListener('change', renderNetworkChoice);
-  $('btnNetworkAllow').addEventListener('click', allowNetwork);
+  $('btnNetworkAllow').addEventListener('click', () => allowNetwork(false));
+  $('btnNetworkFull').addEventListener('click', () => allowNetwork(true));
   $('btnNetworkLater').addEventListener('click', closeNetworkDialog);
   $('networkDialog').addEventListener('cancel', (e) => {
     e.preventDefault();
@@ -2215,13 +2273,11 @@ function bindEvents() {
       refreshState(true);
     }
   });
-  for (const id of ['btnLoginSecurity', 'btnLocalAdmin']) {
-    $(id).addEventListener('click', () => {
-      switchView('settings', 'security');
-      $('adminLoginRow').scrollIntoView?.({ block: 'center' });
-      $('btnAdminLogin').focus();
-    });
-  }
+  $('btnLoginSecurity').addEventListener('click', () => {
+    switchView('settings', 'security');
+    $('adminLoginRow').scrollIntoView?.({ block: 'center' });
+    $('btnAdminLogin').focus();
+  });
   $('swAutostart').addEventListener('change', (e) => changeLogin(false, e.target.checked));
   $('btnAdminLogin').addEventListener('click', () => changeLogin(true, !app.hostSnap?.elevated_task));
 

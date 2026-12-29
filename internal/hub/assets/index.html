@@ -105,7 +105,7 @@
               <p id="localPinHint"></p>
             </div>
             <button id="btnLocalEncoder" class="link-btn hidden">安装桌面组件 <svg aria-hidden="true" class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
-            <button id="btnLocalAdmin" class="link-btn hidden" type="button">需要远程操作任务管理器？</button>
+            <button id="btnLocalAdmin" class="link-btn hidden" type="button">允许完整控制</button>
             <button id="localSecurity" class="link-btn"><span id="grantCount">设备授权</span><svg aria-hidden="true" class="icon " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
           </div>
         </div>
@@ -431,7 +431,7 @@
     </div>
   </dialog>
 
-  <dialog id="networkDialog" class="modal-card network-dialog" aria-labelledby="networkTitle" aria-describedby="networkGuide networkExplanation networkPairing">
+  <dialog id="networkDialog" class="modal-card network-dialog" aria-labelledby="networkTitle" aria-describedby="networkGuide networkExplanation networkControlInfo networkPairing">
     <div class="network-heading">
       <span class="tile blue" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" width="18" height="13" rx="2.5"/><path d="M8 20.5h8m-4-4v4M7 9.5a7.5 7.5 0 0 1 10 0M9.5 12a4 4 0 0 1 5 0M12 14h.01"/></svg></span>
       <h3 id="networkTitle">允许其他电脑连接这台电脑？</h3>
@@ -441,13 +441,18 @@
       <select id="networkChoice" class="hidden" aria-label="选择信任的网络"></select>
       <span id="networkKind"></span>
     </div>
-    <p id="networkGuide">只想查看其他电脑，选「暂不允许」即可。</p>
+    <p id="networkGuide">只想控制其他电脑，选「暂不允许」即可。</p>
     <p id="networkExplanation"></p>
+    <div class="hidden" id="networkControlInfo">
+      <strong>完整控制包含任务管理器等管理员窗口</strong>
+      <p>所有获准操控本机的设备都能操作这些窗口。AirPane 将重启，以后登录 Windows 时会以管理员权限自动启动。</p>
+    </div>
     <p id="networkPairing"></p>
     <p role="status" id="networkResult" class="hidden"></p>
     <div class="modal-actions">
       <button id="btnNetworkLater" class="btn" autofocus>暂不允许</button>
       <button id="btnNetworkAllow" class="btn btn-primary">允许连接</button>
+      <button id="btnNetworkFull" class="btn btn-primary hidden" type="button">允许完整控制</button>
     </div>
   </dialog>
 

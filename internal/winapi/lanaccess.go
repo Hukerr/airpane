@@ -182,6 +182,26 @@ func (p LANPorts) apply(token string) error {
 	})
 }
 
+// AllowManagedNetwork runs only after explicit approval of the selected
+// network and managed login together. It grants access to the protected
+// binary only, never to the download or a caller-supplied path.
+func (p LANPorts) AllowManagedNetwork(token string) error {
+	if !IsCurrentProcessElevated() || !p.valid() || token == "" {
+		return errors.New("请确认本机端口和管理员授权")
+	}
+	dest, err := ManagedHostPath()
+	if err != nil {
+		return err
+	}
+	return withNetworkCOM(func() error {
+		return configureLAN(token, currentProfiles, func(profile LANProfile) error {
+			return p.withFirewall(func(rules *ole.IDispatch, _ string) error {
+				return installRules(rules, p.rules(dest, profile))
+			})
+		})
+	})
+}
+
 // CopyApprovedAccess only carries a complete existing allow-list across a
 // local move to the protected AirPane path. No input specifies a new path.
 func (p LANPorts) CopyApprovedAccess(token string) error {

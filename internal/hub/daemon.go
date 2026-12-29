@@ -2081,13 +2081,24 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			writeJSON(w, map[string]any{"ok": false, "error": "无法检查 Windows 网络和防火墙，请稍后重试。"})
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "access": access})
+		writeJSON(w, map[string]any{"ok": true, "access": access, "control_available": d.controlSetupAvailable()})
+	})
+
+	// Dismissing the optional upgrade never grants access or changes login.
+	mux.HandleFunc("/api/hub/host/dismiss-control", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "请在本机操作", http.StatusMethodNotAllowed)
+			return
+		}
+		err := d.srv.ConfigStore().RememberControlChoice("")
+		writeJSON(w, map[string]any{"ok": err == nil})
 	})
 
 	mux.HandleFunc("/api/hub/host/firewall", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Confirm bool   `json:"confirm"`
-			Token   string `json:"token"`
+			Confirm  bool   `json:"confirm"`
+			Token    string `json:"token"`
+			Ordinary bool   `json:"ordinary"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil ||
 			!req.Confirm || len(req.Token) != 64 {
@@ -2099,7 +2110,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			return
 		}
 		defer d.networkMu.Unlock()
-		if err := d.srv.AllowNetwork(req.Token); err != nil {
+		if err := d.srv.AllowNetwork(req.Token, req.Ordinary); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "changed": errors.Is(err, winapi.ErrNetworkChanged)})
 			return
 		}

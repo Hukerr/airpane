@@ -22,6 +22,7 @@ import (
 	"airpane/internal/filesui"
 	"airpane/internal/host"
 	"airpane/internal/hub"
+	"airpane/internal/protocol"
 	"airpane/internal/updater"
 	"airpane/internal/winapi"
 )
@@ -89,11 +90,21 @@ func main() {
 
 	flag.Parse()
 	if *controlMode != "" || *controlOwner != 0 {
-		if flag.NFlag() != 2 || flag.NArg() != 0 || *controlOwner <= 0 || (*controlMode != "on" && *controlMode != "off") {
+		n := 2
+		if *allowNetwork != "" {
+			if *controlMode != "on" || !winapi.ValidControlNetwork(*allowNetwork) {
+				os.Exit(1)
+			}
+			n++
+		}
+		if flag.NFlag() != n || flag.NArg() != 0 || *controlOwner <= 0 || (*controlMode != "on" && *controlMode != "off") {
 			os.Exit(1)
 		}
-		done, err := hub.ConfigureControlLogin(*controlMode, *controlOwner)
+		done, err := hub.ConfigureControlLogin(*controlMode, *controlOwner, *allowNetwork)
 		if err != nil {
+			if errors.Is(err, winapi.ErrNetworkChanged) {
+				os.Exit(winapi.NetworkChangedExit)
+			}
 			winapi.AdminRestartNotice(err.Error())
 			os.Exit(1)
 		}
@@ -225,9 +236,12 @@ func main() {
 		time.Sleep(250 * time.Millisecond)
 	}
 
+	// A preview may be tried by opening the EXE directly. Leave the stable
+	// installation intact for rollback. Release builds keep upgrade cleanup.
+	preview := strings.Contains(protocol.Version, "-")
 	var finishUpgrade func()
 	if *configPath == "" {
-		if !*controlSwitch && *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
+		if !preview && !*controlSwitch && *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
 			upgradeGuard, first, err := winapi.AcquireSingleInstance(`Local\AirPaneUpgradePrompt`)
 			if err == nil && !first {
 				return

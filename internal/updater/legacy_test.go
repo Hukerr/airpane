@@ -45,6 +45,21 @@ func TestLegacyRecognition(t *testing.T) {
 	}
 }
 
+func TestControlLoginRejectUnverifiedEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "AirPane.exe")
+	if err := os.WriteFile(path, []byte("not an executable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{
+		`"` + path + `" --tray`, `"` + path + `" --tray --other`,
+		`"AirPane.exe" --tray`, `"other.exe" --tray`, "",
+	} {
+		if IsOlderAirPaneLogin(command) {
+			t.Fatalf("unverified start entry %q", command)
+		}
+	}
+}
+
 func TestLegacyStartupValidation(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
