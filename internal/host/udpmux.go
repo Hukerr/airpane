@@ -230,36 +230,21 @@ func (m *dynamicDualStackUDPMux) loopbackFallbackAddrs() []net.Addr {
 }
 
 func systemInterfaces() ([]ifaceSnapshot, error) {
-	ifaces, err := net.Interfaces()
+	adapters, err := lan.Adapters()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ifaceSnapshot, 0, len(ifaces))
-	for _, ifc := range ifaces {
-		addrs, err := ifc.Addrs()
-		if err != nil {
-			continue
-		}
-		snap := ifaceSnapshot{
-			Name:  ifc.Name,
-			Flags: ifc.Flags,
-			Addrs: make([]net.IP, 0, len(addrs)),
-		}
-		for _, a := range addrs {
-			switch v := a.(type) {
-			case *net.IPNet:
-				if v.IP != nil {
-					snap.Addrs = append(snap.Addrs, v.IP)
-				}
-			case *net.IPAddr:
-				if v.IP != nil {
-					snap.Addrs = append(snap.Addrs, v.IP)
-				}
-			}
+	out := make([]ifaceSnapshot, 0, len(adapters)+1)
+	for _, adapter := range adapters {
+		snap := ifaceSnapshot{Name: adapter.Name, Flags: net.FlagUp, Addrs: make([]net.IP, 0, len(adapter.Nets))}
+		for _, n := range adapter.Nets {
+			snap.Addrs = append(snap.Addrs, n.Network.IP)
 		}
 		out = append(out, snap)
 	}
-	return out, nil
+	// Loopback is opt-in and is never included in the LAN policy.
+	return append(out, ifaceSnapshot{Name: "loopback", Flags: net.FlagUp | net.FlagLoopback,
+		Addrs: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}}), nil
 }
 
 func cloneIP(ip net.IP) net.IP {

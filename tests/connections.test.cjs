@@ -917,6 +917,84 @@ function session() {
   return { ...fixture, requests };
 }
 
+function mouseSession() {
+  const fixture = session();
+  const { model, context } = fixture;
+  const packets = [];
+  const send = raw => {
+    if (typeof raw === 'string') return packets.push(JSON.parse(raw));
+    const view = new DataView(raw);
+    const type = view.getUint8(0);
+    const get = i => type === 1 ? view.getUint16(i) : view.getInt16(i);
+    packets.push([type, get(1), get(3)]);
+  };
+  context.performance = { now: () => 100 };
+  model.phase = 'connected';
+  model.fastDC = { readyState: 'open', send, bufferedAmount: 0 };
+  model.ctrlDC = { readyState: 'open', send, bufferedAmount: 0 };
+  return { ...fixture, packets, fast: model.fastDC };
+}
+
+test('mouse congestion retains only the last position and waits for drain once', () => {
+  const { context, timers, fast, packets } = mouseSession();
+  context.queueAbsoluteMouse(0, 0);
+  context.queueAbsoluteMouse(.1, .2);
+  assert.equal(timers.size, 1);
+  fast.bufferedAmount = 80;
+  for (let i = 0; i < 1000; i++) context.queueAbsoluteMouse(i / 999, .5);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(packets, [[1, 0, 0]]);
+  const drain = fast.onbufferedamountlow;
+  fast.bufferedAmount = fast.bufferedAmountLowThreshold;
+  drain();
+  drain();
+  assert.equal(fast.onbufferedamountlow, null);
+  assert.deepEqual(packets, [[1, 0, 0], [1, 65535, 32768]]);
+});
+
+test('blocked game movement sums signed deltas and follows channel fallback', () => {
+  const { context, timers, fast, packets } = mouseSession();
+  context.queueRelativeMouse(2, -3);
+  fast.bufferedAmount = 200;
+  for (let i = 0; i < 100; i++) context.queueRelativeMouse(-2, 3);
+  assert.equal(timers.size, 0);
+  assert.equal(packets.length, 1);
+  fast.readyState = 'closed';
+  context.flushMouseQueue();
+  assert.deepEqual(packets, [[2, 2, -3], [2, -200, 300]]);
+  assert.equal(fast.onbufferedamountlow, null);
+});
+
+test('old mouse coordinates cannot override clicks or outlive a display or session change', () => {
+  for (const msg of [{t: 'mouse_btn', hp: true, x: .4, y: .1}, {t: 'switch_display'}, {t: 'release_all_keys'}, {t: 'set_stream', pause: true}, null]) {
+    const { context, fast, packets } = mouseSession();
+    fast.bufferedAmount = 500;
+    context.queueAbsoluteMouse(.7, .8);
+    const drain = fast.onbufferedamountlow;
+    if (msg) context.sendCtrl(msg);
+    else context.releasePeer();
+    assert.equal(fast.onbufferedamountlow, null);
+    fast.bufferedAmount = 0;
+    drain();
+    assert.deepEqual(packets, msg ? [msg] : []);
+  }
+});
+
+test('unavailable controls discard both queued and new mouse input', () => {
+  for (const lock of ['hostLocked', 'viewOnly', 'controlDisabled']) {
+    const { model, context, fast, packets } = mouseSession();
+    fast.bufferedAmount = 90;
+    context.queueRelativeMouse(-4, 2);
+    model[lock] = true;
+    fast.bufferedAmount = 0;
+    fast.onbufferedamountlow();
+    context.queueAbsoluteMouse(.3, .7);
+    model[lock] = false;
+    context.queueRelativeMouse(1, 1);
+    assert.deepEqual(packets, [[2, 1, 1]]);
+  }
+});
+
 test('a minimized dashboard hides the PIN and skips refresh until fully visible', () => {
   const { context, model } = hub();
   const work = [];

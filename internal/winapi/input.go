@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -127,7 +128,9 @@ func (inj *InputInjector) sendMouse(mi mouseInput) bool {
 }
 
 func getSystemMetrics(idx int) int {
-	r, _, _ := procGetSystemMetrics.Call(uintptr(idx))
+	// Keep the four virtual desktop metrics live without a heap object
+	// for the variadic LazyProc.Call arguments on every mouse event.
+	r, _, _ := syscall.SyscallN(procGetSystemMetrics.Addr(), uintptr(idx))
 	return int(int32(r))
 }
 

@@ -182,12 +182,12 @@ const state = {
   userTargetProfile: 'office',
   curDir: '',
   parentDir: '',
-  lastMoveSent: 0,
+  lastMoveSent: -Infinity,
   pendingAbs: null,
-  absFlushScheduled: false,
   pendingRelDX: 0,
   pendingRelDY: 0,
-  relFlushScheduled: false,
+  moveTimer: null,
+  waitingMouseChannel: null,
   wheelAccY: 0,
   wheelAccX: 0,
   pressedButtons: new Set(),
@@ -662,10 +662,7 @@ function bindUnifiedTitlebar() {
 }
 
 /* ================= Binary Mouse & Control Messaging ================= */
-function sendBinaryMouseAbs(nx, ny) {
-  if (state.viewOnly || state.phase !== 'connected') return;
-  const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
-  if (!dc || dc.readyState !== 'open') return;
+function sendBinaryMouseAbs(dc, nx, ny) {
   const ux = Math.max(0, Math.min(65535, Math.round(nx * 65535)));
   const uy = Math.max(0, Math.min(65535, Math.round(ny * 65535)));
   binMouseView.setUint8(0, 0x01);
@@ -674,10 +671,7 @@ function sendBinaryMouseAbs(nx, ny) {
   dc.send(binMouseBuf);
 }
 
-function sendBinaryMouseRel(dx, dy) {
-  if (state.viewOnly || state.phase !== 'connected') return;
-  const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
-  if (!dc || dc.readyState !== 'open') return;
+function sendBinaryMouseRel(dc, dx, dy) {
   const cdx = Math.max(-32768, Math.min(32767, Math.round(dx)));
   const cdy = Math.max(-32768, Math.min(32767, Math.round(dy)));
   binMouseView.setUint8(0, 0x02);
@@ -686,52 +680,91 @@ function sendBinaryMouseRel(dx, dy) {
   dc.send(binMouseBuf);
 }
 
+// Mouse packets are five bytes. On a busy link keep just the newest
+// position (or summed game deltas) instead of enqueueing a trail of moves.
+// Wake on data-channel drain, without a polling interval or a per-move timer.
+const MOUSE_BACKLOG = 5 * 16;
+
+function mouseChannel() {
+  if (state.viewOnly || state.controlDisabled || state.hostLocked || state.phase !== 'connected') return null;
+  if (state.fastDC?.readyState === 'open') return state.fastDC;
+  return state.ctrlDC?.readyState === 'open' ? state.ctrlDC : null;
+}
+
+function stopMouseWait() {
+  if (state.waitingMouseChannel) {
+    state.waitingMouseChannel.onbufferedamountlow = null;
+    state.waitingMouseChannel = null;
+  }
+  if (state.moveTimer !== null) {
+    clearTimeout(state.moveTimer);
+    state.moveTimer = null;
+  }
+}
+
+function clearMouseQueue() {
+  stopMouseWait();
+  state.pendingAbs = null;
+  state.pendingRelDX = state.pendingRelDY = 0;
+  state.lastMoveSent = -Infinity;
+}
+
+function waitForMouseDrain(dc) {
+  if (state.waitingMouseChannel === dc) return;
+  stopMouseWait();
+  state.waitingMouseChannel = dc;
+  dc.bufferedAmountLowThreshold = MOUSE_BACKLOG / 2;
+  dc.onbufferedamountlow = () => {
+    if (state.waitingMouseChannel === dc) flushMouseQueue();
+  };
+}
+
+function flushMouseQueue() {
+  stopMouseWait();
+  const dc = mouseChannel();
+  if (!dc) return clearMouseQueue();
+  if (dc.bufferedAmount >= MOUSE_BACKLOG) return waitForMouseDrain(dc);
+  if (state.pendingAbs) {
+    const p = state.pendingAbs;
+    state.pendingAbs = null;
+    state.lastMoveSent = performance.now();
+    sendBinaryMouseAbs(dc, p.x, p.y);
+  } else if (state.pendingRelDX || state.pendingRelDY) {
+    const dx = state.pendingRelDX, dy = state.pendingRelDY;
+    state.pendingRelDX = state.pendingRelDY = 0;
+    sendBinaryMouseRel(dc, dx, dy);
+  }
+}
+
 function queueAbsoluteMouse(nx, ny) {
+  const dc = mouseChannel();
+  if (!dc) return;
   const now = performance.now();
-  const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
-  if (now - state.lastMoveSent >= 2 && (!dc || dc.bufferedAmount < 4096)) {
+  if (now - state.lastMoveSent >= 2 && dc.bufferedAmount < MOUSE_BACKLOG) {
+    stopMouseWait();
     state.lastMoveSent = now;
     state.pendingAbs = null;
-    sendBinaryMouseAbs(nx, ny);
+    sendBinaryMouseAbs(dc, nx, ny);
     return;
   }
-  state.pendingAbs = { x: nx, y: ny };
-  if (state.absFlushScheduled) return;
-  state.absFlushScheduled = true;
-  setTimeout(() => {
-    state.absFlushScheduled = false;
-    if (state.pendingAbs) {
-      const p = state.pendingAbs;
-      state.pendingAbs = null;
-      state.lastMoveSent = performance.now();
-      sendBinaryMouseAbs(p.x, p.y);
-    }
-  }, 2);
+  const pending = state.pendingAbs ??= {};
+  pending.x = nx;
+  pending.y = ny;
+  if (dc.bufferedAmount >= MOUSE_BACKLOG) return waitForMouseDrain(dc);
+  if (state.moveTimer === null) state.moveTimer = setTimeout(flushMouseQueue, 2);
 }
 
 function queueRelativeMouse(dx, dy) {
-  const dc = state.fastDC && state.fastDC.readyState === 'open' ? state.fastDC : state.ctrlDC;
-  if (!state.relFlushScheduled && dc && dc.bufferedAmount < 4096) {
-    sendBinaryMouseRel(dx, dy);
-    return;
-  }
+  const dc = mouseChannel();
+  if (!dc) return;
   state.pendingRelDX += dx;
   state.pendingRelDY += dy;
-  if (state.relFlushScheduled) return;
-  state.relFlushScheduled = true;
-  setTimeout(() => {
-    state.relFlushScheduled = false;
-    const rx = state.pendingRelDX;
-    const ry = state.pendingRelDY;
-    state.pendingRelDX = 0;
-    state.pendingRelDY = 0;
-    if (rx !== 0 || ry !== 0) sendBinaryMouseRel(rx, ry);
-  }, 2);
+  if (dc.bufferedAmount >= MOUSE_BACKLOG) return waitForMouseDrain(dc);
+  flushMouseQueue();
 }
 
 function clearPendingInput() {
-  state.pendingAbs = null;
-  state.pendingRelDX = state.pendingRelDY = 0;
+  clearMouseQueue();
   state.wheelAccX = state.wheelAccY = 0;
   state.pressedButtons.clear();
   state.remoteCtrlKeys.clear();
@@ -753,6 +786,7 @@ function flushStreamPatch() {
 function sendCtrl(obj) {
   if (state.ctrlDC?.readyState !== 'open') return;
   if (obj.t === 'release_all_keys') clearPendingInput();
+  if (obj.t === 'switch_display' || obj.pause || (obj.t === 'mouse_btn' && obj.hp)) clearMouseQueue();
   if (obj.t === 'set_stream' && obj.pause === undefined && obj.aud === undefined) {
     // A quick sequence of profile/FPS/bitrate changes needs one encoder restart.
     state.streamPatch = { ...state.streamPatch, ...obj };
@@ -1300,7 +1334,11 @@ async function connect(isReconnect = false, resolveRoute = isReconnect) {
     };
     fastDC.onopen = () => {
       if (myGen !== state.connGen || pc !== state.pc) return;
+      if (state.waitingMouseChannel) flushMouseQueue();
       sendFastPingNow();
+    };
+    fastDC.onclose = () => {
+      if (myGen === state.connGen && pc === state.pc && state.waitingMouseChannel === fastDC) flushMouseQueue();
     };
     fastDC.onmessage = (ev) => {
       if (myGen !== state.connGen || pc !== state.pc) return;
@@ -1690,6 +1728,7 @@ function releasePeer() {
   clearInterval(state.statsTimer);
   clearTimeout(state.pauseTimer);
   state.pauseTimer = null;
+  clearMouseQueue();
   const pc = state.pc;
   state.pc = null;
   for (const dc of [state.fastDC, state.ctrlDC]) {
@@ -2274,7 +2313,10 @@ function handleHostControl(raw) {
         state.controlDisabled = !!msg.status.control_disabled;
         state.clipboardAck = !!msg.status.clipboard_ack;
         renderInputNotice();
-        if (state.hostLocked || state.controlDisabled) closeVoice();
+        if (state.hostLocked || state.controlDisabled) {
+          clearMouseQueue();
+          closeVoice();
+        }
         state.displayId = msg.status.display_id;
         state.encoderText = msg.status.encoder || '--';
         state.privacyScreen = !!msg.status.privacy_screen;
@@ -2890,6 +2932,7 @@ function setGameMode(on) {
 }
 
 document.addEventListener('pointerlockchange', () => {
+  clearMouseQueue();
   if (!document.pointerLockElement && state.gameMode) {
     setGameMode(false);
     showToast('已退出游戏锁鼠模式');

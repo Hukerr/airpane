@@ -313,7 +313,10 @@ func probeCapabilitiesLocked() Capabilities {
 		runProbe("h264_amf", &amf264)
 		runProbe("hevc_amf", &amf265)
 	}
-	if hasIntelGPU && !hasNvidiaGPU {
+	// A laptop or a second display may scan out on Intel even if NVENC is
+	// available. Verify QSV for the D3D11 mapping path in the same batch.
+	probeQSV := hasIntelGPU && (!hasNvidiaGPU || c.HasDDAGrab && c.HasVPPQSV)
+	if probeQSV {
 		runProbe("h264_qsv", &qsv264)
 		runProbe("hevc_qsv", &qsv265)
 	}
@@ -333,7 +336,7 @@ func probeCapabilitiesLocked() Capabilities {
 	c.HasMFHEVC = mf265
 
 	if hasNvidiaGPU && !c.HasNVENC && !c.HasNVENCHEVC {
-		if hasIntelGPU {
+		if hasIntelGPU && !probeQSV {
 			runProbe("h264_qsv", &qsv264)
 			runProbe("hevc_qsv", &qsv265)
 		}

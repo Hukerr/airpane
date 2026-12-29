@@ -247,9 +247,7 @@ type Session struct {
 	videoPipe          *capture.VideoPipeline
 	pipeGen            uint64
 	frameCount         uint64
-	initFramePkts      []*rtp.Packet
-	initFrameTruncated bool
-	initFrameDone      bool
+	initialFrame       startupFrame
 	lastFrameAt        time.Time
 	lastReplayAt       time.Time
 	lastRestartAt      time.Time
@@ -336,9 +334,8 @@ func webRTCForLAN(udpMux ice.UDPMux, nets lan.Networks, includeLoopback bool) (*
 		webrtc.RTPCodecTypeVideo,
 	)
 
-	// Register default interceptors: NACK retransmission, RTCP SR/RR, TWCC (crucial for Wi-Fi!)
 	ir := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil {
+	if err := registerMediaInterceptors(m, ir); err != nil {
 		return nil, err
 	}
 
@@ -737,7 +734,7 @@ func (s *Session) replayInitialFrame(expectedGen uint64) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
-	if s.closed || s.paused || s.pipeGen != expectedGen || s.frameCount != 1 || !s.initFrameDone || len(s.initFramePkts) == 0 {
+	if s.closed || s.paused || s.pipeGen != expectedGen || s.frameCount != 1 || !s.initialFrame.complete() {
 		s.mu.Unlock()
 		return
 	}
@@ -748,7 +745,7 @@ func (s *Session) replayInitialFrame(expectedGen uint64) {
 	s.lastReplayAt = time.Now()
 	// No writers append after the first marker. A concurrent Close only
 	// drops the session's reference and cannot invalidate this local slice.
-	cached := s.initFramePkts
+	cached := s.initialFrame.packets
 	s.mu.Unlock()
 	s.videoNorm.ReplayFrame(cached, s.writeVideoRTP)
 }
@@ -764,7 +761,7 @@ func (s *Session) handleKeyframeRequest() {
 		s.mu.Unlock()
 		return
 	}
-	if s.frameCount == 1 && s.initFrameDone && len(s.initFramePkts) > 0 {
+	if s.frameCount == 1 && s.initialFrame.complete() {
 		gen := s.pipeGen
 		s.mu.Unlock()
 		s.replayInitialFrame(gen)
@@ -828,9 +825,7 @@ func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.Str
 	s.pipeGen++
 	myGen := s.pipeGen
 	s.frameCount = 0
-	s.initFramePkts = nil
-	s.initFrameTruncated = false
-	s.initFrameDone = false
+	s.initialFrame = startupFrame{}
 	s.lastRestartAt = time.Now()
 	s.lastReplayAt = time.Time{}
 	s.lastFrameAt = time.Time{}
@@ -875,30 +870,17 @@ func (s *Session) restartVideoLocked(disp protocol.DisplayInfo, cfg protocol.Str
 			return
 		}
 		if s.frameCount == 0 {
-			if !s.initFrameTruncated {
-				if len(s.initFramePkts) < 2048 {
-					s.initFramePkts = append(s.initFramePkts, pkt.Clone())
-				} else {
-					// 4K IDR exceeded cache cap — discard partial cache rather than replaying corrupt truncated IDR!
-					s.initFrameTruncated = true
-					s.initFramePkts = nil
-				}
-			}
+			s.initialFrame.add(pkt)
 			if pkt.Marker {
 				s.frameCount = 1
 				s.lastFrameAt = time.Now()
-				if !s.initFrameTruncated && len(s.initFramePkts) > 0 {
-					s.initFrameDone = true
-					if isOffice {
-						scheduleStaticReplay = true
-					}
-				}
+				scheduleStaticReplay = isOffice && s.initialFrame.complete()
 			}
 		} else if pkt.Marker {
 			s.frameCount++
 			s.lastFrameAt = time.Now()
-			if s.frameCount > 1 && s.initFramePkts != nil {
-				s.initFramePkts = nil // no longer latest frame; free cache immediately
+			if s.frameCount == 2 {
+				s.initialFrame = startupFrame{}
 			}
 		}
 		s.mu.Unlock()
@@ -1309,7 +1291,7 @@ func (s *Session) closeIf(expired func() bool) {
 	s.stopConnectionTimerLocked()
 	pipe := s.videoPipe
 	s.videoPipe = nil
-	s.initFramePkts = nil
+	s.initialFrame = startupFrame{}
 	s.audioSubbed = false
 	s.updateMediaResourcesLocked()
 	s.mu.Unlock()

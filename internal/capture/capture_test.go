@@ -258,7 +258,7 @@ func TestAudioBroadcasterWASAPItoOpusRTP(t *testing.T) {
 }
 
 func TestMultiGPUCandidateBuilder(t *testing.T) {
-	caps := DetectCapabilities()
+	caps := Capabilities{HasDDAGrab: true, HasVPPQSV: true, HasNVENC: true, HasNVENCHEVC: true, HasQSV: true, HasQSVHEVC: true}
 
 	// 1. NVIDIA adapter 0 native -> must use -filter_complex (NOT -f lavfi), zero-DPB flags, draw_mouse=0 default, and 120Hz phase-halving on 60Hz monitor
 	nvDisp := protocol.DisplayInfo{
@@ -282,7 +282,7 @@ func TestMultiGPUCandidateBuilder(t *testing.T) {
 		t.Fatalf("NVIDIA office zero-latency args unexpected: %s", nvCmd0)
 	}
 
-	// 2. Intel adapter 1 -> must use -filter_complex + d3d11va=dx:1 + cuda=cu:0 + -gpu 0 + bt709!
+	// Intel display on the same machine: keep the direct path and a verified fallback.
 	intelDisp := protocol.DisplayInfo{
 		ID: 5, X: 3840, Y: 1080, Width: 1920, Height: 1080,
 		AdapterIdx: 1, OutputIdx: 0, AdapterName: "Intel(R) Graphics",
@@ -291,15 +291,21 @@ func TestMultiGPUCandidateBuilder(t *testing.T) {
 		DisplayID: 5, FPS: 60, BitrateKbps: 25000, Codec: "h265", Profile: "office",
 	}, nil, nil)
 	intelCands := intelPipe.buildCandidates(caps, 50000)
-	intelCmd0 := strings.Join(intelCands[0].args, " ")
-	if strings.Contains(intelCmd0, "-f lavfi") {
-		t.Fatalf("Intel candidate 0 must NOT use -f lavfi: %s", intelCmd0)
+	if len(intelCands) < 2 {
+		t.Fatalf("expected direct and fallback candidates, got %d", len(intelCands))
 	}
-	if !strings.Contains(intelCmd0, "d3d11va=dx:1") || !strings.Contains(intelCmd0, "cuda=cu:0") ||
-		!strings.Contains(intelCmd0, "-gpu 0") || !strings.Contains(intelCmd0, "out_color_matrix=bt709") {
-		t.Fatalf("Intel cross-GPU NVENC args missing required CUDA/BT709 flags: %s", intelCmd0)
+	direct := strings.Join(intelCands[0].args, " ")
+	fallback := strings.Join(intelCands[1].args, " ")
+	if !strings.Contains(direct, "d3d11va=dx:1") || !strings.Contains(direct, "qsv=qs@dx") ||
+		!strings.Contains(direct, "hevc_qsv") || !strings.Contains(direct, "vpp_qsv") || strings.Contains(direct, "hwdownload") ||
+		!strings.Contains(intelCands[0].label, "QSV") {
+		t.Fatalf("missing Intel direct path: %s", direct)
 	}
-	t.Logf("NVIDIA cand0: %s\nIntel cand0: %s", nvCands[0].label, intelCands[0].label)
+	for _, part := range []string{"d3d11va=dx:1", "cuda=cu:0", "hwdownload", "out_color_matrix=bt709", "hevc_nvenc", "-gpu 0"} {
+		if !strings.Contains(fallback, part) {
+			t.Fatalf("missing NVENC fallback %q: %s", part, fallback)
+		}
+	}
 }
 
 func TestHEVCRTPPayloadRFC7798(t *testing.T) {
@@ -506,6 +512,43 @@ func TestIntelQSVAndHardwareLimits(t *testing.T) {
 	}
 }
 
+func TestLANVideoHybridLimits(t *testing.T) {
+	caps := Capabilities{HasDDAGrab: true, HasNVENC: true, HasNVENCHEVC: true, HasQSV: true, HasVPPQSV: true}
+	d := protocol.DisplayInfo{Width: 1920, Height: 1080, RefreshRate: 144, AdapterName: "Intel Graphics"}
+	cfg := protocol.StreamConfig{FPS: 60, BitrateKbps: 50000, Profile: "game", Codec: "h264", MaxHeight: 720}
+	first := func() string {
+		t.Helper()
+		return strings.Join(NewVideoPipeline(d, cfg, nil, nil).buildCandidates(caps, 50000)[0].args, " ")
+	}
+	if got := first(); !strings.Contains(got, "h264_qsv") || !strings.Contains(got, "vpp_qsv=w=1280:h=720") || strings.Contains(got, "hwdownload") {
+		t.Fatal(got)
+	}
+	cfg.FPS = 144
+	if got := first(); !strings.Contains(got, "h264_nvenc") || !strings.Contains(got, "framerate=144") {
+		t.Fatal(got)
+	}
+	cfg.FPS = 60
+	cfg.BitrateKbps = 80000
+	if got := first(); !strings.Contains(got, "h264_nvenc") || !strings.Contains(got, "-maxrate 80000k") {
+		t.Fatal(got)
+	}
+	cfg.BitrateKbps = 30000
+	cfg.Codec = "h265"
+	if got := first(); !strings.Contains(got, "hevc_nvenc") {
+		t.Fatal("unverified HEVC QSV path:", got)
+	}
+	caps.HasQSVHEVC = true
+	caps.HasVPPQSV = false
+	if got := first(); !strings.Contains(got, "hevc_nvenc") {
+		t.Fatal("missing VPP fallback:", got)
+	}
+	caps.HasVPPQSV = true
+	cfg.CaptureMode = "gdigrab"
+	if got := first(); !strings.Contains(got, "gdigrab") || strings.Contains(got, "hwmap") {
+		t.Fatal(got)
+	}
+}
+
 func TestLANVideoPresets(t *testing.T) {
 	intel := Capabilities{HasDDAGrab: true, HasVPPQSV: true, HasQSV: true, HasQSVHEVC: true, HasHEVC: true}
 	nvidia := Capabilities{HasDDAGrab: true, HasNVENC: true, HasScaleD3D11: true}
@@ -520,9 +563,9 @@ func TestLANVideoPresets(t *testing.T) {
 		{"Intel H265 high refresh", "Intel UHD", "game", "h265", intel, 120, 40000,
 			[]string{"-c:v hevc_qsv", "-preset veryfast", "-b:v 32000k -maxrate 40000k -bufsize 5000k"}},
 		{"Intel office", "Intel UHD", "office", "h265", intel, 60, 30000,
-			[]string{"dup_frames=0", "-fps_mode passthrough", "-global_quality 18"}},
+			[]string{"dup_frames=0", "-fps_mode passthrough", "-low_delay_brc 0", "-b:v 24000k -maxrate 30000k -bufsize 7500k"}},
 		{"Intel Wi-Fi", "Intel UHD", "remote", "h264", intel, 60, 8000,
-			[]string{"dup_frames=0", "-fps_mode passthrough", "-global_quality 25", "-maxrate 8000k"}},
+			[]string{"dup_frames=0", "-fps_mode passthrough", "-b:v 6400k -maxrate 8000k -bufsize 2000k"}},
 		{"NVIDIA game", "NVIDIA GeForce", "game", "h264", nvidia, 60, 50000,
 			[]string{"-c:v h264_nvenc", "-preset p3", "-tune ull", "-bf 0", "-rc-lookahead 0",
 				"-rc vbr -b:v 40000k -maxrate 50000k -bufsize 5000k"}},

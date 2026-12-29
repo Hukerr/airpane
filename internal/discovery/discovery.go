@@ -69,9 +69,9 @@ type physicalNIC struct {
 	localIP, bcastAddr net.IP
 }
 
-func activePhysicalNICs() []physicalNIC {
+func activePhysicalNICs(nets lan.Networks) []physicalNIC {
 	var out []physicalNIC
-	for _, nic := range lan.Snapshot() {
+	for _, nic := range nets {
 		n := nic.Network
 		ip := n.IP.To4()
 		mask := n.Mask
@@ -103,7 +103,7 @@ func SendWakeOnLAN(macStr string) error {
 	}
 
 	var sent int
-	for _, nic := range activePhysicalNICs() {
+	for _, nic := range activePhysicalNICs(lan.Snapshot()) {
 		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: nic.localIP, Port: 0})
 		if err != nil {
 			continue
@@ -174,7 +174,8 @@ func StartResponder(ctx context.Context, discoverPort int, provider func(net.IP,
 // DiscoverHosts sends discovery only on physical LAN interfaces.
 func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.DiscoveryPacket {
 	probe, _ := json.Marshal(protocol.DiscoveryPacket{Magic: MagicProbe})
-	nics := activePhysicalNICs()
+	nets := lan.Snapshot()
+	nics := activePhysicalNICs(nets)
 
 	type nicSocket struct {
 		conn    *net.UDPConn
@@ -196,7 +197,6 @@ func DiscoverHosts(discoverPort int, timeout time.Duration) []protocol.Discovery
 	if len(sockets) == 0 {
 		return nil
 	}
-	nets := lan.Snapshot()
 
 	deadline := time.Now().Add(timeout)
 	resCh := make(chan protocol.DiscoveryPacket, 64)

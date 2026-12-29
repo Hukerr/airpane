@@ -17,6 +17,22 @@ func mockInjector() *InputInjector {
 	return i
 }
 
+func TestInputMouseAllocations(t *testing.T) {
+	inj := mockInjector()
+	var count int
+	inj.writeMouse = func(mi mouseInput) bool {
+		if mi.DwFlags&mouseEventfAbsolute != 0 {
+			count++
+		}
+		return true
+	}
+	d := protocol.DisplayInfo{Width: 1920, Height: 1080}
+	n := testing.AllocsPerRun(100, func() { inj.MoveMouseAbsolute(d, 0.3, 0.6) })
+	if n != 0 || count < 100 {
+		t.Fatalf("mouse events=%d, allocations per move=%v", count, n)
+	}
+}
+
 func TestInputTaskManagerCombo(t *testing.T) {
 	for accepted := 0; accepted <= 6; accepted++ {
 		inj := mockInjector()

@@ -89,24 +89,26 @@ func withNetworkCOM(fn func() error) error {
 }
 
 func physicalLANAdapters() (map[windows.GUID]physicalAdapter, error) {
-	eligible := make(map[string]lan.Networks)
-	for _, iface := range lan.Snapshot() {
-		eligible[iface.Name] = append(eligible[iface.Name], iface)
-	}
-	var table *windows.MibIfTable2
-	if err := windows.GetIfTable2Ex(windows.MibIfTableNormalWithoutStatistics, &table); err != nil {
+	nics, err := lan.Adapters()
+	if err != nil {
 		return nil, err
 	}
-	defer windows.FreeMibTable(unsafe.Pointer(table))
 	adapters := make(map[windows.GUID]physicalAdapter)
-	rows := unsafe.Slice(&table.Table[0], table.NumEntries)
-	for i := range rows {
-		row := &rows[i]
-		alias := windows.UTF16ToString(row.Alias[:])
-		if len(eligible[alias]) > 0 && row.OperStatus == windows.IfOperStatusUp &&
+	for _, nic := range nics {
+		if nic.LUID == 0 || nic.Index == 0 {
+			continue
+		}
+		// Revalidate each active LAN adapter, not the whole device table.
+		// If it changed between reads, don't associate it with an old grant.
+		row := windows.MibIfRow2{InterfaceLuid: nic.LUID}
+		if err := windows.GetIfEntry2Ex(windows.MibIfTableNormalWithoutStatistics, &row); err != nil {
+			return nil, err
+		}
+		if row.InterfaceIndex == nic.Index && row.InterfaceLuid == nic.LUID &&
+			windows.UTF16ToString(row.Alias[:]) == nic.Name && row.OperStatus == windows.IfOperStatusUp &&
 			(row.Type == windows.IF_TYPE_ETHERNET_CSMACD || row.Type == windows.IF_TYPE_IEEE80211) &&
 			row.InterfaceAndOperStatusFlags&1 != 0 && !lan.Virtual(windows.UTF16ToString(row.Description[:])) {
-			adapters[row.InterfaceGuid] = physicalAdapter{alias, int(row.InterfaceIndex), eligible[alias]}
+			adapters[row.InterfaceGuid] = physicalAdapter{nic.Name, int(nic.Index), nic.Nets}
 		}
 	}
 	return adapters, nil

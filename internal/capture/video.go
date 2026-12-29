@@ -89,7 +89,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	// VBV rate-control budgets. No lookahead or B frames on the interactive path.
 	// Let complex game frames use the full peak while simpler frames
 	// leave headroom. Both hardware encoders need a target below maxrate.
-	gameTarget := fmt.Sprintf("%dk", brKbps*4/5)
+	targetBR := fmt.Sprintf("%dk", brKbps*4/5)
 	hwBufSize := fmt.Sprintf("%dk", max(brKbps/20, 1000))
 	midHWBufSize := fmt.Sprintf("%dk", max(brKbps/16, 1200))
 	swBufSize := fmt.Sprintf("%dk", max(brKbps/4, 3000))
@@ -116,9 +116,9 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	if isLowBandwidth || int64(p.Display.Width)*int64(p.Display.Height)*int64(fps) > 2560*1440*60 {
 		nvPreset, qsvPreset = "p1", "veryfast"
 	}
-	qsvLabel := "VBR"
-	if isOffice {
-		qsvLabel = "ICQ"
+	qsvName := "H.264 High QSV VBR"
+	if wantHEVC {
+		qsvName = "H.265 QSV VBR"
 	}
 
 	buildNVENC := func(codec, profile string, forceGPU0 bool) []string {
@@ -163,7 +163,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			args = append(args,
 				"-spatial-aq", "0",
 				"-rc", "vbr",
-				"-b:v", gameTarget,
+				"-b:v", targetBR,
 				"-maxrate", br,
 				"-bufsize", fmt.Sprintf("%dk", max(1000, brKbps/10)),
 			)
@@ -182,18 +182,19 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		if isOffice {
 			scenario = "displayremoting"
 		}
-		// LowDelayBRC asks the driver to enforce a fixed frame size and is
-		// incompatible with VBR on some Intel drivers. Keep queue depth at one.
-		lowDelayBRC := "0"
+		// FFmpeg can silently switch global_quality + maxrate to default
+		// CQP. Use explicit VBR for both codecs, with extra room for the
+		// first detailed office frame and no fixed-size padding on idle.
+		vbv := max(1200, min(brKbps/8, 5000))
 		if isOffice {
-			lowDelayBRC = "1"
+			vbv = max(1200, min(brKbps/4, 7500))
 		}
 		args := []string{
 			"-c:v", codec,
 			"-preset", qsvPreset,
 			"-scenario", scenario,
 			"-async_depth", "1",
-			"-low_delay_brc", lowDelayBRC,
+			"-low_delay_brc", "0",
 			"-mbbrc", "0",
 			"-extbrc", "0",
 			"-bf", "0",
@@ -209,18 +210,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		if !isHEVC {
 			args = append(args, "-look_ahead", "0", "-max_dec_frame_buffering", "1")
 		}
-		if isOffice {
-			q := "18"
-			if isLowBandwidth {
-				q = "25"
-			}
-			args = append(args, "-global_quality", q, "-maxrate", br, "-bufsize", midHWBufSize)
-		} else {
-			// Preserve detail in large desktop keyframes without a deep buffer.
-			vbv := fmt.Sprintf("%dk", max(1200, min(brKbps/8, 5000)))
-			args = append(args, "-b:v", gameTarget, "-maxrate", br, "-bufsize", vbv)
-		}
-		return args
+		return append(args, "-b:v", targetBR, "-maxrate", br, "-bufsize", fmt.Sprintf("%dk", vbv))
 	}
 
 	buildAMF := func(isHEVC bool) []string {
@@ -306,7 +296,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			encArgsCPU = buildNVENC("hevc_nvenc", "main", true)
 		case caps.HasQSVHEVC:
 			encBackend = "qsv"
-			encName = fmt.Sprintf("H.265 QSV %s", qsvLabel)
+			encName = qsvName
 			encArgsCPU = buildQSV(true)
 		case caps.HasAMFHEVC:
 			encBackend = "amf"
@@ -327,7 +317,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			encArgsCPU = buildNVENC("h264_nvenc", "high", true)
 		case caps.HasQSV:
 			encBackend = "qsv"
-			encName = fmt.Sprintf("H.264 High QSV %s", qsvLabel)
+			encName = qsvName
 			encArgsCPU = buildQSV(false)
 		case caps.HasAMF:
 			encBackend = "amf"
@@ -389,12 +379,22 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		isNvidiaAdapter := strings.Contains(lowAdapter, "nvidia")
 		isIntelAdapter := strings.Contains(lowAdapter, "intel")
 
+		// On a hybrid PC, prefer the monitor's own GPU only if it can honor
+		// the negotiated stream. NVENC remains the fallback if hwmap fails.
+		qsvCodec := caps.HasQSV
+		if wantHEVC {
+			qsvCodec = caps.HasQSVHEVC
+		}
+		qsvFPS, qsvBR := (Capabilities{HasQSV: true}).EffectiveLimits(p.Display)
+		directQSV := isIntelAdapter && caps.HasVPPQSV && qsvCodec &&
+			(encBackend == "qsv" || (encBackend == "nvenc" && fps <= qsvFPS && brKbps <= qsvBR))
+
 		// DDA can wait half a poll interval for a desktop change. Poll more
 		// often on zero-copy paths, discard extra surfaces before GPU work,
 		// and keep the encoder and RTP clock at the negotiated frame rate.
 		gpuRate, cadence, gpuTiming := ddaRate, "", fpsModeArgs
 		pixels := p.Display.Width * p.Display.Height
-		if isGame && (pixels <= 2560*1440 || (encBackend == "nvenc" && pixels <= 3840*2160)) {
+		if isGame && (pixels <= 2560*1440 || (isNvidiaAdapter && encBackend == "nvenc" && pixels <= 3840*2160)) {
 			gpuRate = min(fps*4, 240)
 			cadence = fmt.Sprintf(",select='isnan(prev_selected_t)+gt(floor(t*%d),floor(prev_selected_t*%d))'", fps, fps)
 			gpuTiming = []string{"-r", strconv.Itoa(fps), "-fps_mode", "cfr"}
@@ -429,11 +429,10 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			})
 		}
 
-		// Fast zero-copy path B: Intel monitor + QSV via D3D11->QSV hwmap + vpp_qsv (async_depth=1).
-		// Eliminates 500MB/s GPU->CPU BGRA hwdownload + CPU swscale (~1.9x faster on Intel UHD QSV);
-		// falls back automatically to the CPU hwdownload candidate right below if a driver rejects hwmap.
-		if encBackend == "qsv" && isIntelAdapter && caps.HasVPPQSV {
-			vppArgs := "format=nv12:out_color_matrix=bt709:async_depth=1"
+		// Intel D3D11 -> QSV uses the same adapter for capture, color
+		// conversion, optional scaling, and encoding.
+		if directQSV {
+			vppArgs := "format=nv12:out_color_matrix=bt709:async_depth=1:out_range=limited"
 			if hasDownscale && scaledW > 0 && scaledH > 0 {
 				vppArgs = fmt.Sprintf("w=%d:h=%d:%s", scaledW, scaledH, vppArgs)
 			}
@@ -449,14 +448,14 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 				"-map", "[out]",
 			}
 			args = append(args, gpuTiming...)
-			args = append(args, encArgsCPU...)
+			args = append(args, buildQSV(wantHEVC)...)
 			args = append(args, rtpOutArgs...)
 			grabTag := "DXGI 零拷贝"
 			if isOffice {
 				grabTag = "DXGI 按需零拷贝"
 			}
 			list = append(list, captureCandidate{
-				label: fmt.Sprintf("%s · %s(Intel) · %s", modeTag, grabTag, encName),
+				label: fmt.Sprintf("%s · %s(Intel) · %s", modeTag, grabTag, qsvName),
 				args:  args,
 			})
 		}
