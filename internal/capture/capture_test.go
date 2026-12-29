@@ -268,7 +268,7 @@ func TestMultiGPUCandidateBuilder(t *testing.T) {
 	nvPipe := NewVideoPipeline(nvDisp, protocol.StreamConfig{
 		DisplayID: 1, FPS: 60, BitrateKbps: 25000, Codec: "h265", Profile: "office",
 	}, nil, nil)
-	nvCands := nvPipe.buildCandidates(caps, 50000)
+	nvCands := nvPipe.buildCandidates(caps)
 	if len(nvCands) < 2 {
 		t.Fatalf("expected >= 2 NVIDIA candidates, got %d", len(nvCands))
 	}
@@ -290,7 +290,7 @@ func TestMultiGPUCandidateBuilder(t *testing.T) {
 	intelPipe := NewVideoPipeline(intelDisp, protocol.StreamConfig{
 		DisplayID: 5, FPS: 60, BitrateKbps: 25000, Codec: "h265", Profile: "office",
 	}, nil, nil)
-	intelCands := intelPipe.buildCandidates(caps, 50000)
+	intelCands := intelPipe.buildCandidates(caps)
 	if len(intelCands) < 2 {
 		t.Fatalf("expected direct and fallback candidates, got %d", len(intelCands))
 	}
@@ -419,7 +419,7 @@ func TestIntelQSVAndHardwareLimits(t *testing.T) {
 	pipe := NewVideoPipeline(disp60, protocol.StreamConfig{
 		DisplayID: 1, FPS: 90, BitrateKbps: 100000, Codec: "h265", Profile: "office",
 	}, nil, nil)
-	cands := pipe.buildCandidates(intelCaps, 50000)
+	cands := pipe.buildCandidates(intelCaps)
 	if len(cands) < 1 {
 		t.Fatal("expected QSV candidates")
 	}
@@ -518,7 +518,7 @@ func TestLANVideoHybridLimits(t *testing.T) {
 	cfg := protocol.StreamConfig{FPS: 60, BitrateKbps: 50000, Profile: "game", Codec: "h264", MaxHeight: 720}
 	first := func() string {
 		t.Helper()
-		return strings.Join(NewVideoPipeline(d, cfg, nil, nil).buildCandidates(caps, 50000)[0].args, " ")
+		return strings.Join(NewVideoPipeline(d, cfg, nil, nil).buildCandidates(caps)[0].args, " ")
 	}
 	if got := first(); !strings.Contains(got, "h264_qsv") || !strings.Contains(got, "vpp_qsv=w=1280:h=720") || strings.Contains(got, "hwdownload") {
 		t.Fatal(got)
@@ -573,7 +573,7 @@ func TestLANVideoPresets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := protocol.DisplayInfo{Width: 1920, Height: 1080, RefreshRate: tc.hz, AdapterName: tc.adapter}
 			cfg := protocol.StreamConfig{FPS: tc.hz, BitrateKbps: tc.br, Codec: tc.codec, Profile: tc.profile}
-			candidates := NewVideoPipeline(d, cfg, nil, nil).buildCandidates(tc.caps, 50000)
+			candidates := NewVideoPipeline(d, cfg, nil, nil).buildCandidates(tc.caps)
 			if len(candidates) < 2 {
 				t.Fatal("missing GPU or fallback candidate")
 			}
@@ -614,7 +614,7 @@ func TestZeroCopyCandidatesQSVAndNVENCScale(t *testing.T) {
 	pipe := NewVideoPipeline(intelDisp, protocol.StreamConfig{
 		DisplayID: 1, FPS: 60, BitrateKbps: 16000, MaxHeight: 1080, Codec: "h265", Profile: "remote",
 	}, nil, nil)
-	cands := pipe.buildCandidates(qsvCaps, 50000)
+	cands := pipe.buildCandidates(qsvCaps)
 	if len(cands) < 2 {
 		t.Fatalf("expected zero-copy + hwdownload fallback candidates for QSV, got %d", len(cands))
 	}
@@ -641,7 +641,7 @@ func TestZeroCopyCandidatesQSVAndNVENCScale(t *testing.T) {
 	nvPipe := NewVideoPipeline(nvDisp, protocol.StreamConfig{
 		DisplayID: 1, FPS: 60, BitrateKbps: 25000, MaxHeight: 1080, Codec: "h265", Profile: "game",
 	}, nil, nil)
-	nvCands := nvPipe.buildCandidates(nvCaps, 50000)
+	nvCands := nvPipe.buildCandidates(nvCaps)
 	if len(nvCands) < 2 {
 		t.Fatalf("expected scale_d3d11 zero-copy + fallback candidates for NVENC, got %d", len(nvCands))
 	}

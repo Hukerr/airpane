@@ -25,6 +25,9 @@ const (
 	pacerMaxBurstBytes = 16 * 1200
 	pacerBatchPkts     = 12
 	pacerMinSleep      = 600 * time.Microsecond
+	// Windows often wakes a sleeping sender slightly late. Advance
+	// each absolute deadline by a fixed margin, never once per packet.
+	pacerWakeMargin    = pacerMinSleep / 2
 	pacerMaxSingleWait = 1500 * time.Microsecond
 	pacerMaxFrameWait  = 6 * time.Millisecond
 )
@@ -108,6 +111,11 @@ func (p *rtpBurstPacer) ComputeWait(ts uint32, pktBytes int) time.Duration {
 	pacingKbps := min(max(int64(p.bitrateKbps)*7/2, 24000), 200000)
 	due := time.Duration(int64(p.frameBytes-p.freeBytes) * 8 * 1_000_000 / pacingKbps)
 	wait := min(due, p.frameBudget()) - elapsed
+	if p.bitrateKbps >= 24000 {
+		// Avoid an extra short sleep at the tail of a high-rate frame.
+		// Keep the original pacing for lower-rate Wi-Fi links.
+		wait -= pacerWakeMargin
+	}
 	if wait < pacerMinSleep {
 		return 0
 	}

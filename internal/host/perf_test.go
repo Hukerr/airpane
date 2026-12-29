@@ -71,6 +71,45 @@ func TestPacerBudgetsForLANFrames(t *testing.T) {
 	}
 }
 
+func TestPacerHighRateDeadline(t *testing.T) {
+	// A fixed clock plus a timer overshoot. The wake margin applies once
+	// per deadline, even across multiple batches, and not on Wi-Fi.
+	for _, kbps := range []int{8000, 50000, 80000} {
+		p := newRTPBurstPacer(kbps, 60)
+		start := time.Unix(1, 0)
+		now := start
+		p.nowFn = func() time.Time { return now }
+		count := 0
+		p.sleepFn = func(wait time.Duration) {
+			if wait < pacerMinSleep || wait > pacerMaxSingleWait {
+				t.Fatalf("out-of-range sleep %s", wait)
+			}
+			if kbps == 8000 {
+				if count == 0 && wait != pacerMaxSingleWait {
+					t.Fatalf("lower rate was advanced: %s", wait)
+				}
+			} else {
+				// Simulate a 300µs late wake. A full batch must remain
+				// on the byte clock without drifting ahead on each call.
+				k := min(int64(kbps)*7/2, 200000)
+				deadline := time.Duration(int64(p.frameBytes-p.freeBytes) * 8_000_000 / k)
+				got := now.Sub(start) + wait + 300*time.Microsecond
+				if got != min(deadline, p.frameBudget()) {
+					t.Fatalf("%d kbps, wait %d: got %s, deadline %s", kbps, count, got, deadline)
+				}
+			}
+			now = now.Add(wait + 300*time.Microsecond)
+			count++
+		}
+		for range 160 {
+			p.Pace(1, 1200)
+		}
+		if count < 2 || now.Sub(start) > p.frameBudget()+300*time.Microsecond {
+			t.Fatalf("pacing out of bounds: %d sleeps, %s", count, now.Sub(start))
+		}
+	}
+}
+
 func TestRTPBurstPacerWallClockBoundsAndOvershoot(t *testing.T) {
 	fakeNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	p := newRTPBurstPacer(8000, 60)

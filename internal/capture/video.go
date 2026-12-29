@@ -7,7 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -25,14 +26,15 @@ import (
 // with hardware encoding auto-selected across NVIDIA NVENC, Intel QuickSync (QSV), AMD AMF,
 // Windows MediaFoundation (MF), and hardened libx264 fallback.
 type VideoPipeline struct {
-	Display  protocol.DisplayInfo
-	Config   protocol.StreamConfig
+	Display protocol.DisplayInfo
+	Config  protocol.StreamConfig
+	// OnPacket consumes a borrowed packet synchronously. It may rewrite
+	// the header but must copy any payload it needs after returning.
 	OnPacket func(pkt *rtp.Packet)
 	OnState  func(encoderLabel string, warning string)
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
-	cmd     *exec.Cmd
 	running bool
 	stopped bool
 }
@@ -72,7 +74,7 @@ type captureCandidate struct {
 	args  []string
 }
 
-func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captureCandidate {
+func (p *VideoPipeline) buildCandidates(caps Capabilities) []captureCandidate {
 	// Hard safety clamp against real monitor refresh rate & verified backend limits
 	maxFPS, maxBR := caps.EffectiveLimits(p.Display)
 	fps := min(p.Config.FPS, maxFPS)
@@ -282,12 +284,10 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 	var (
 		encBackend      string // "nvenc" | "qsv" | "amf" | "mf" | "x264"
 		encName         string
-		payloadType     string
 		encArgsZeroCopy []string
 		encArgsCPU      []string
 	)
 	if wantHEVC {
-		payloadType = "98"
 		switch {
 		case caps.HasNVENCHEVC:
 			encBackend = "nvenc"
@@ -308,7 +308,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			encArgsCPU = buildMF(true)
 		}
 	} else {
-		payloadType = "96"
 		switch {
 		case caps.HasNVENC:
 			encBackend = "nvenc"
@@ -332,14 +331,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			encName = "libx264 软编"
 			encArgsCPU = x264Args
 		}
-	}
-
-	rtpOutArgs := []string{
-		"-max_delay", "0",
-		"-flush_packets", "1",
-		"-payload_type", payloadType,
-		"-f", "rtp",
-		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", rtpPort),
 	}
 
 	scaleBT709 := ",scale=out_color_matrix=bt709"
@@ -418,7 +409,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			}
 			args = append(args, gpuTiming...)
 			args = append(args, encArgsZeroCopy...)
-			args = append(args, rtpOutArgs...)
 			grabTag := "DXGI 零拷贝"
 			if isOffice {
 				grabTag = "DXGI 按需"
@@ -449,7 +439,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			}
 			args = append(args, gpuTiming...)
 			args = append(args, buildQSV(wantHEVC)...)
-			args = append(args, rtpOutArgs...)
 			grabTag := "DXGI 零拷贝"
 			if isOffice {
 				grabTag = "DXGI 按需零拷贝"
@@ -479,7 +468,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 		)
 		args = append(args, fpsModeArgs...)
 		args = append(args, encArgsCPU...)
-		args = append(args, rtpOutArgs...)
 		list = append(list, captureCandidate{
 			label: fmt.Sprintf("%s · DXGI(%s) · %s", modeTag, shortGPU(p.Display.AdapterName), encName),
 			args:  args,
@@ -505,7 +493,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-vf", gdiVF,
 		}
 		gdiArgs = append(gdiArgs, encArgsCPU...)
-		gdiArgs = append(gdiArgs, rtpOutArgs...)
 		list = append(list, captureCandidate{
 			label: fmt.Sprintf("%s · GDI · %s", modeTag, encName),
 			args:  gdiArgs,
@@ -535,7 +522,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-vf", gdiVF,
 		}
 		mfGdi = append(mfGdi, mfHevcArgs...)
-		mfGdi = append(mfGdi, rtpOutArgs...)
 		list = append(list, captureCandidate{
 			label: fmt.Sprintf("%s · GDI · hevc_mf 备选", modeTag),
 			args:  mfGdi,
@@ -557,7 +543,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			}
 			dxSW = append(dxSW, fpsModeArgs...)
 			dxSW = append(dxSW, x264Args...)
-			dxSW = append(dxSW, rtpOutArgs...)
 			list = append(list, captureCandidate{
 				label: "DXGI · libx264 软编兜底",
 				args:  dxSW,
@@ -578,7 +563,6 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities, rtpPort int) []captur
 			"-vf", gdiVF,
 		}
 		swArgs = append(swArgs, x264Args...)
-		swArgs = append(swArgs, rtpOutArgs...)
 		list = append(list, captureCandidate{
 			label: "GDI · libx264 软编兜底",
 			args:  swArgs,
@@ -626,18 +610,8 @@ func (p *VideoPipeline) Start(parentCtx context.Context) error {
 			p.mu.Unlock()
 		}()
 
-		udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			if p.OnState != nil {
-				p.OnState("启动失败", err.Error())
-			}
-			return
-		}
-		_ = udpConn.SetReadBuffer(4 * 1024 * 1024)
-		defer udpConn.Close()
-
-		rtpPort := udpConn.LocalAddr().(*net.UDPAddr).Port
-		candidates := p.buildCandidates(caps, rtpPort)
+		candidates := p.buildCandidates(caps)
+		legacy := false
 
 		// Self-healing supervisor loop: recovers automatically from fullscreen game mode switches,
 		// UAC secure desktop prompts, or temporary Win+L lock/unlock without ever giving up permanently!
@@ -648,7 +622,27 @@ func (p *VideoPipeline) Start(parentCtx context.Context) error {
 					return
 				}
 				cand := candidates[idx]
-				emitted, errMsg := p.runCandidate(ctx, caps.FFmpegPath, udpConn, cand)
+				var out videoOutput
+				var err error
+				if !legacy {
+					out, err = openVideoPipe()
+					legacy = err != nil
+				}
+				if legacy {
+					out, err = openVideoUDP()
+					if err != nil {
+						if p.OnState != nil {
+							p.OnState("启动失败", err.Error())
+						}
+						return
+					}
+				}
+				emitted, errMsg, incompatible := p.runCandidate(ctx, caps.FFmpegPath, cand, out)
+				if !legacy && incompatible {
+					// Retry this same encoder before changing GPU or capture mode.
+					legacy = true
+					continue
+				}
 				if ctx.Err() != nil {
 					return
 				}
@@ -686,139 +680,113 @@ func (p *VideoPipeline) Start(parentCtx context.Context) error {
 	return nil
 }
 
-func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, udpConn *net.UDPConn, cand captureCandidate) (bool, string) {
+func (p *VideoPipeline) runCandidate(ctx context.Context, ffmpegPath string, cand captureCandidate, out videoOutput) (emitted bool, warning string, incompatible bool) {
+	defer out.reader.Close()
+	pipe := out.writer != nil
+	if pipe {
+		defer out.writer.Close()
+	}
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
-
-	cmd := exec.CommandContext(runCtx, ffmpegPath, cand.args...)
+	hevc := strings.EqualFold(p.Config.Codec, "h265") || strings.EqualFold(p.Config.Codec, "hevc")
+	args := append(cand.args, out.args(hevc)...)
+	cmd := exec.CommandContext(runCtx, ffmpegPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow | aboveNormalPriorityClass}
-
+	if pipe {
+		cmd.Stdout = out.writer
+	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return false, err.Error()
+		return false, err.Error(), false
 	}
-	// Clear any prior deadline BEFORE launching cmd and watcher goroutines so a fast FFmpeg
-	// exit can NEVER race with SetReadDeadline(time.Time{}) and deadlock udpConn.Read forever!
-	_ = udpConn.SetReadDeadline(time.Time{})
-
 	if err := winapi.StartOrdinary(cmd); err != nil {
-		return false, err.Error()
+		_ = stderr.Close()
+		return false, err.Error(), false
+	}
+	if pipe {
+		// Only FFmpeg can keep the pipe open now. Its exit delivers EOF
+		// after all complete messages, including the last frame.
+		_ = out.writer.Close()
 	}
 	AssignChildProcess(cmd)
 
-	p.mu.Lock()
-	p.cmd = cmd
-	alreadyStopped := p.stopped
-	p.mu.Unlock()
-	if alreadyStopped {
-		_ = cmd.Process.Kill()
-	}
-
 	var errLines []string
-	var errMu sync.Mutex
-	stderrDone := make(chan struct{})
-	procDone := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		defer close(stderrDone)
+		defer close(done)
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line != "" {
-				errMu.Lock()
-				if len(errLines) > 8 {
+			if line := strings.TrimSpace(sc.Text()); line != "" {
+				if len(errLines) >= 8 {
 					errLines = errLines[1:]
 				}
 				errLines = append(errLines, line)
-				errMu.Unlock()
 			}
 		}
-	}()
-	go func() {
-		// Drain stderr pipe BEFORE cmd.Wait() per Go os/exec StderrPipe contract!
-		<-stderrDone
+		if sc.Err() != nil {
+			// Long diagnostics must not leave the child blocked on stderr.
+			_, _ = io.Copy(io.Discard, stderr)
+		}
 		_ = cmd.Wait()
-		close(procDone)
-		_ = udpConn.SetReadDeadline(time.Now())
-	}()
-	// Immediately unblock udpConn.Read on context cancel so Stop()/switch_display returns in < 5ms
-	go func() {
-		select {
-		case <-runCtx.Done():
-			_ = udpConn.SetReadDeadline(time.Now())
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		case <-procDone:
+		if !pipe {
+			_ = out.reader.Close()
 		}
 	}()
-
-	emittedFirst := false
-	firstPacketDeadline := time.Now().Add(4 * time.Second)
-	buf := make([]byte, 2048)
-	var pkt rtp.Packet
-	_ = udpConn.SetReadDeadline(time.Now().Add(280 * time.Millisecond))
-
-	for {
-		select {
-		case <-procDone:
-			goto doneRead
-		case <-runCtx.Done():
-			goto doneRead
-		default:
-		}
-		n, err := udpConn.Read(buf)
-		if err != nil {
-			select {
-			case <-procDone:
-				goto doneRead
-			case <-runCtx.Done():
-				goto doneRead
-			default:
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					// A hung encoder can stay alive without delivering a single RTP packet.
-					// Refresh the deadline only after an actual timeout, instead of touching
-					// the netpoller timer heap for every packet in a live stream.
-					if !emittedFirst && time.Now().After(firstPacketDeadline) {
-						goto doneRead
-					}
-					_ = udpConn.SetReadDeadline(time.Now().Add(280 * time.Millisecond))
-					continue
-				}
-				goto doneRead
-			}
-		}
-
-		pkt = rtp.Packet{}
-		if err := pkt.Unmarshal(buf[:n]); err != nil {
-			continue
-		}
-		if !emittedFirst {
-			emittedFirst = true
-			// Once the encoder has produced a packet, let the read block indefinitely.
-			// Process exit and context cancellation still wake it through procDone and
-			// the teardown watcher, while the pre-first-packet watchdog stays bounded.
-			_ = udpConn.SetReadDeadline(time.Time{})
-			if p.OnState != nil {
-				p.OnState(cand.label, "")
-			}
-		}
-		if p.OnPacket != nil {
-			p.OnPacket(&pkt)
-		}
-	}
-doneRead:
-
+	emitted, incompatible = p.readVideo(runCtx, cand.label, out, hevc)
 	runCancel()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-	<-procDone
-	_ = udpConn.SetReadDeadline(time.Time{})
+	<-done
+	warning = strings.Join(errLines, " | ")
+	return emitted, warning, pipe && ctx.Err() == nil && (incompatible || (!emitted && unsupportedVideoPipe(warning)))
+}
 
-	errMu.Lock()
-	msg := strings.Join(errLines, " | ")
-	errMu.Unlock()
-	return emittedFirst, msg
+func (p *VideoPipeline) readVideo(ctx context.Context, label string, out videoOutput, hevc bool) (emitted, incompatible bool) {
+	// A static desktop can stay silent indefinitely. Stop must not wait for
+	// another frame, a polling interval or the encoder to exit.
+	stop := context.AfterFunc(ctx, func() { _ = out.reader.Close() })
+	defer stop()
+	pipe := out.writer != nil
+	size := 2048
+	if pipe {
+		size = localPacketSize(hevc)
+	}
+	buf := make([]byte, size)
+	split := videoSplitter{hevc: hevc, sink: p.OnPacket}
+	var pkt rtp.Packet
+	if err := out.reader.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		return false, pipe && ctx.Err() == nil
+	}
+	for ctx.Err() == nil {
+		n, err := out.reader.Read(buf)
+		if err != nil {
+			// An oversized or split write means this FFmpeg cannot supply
+			// one RTP datagram per stdout write. Never forward partial data.
+			return emitted, pipe && ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed)
+		}
+		if ctx.Err() != nil {
+			return emitted, false
+		}
+		if pipe {
+			if !split.push(buf[:n]) {
+				return emitted, true
+			}
+		} else {
+			pkt = rtp.Packet{}
+			if pkt.Unmarshal(buf[:n]) != nil {
+				continue
+			}
+			if p.OnPacket != nil {
+				p.OnPacket(&pkt)
+			}
+		}
+		if !emitted {
+			emitted = true
+			_ = out.reader.SetReadDeadline(time.Time{})
+			if p.OnState != nil {
+				p.OnState(label, "")
+			}
+		}
+	}
+	return emitted, false
 }
 
 // Stop terminates the running FFmpeg capture/encode process cleanly.
@@ -826,13 +794,9 @@ func (p *VideoPipeline) Stop() {
 	p.mu.Lock()
 	p.stopped = true
 	cancel := p.cancel
-	cmd := p.cmd
 	p.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
 	}
 }
