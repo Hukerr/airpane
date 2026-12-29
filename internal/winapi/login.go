@@ -185,6 +185,22 @@ func ManagedHostPath() (string, error) {
 
 const hostFolderPolicy = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
 
+// CheckUpdateLocation keeps a privileged update and its rollback image
+// inside the same protected folder as the installed tray process.
+func CheckUpdateLocation(exe string) error {
+	if !IsCurrentProcessElevated() {
+		return nil
+	}
+	target, err := ManagedHostPath()
+	if err != nil || !strings.EqualFold(exe, target) {
+		return windows.ERROR_ACCESS_DENIED
+	}
+	if err := checkHostDirectory(filepath.Dir(exe)); err != nil {
+		return err
+	}
+	return checkHostDirectory(exe + ".quietshift")
+}
+
 func checkHostDirectory(dir string) error {
 	return ensureHostDirectory(dir, hostFolderPolicy)
 }

@@ -4,7 +4,6 @@ package updater
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,13 +12,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"airpane/internal/protocol"
@@ -89,7 +85,6 @@ type Manager struct {
 	expandedBase string
 	webBase      string
 	metaCli      *http.Client
-	dlCli        *http.Client
 
 	mu              sync.RWMutex
 	lastInfo        *UpdateInfo
@@ -97,9 +92,8 @@ type Manager struct {
 	lastCheckedAt   time.Time
 	apiBlockedUntil time.Time
 	progress        ProgressState
-	busy            bool
-	cancelApply     context.CancelFunc
-	relaunchArgs    []string
+	wake            chan struct{}
+	ready           *Upgrade
 }
 
 func NewManager() *Manager {
@@ -110,29 +104,11 @@ func NewManager() *Manager {
 		expandedBase: ExpandedAssetsBase,
 		webBase:      GitHubWebBase,
 		metaCli:      &http.Client{Timeout: 12 * time.Second, Transport: netTr},
-		dlCli:        &http.Client{Timeout: 0, Transport: netTr},
+		wake:         make(chan struct{}, 1),
 		progress: ProgressState{
 			Stage:   "idle",
 			Message: "就绪",
 		},
-	}
-}
-
-// SetRelaunchArgs records original daemon CLI flags (e.g. --tray, --port, --config)
-// so self-update relaunches the new AirPane.exe with identical operational behavior.
-func (m *Manager) SetRelaunchArgs(args []string) {
-	m.mu.Lock()
-	m.relaunchArgs = append([]string(nil), args...)
-	m.mu.Unlock()
-}
-
-// Cancel aborts an in-progress update download cleanly.
-func (m *Manager) Cancel() {
-	m.mu.Lock()
-	c := m.cancelApply
-	m.mu.Unlock()
-	if c != nil {
-		c()
 	}
 }
 
@@ -583,246 +559,6 @@ func (m *Manager) probeDirectReleaseAsset(ctx context.Context, tagName, userAgen
 	return nil
 }
 
-// StartApply downloads the verified binary, atomically swaps the running AirPane.exe,
-// schedules a detached restart, and invokes onReadyToQuit so the old daemon exits cleanly.
-func (m *Manager) StartApply(force bool, onReadyToQuit func()) error {
-	m.mu.Lock()
-	if m.busy {
-		m.mu.Unlock()
-		return fmt.Errorf("更新正在进行中")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m.busy = true
-	m.cancelApply = cancel
-	extraArgs := append([]string(nil), m.relaunchArgs...)
-	m.progress = ProgressState{Stage: "checking", Message: "正在获取最新版本信息..."}
-	m.mu.Unlock()
-
-	go func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				m.setProgress(ProgressState{Stage: "error", Error: fmt.Sprintf("更新异常: %v", rec), Message: "更新异常中止"})
-			}
-			cancel()
-			m.mu.Lock()
-			m.busy = false
-			m.cancelApply = nil
-			m.mu.Unlock()
-		}()
-
-		var info UpdateInfo
-		var err error
-		if !force {
-			if cached, ok := m.recentUpdateInfo(2 * time.Minute); ok {
-				info = cached
-			}
-		}
-		if info.DownloadURL == "" {
-			info, err = m.Check(ctx)
-			if err != nil {
-				m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "检查更新失败"})
-				return
-			}
-		}
-		if info.DownloadURL == "" {
-			m.setProgress(ProgressState{Stage: "error", Error: "未在 GitHub Releases 找到 AirPane.exe 安装包", Message: "无可用更新包"})
-			return
-		}
-		if !force && !info.HasUpdate {
-			m.setProgress(ProgressState{Stage: "idle", Percent: 100, Message: "当前已是最新版本 v" + info.CurrentVersion})
-			return
-		}
-
-		exePath, err := os.Executable()
-		if err != nil {
-			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "无法定位当前程序路径"})
-			return
-		}
-
-		// Reserve a unique download file without truncating existing files.
-		tmpPath := fmt.Sprintf("%s.%d.update.tmp", exePath, os.Getpid())
-
-		m.setProgress(ProgressState{
-			Stage:      "downloading",
-			TotalBytes: info.AssetSize,
-			Message:    fmt.Sprintf("正在下载 AirPane v%s...", info.LatestVersion),
-		})
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-		if err != nil {
-			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "创建下载请求失败"})
-			return
-		}
-		req.Header.Set("User-Agent", "AirPane/"+protocol.Version)
-
-		resp, err := m.dlCli.Do(req)
-		if err != nil {
-			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "下载失败，请检查网络"})
-			return
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			m.setProgress(ProgressState{Stage: "error", Error: fmt.Sprintf("HTTP %d", resp.StatusCode), Message: "下载链接响应异常"})
-			return
-		}
-
-		total := resp.ContentLength
-		if total <= 0 {
-			total = info.AssetSize
-		}
-
-		out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
-		if err != nil {
-			m.setProgress(ProgressState{Stage: "error", Error: "请将程序放在可写目录，并检查是否已有同名更新文件：" + err.Error(), Message: "写入临时文件失败"})
-			return
-		}
-
-		// 35-second read stall watchdog so a hung TCP socket never wedges m.busy permanently
-		stallTimer := time.AfterFunc(35*time.Second, cancel)
-		defer stallTimer.Stop()
-
-		hasher := sha256.New()
-		buf := make([]byte, 128*1024)
-		var downloaded int64
-		var lastBytes int64
-		lastTick := time.Now()
-		var speed float64
-
-		for {
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				stallTimer.Reset(35 * time.Second)
-				if _, werr := out.Write(buf[:n]); werr != nil {
-					_ = out.Close()
-					_ = os.Remove(tmpPath)
-					m.setProgress(ProgressState{Stage: "error", Error: werr.Error(), Message: "写入磁盘失败"})
-					return
-				}
-				_, _ = hasher.Write(buf[:n])
-				downloaded += int64(n)
-
-				now := time.Now()
-				dt := now.Sub(lastTick).Seconds()
-				if dt >= 0.15 {
-					inst := float64(downloaded-lastBytes) / dt
-					if speed == 0 {
-						speed = inst
-					} else {
-						speed = speed*0.5 + inst*0.5
-					}
-					pct := 0
-					if total > 0 {
-						pct = int(min(99, (downloaded*100)/total))
-					}
-					m.setProgress(ProgressState{
-						Stage:           "downloading",
-						Percent:         pct,
-						DownloadedBytes: downloaded,
-						TotalBytes:      total,
-						SpeedBps:        speed,
-						Message:         fmt.Sprintf("正在下载 v%s...", info.LatestVersion),
-					})
-					lastTick = now
-					lastBytes = downloaded
-				}
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				_ = out.Close()
-				_ = os.Remove(tmpPath)
-				m.setProgress(ProgressState{Stage: "error", Error: rerr.Error(), Message: "下载中断或超时"})
-				return
-			}
-		}
-		stallTimer.Stop()
-		if err := out.Close(); err != nil {
-			_ = os.Remove(tmpPath)
-			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "保存文件失败"})
-			return
-		}
-
-		// Step 2: Verify PE header + SHA-256 integrity
-		m.setProgress(ProgressState{
-			Stage:           "verifying",
-			Percent:         100,
-			DownloadedBytes: downloaded,
-			TotalBytes:      total,
-			Message:         "正在校验安装包完整性 (SHA-256)...",
-		})
-
-		if err := verifyPEAndHash(tmpPath, info.SHA256, hasher.Sum(nil)); err != nil {
-			_ = os.Remove(tmpPath)
-			m.setProgress(ProgressState{Stage: "error", Error: err.Error(), Message: "安装包校验失败，已中止更新"})
-			return
-		}
-
-		// Step 3: Atomic NTFS self-swap (Windows permits renaming a running exe on the same volume!)
-		m.setProgress(ProgressState{
-			Stage:           "applying",
-			Percent:         100,
-			DownloadedBytes: downloaded,
-			TotalBytes:      total,
-			Message:         "校验通过，正在原地替换新版本...",
-		})
-
-		oldPath := fmt.Sprintf("%s.%d.old", exePath, os.Getpid())
-		if _, statErr := os.Lstat(oldPath); !os.IsNotExist(statErr) {
-			_ = os.Remove(tmpPath)
-			m.setProgress(ProgressState{Stage: "error", Error: "更新备份已存在，请重新启动后再试", Message: "未替换当前程序"})
-			return
-		}
-		if err := os.Rename(exePath, oldPath); err != nil {
-			_ = os.Remove(tmpPath)
-			m.setProgress(ProgressState{Stage: "error", Error: "无法替换当前程序: " + err.Error(), Message: "替换失败"})
-			return
-		}
-		if err := os.Rename(tmpPath, exePath); err != nil {
-			// Roll back immediately so the app is never missing!
-			_ = os.Rename(oldPath, exePath)
-			_ = os.Remove(tmpPath)
-			m.setProgress(ProgressState{Stage: "error", Error: "写入新程序失败（已自动回滚）: " + err.Error(), Message: "替换失败已回滚"})
-			return
-		}
-
-		// Step 4: Spawn the freshly swapped AirPane.exe with retry; roll back if launch fails so host never goes offline!
-		var launchErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if launchErr = spawnDetachedRelaunch(exePath, os.Getpid(), extraArgs); launchErr == nil {
-				break
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
-		if launchErr != nil {
-			_ = os.Rename(exePath, tmpPath)
-			_ = os.Rename(oldPath, exePath)
-			_ = os.Remove(tmpPath)
-			m.setProgress(ProgressState{
-				Stage:   "error",
-				Error:   "启动新版本失败（已自动回滚到当前版本）: " + launchErr.Error(),
-				Message: "启动新版本失败已回滚",
-			})
-			return
-		}
-
-		m.setProgress(ProgressState{
-			Stage:           "restarting",
-			Percent:         100,
-			DownloadedBytes: downloaded,
-			TotalBytes:      total,
-			Message:         fmt.Sprintf("已更新至 v%s，正在自动重启 AirPane...", info.LatestVersion),
-		})
-
-		time.Sleep(350 * time.Millisecond)
-		if onReadyToQuit != nil {
-			onReadyToQuit()
-		}
-	}()
-	return nil
-}
-
 func shortHex(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -864,23 +600,4 @@ func buildRelaunchCommand(exePath string, oldPID int, extraArgs []string) (strin
 	}
 	args = append(args, extraArgs...)
 	return exePath, args
-}
-
-func spawnDetachedRelaunch(exePath string, oldPID int, extraArgs []string) error {
-	name, args := buildRelaunchCommand(exePath, oldPID, extraArgs)
-	// Try CREATE_BREAKAWAY_FROM_JOB first so external job objects don't kill the relaunched binary;
-	// fall back cleanly if breakaway is denied by parent job policy.
-	const baseFlags = 0x00000200 | 0x00000008 // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
-	const breakaway = 0x01000000              // CREATE_BREAKAWAY_FROM_JOB
-
-	cmd := exec.Command(name, args...)
-	cmd.Dir = filepath.Dir(exePath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: baseFlags | breakaway}
-	if err := cmd.Start(); err == nil {
-		return nil
-	}
-	cmd2 := exec.Command(name, args...)
-	cmd2.Dir = filepath.Dir(exePath)
-	cmd2.SysProcAttr = &syscall.SysProcAttr{CreationFlags: baseFlags}
-	return cmd2.Start()
 }

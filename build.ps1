@@ -14,7 +14,7 @@ $versionedExe = "dist\AirPane-v$version.exe"
 New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
 Write-Host "[1/1] Building dist/AirPane.exe & $versionedExe (v$version) ..." -ForegroundColor Cyan
-go build -trimpath -ldflags="-H=windowsgui" -o $versionedExe .\cmd\airpane
+go build -trimpath -ldflags="-H=windowsgui -X airpane/internal/updater.releaseBuild=$version" -o $versionedExe .\cmd\airpane
 if ($LASTEXITCODE -ne 0) {
     throw "go build failed with exit code $LASTEXITCODE"
 }

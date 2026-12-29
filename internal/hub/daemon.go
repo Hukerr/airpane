@@ -1303,7 +1303,6 @@ func RunDaemonWithReady(srv *host.Server, launch DashboardLaunch, relaunchArgs [
 	go winapi.CleanupStaleWebViewDirs(wv2Base)
 
 	upd := updater.NewManager()
-	upd.SetRelaunchArgs(relaunchArgs)
 
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
@@ -2174,38 +2173,25 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true, "host": d.srv.Snapshot(true)})
 	})
 
-	// In-app GitHub Releases auto-updater endpoints
-	mux.HandleFunc("/api/hub/update/check", func(w http.ResponseWriter, r *http.Request) {
-		info, err := d.upd.Check(r.Context())
-		prog, _ := d.upd.Status()
+	// Both controls request the same signed feed. A manual check cannot force
+	// activation or bypass a busy session or a quarantined version.
+	requestUpdate := func(w http.ResponseWriter, r *http.Request) {
+		err := d.upd.Request()
+		prog, info := d.upd.Status()
 		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "progress": prog, "current_version": protocol.Version})
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "progress": prog})
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "info": info, "progress": prog})
-	})
+	}
+	mux.HandleFunc("/api/hub/update/check", requestUpdate)
 
 	mux.HandleFunc("/api/hub/update/status", func(w http.ResponseWriter, r *http.Request) {
 		prog, info := d.upd.Status()
 		writeJSON(w, map[string]any{"ok": true, "progress": prog, "info": info, "current_version": protocol.Version})
 	})
 
-	mux.HandleFunc("/api/hub/update/apply", func(w http.ResponseWriter, r *http.Request) {
-		if !d.adminMu.TryLock() {
-			writeJSON(w, map[string]any{"ok": false, "error": "正在切换本机权限，请稍后重试"})
-			return
-		}
-		defer d.adminMu.Unlock()
-		var req struct {
-			Force bool `json:"force"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := d.upd.StartApply(req.Force, d.triggerQuit); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true})
-	})
+	mux.HandleFunc("/api/hub/update/apply", requestUpdate)
 
 	mux.HandleFunc("/api/hub/open-url", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

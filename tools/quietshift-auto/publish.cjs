@@ -142,7 +142,9 @@ function bundle(root,tag,output,key) {
     fs.renameSync(path.join(tmp,'blocks'),path.join(tmp,'base.qsapp.blocks'));
     fs.writeFileSync(path.join(tmp,'base.qsapp'),build.record.body);
     save(path.join(tmp,CONFIG),build.config);
-    for (const f of ['common.cjs','start.cjs','sdk','LICENSE']) {
+    for (const f of ['common.cjs','start.cjs','sdk','LICENSE',
+      'diagnostics/index.cjs','diagnostics/issue.cjs','diagnostics/reason.cjs',
+      'diagnostics/journal.cjs','diagnostics/prompt.cjs','diagnostics/prompt.ps1']) {
       fs.cpSync(path.join(__dirname,f),path.join(tmp,f),{recursive:true});
     }
     fs.renameSync(tmp,dest);

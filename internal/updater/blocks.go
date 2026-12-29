@@ -1,0 +1,283 @@
+//go:build windows
+
+package updater
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"airpane/internal/winapi"
+)
+
+type sourceFunc func(context.Context, string, int) ([]byte, error)
+type httpFailure int
+
+func (h httpFailure) Error() string { return fmt.Sprintf("HTTP %d", int(h)) }
+
+func (c channel) source() sourceFunc {
+	tr := winapi.NewInternetTransport()
+	tr.DisableCompression = true
+	cli := &http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return func(ctx context.Context, name string, bound int) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+name, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("User-Agent", "AirPane-QuietShift/1")
+		if name == "latest.qsu" {
+			req.Header.Set("Cache-Control", "no-cache")
+		}
+		res, err := cli.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return nil, httpFailure(res.StatusCode)
+		}
+		enc := res.Header.Get("Content-Encoding")
+		if res.ContentLength > int64(bound) || res.Header.Get("Content-Range") != "" || enc != "" && !strings.EqualFold(enc, "identity") {
+			return nil, errIntegrity
+		}
+		data, err := io.ReadAll(io.LimitReader(res.Body, int64(bound)+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > bound || res.ContentLength >= 0 && res.ContentLength != int64(len(data)) {
+			return nil, errIntegrity
+		}
+		return data, nil
+	}
+}
+
+// Same cut points as Auto's frozen gear codec. Index the currently running
+// image once per update. Re-read and authenticate every reused range.
+func localParts(f *os.File) map[string]int64 {
+	found := make(map[string]int64)
+	if f == nil {
+		return found
+	}
+	var gear [256]uint32
+	for i := range gear {
+		h := sha256.Sum256([]byte("quietshift/gear/1/" + strconv.Itoa(i)))
+		gear[i] = binary.LittleEndian.Uint32(h[:])
+	}
+	buf := make([]byte, maxBlock)
+	for offset := int64(0); offset < maxImage; {
+		n, err := f.ReadAt(buf, offset)
+		if n == 0 || err != nil && err != io.EOF {
+			break
+		}
+		if n > minBlock {
+			var roll uint32
+			for i := minBlock - 32; i < n; i++ {
+				roll = roll<<1 + gear[buf[i]]
+				if i+1 >= minBlock && roll&0x3ffff == 0 {
+					n = i + 1
+					break
+				}
+			}
+		}
+		found[sha(buf[:n])] = offset
+		offset += int64(n)
+	}
+	return found
+}
+
+func safeDir(dir string) error {
+	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return errIntegrity
+	}
+	return nil
+}
+
+func readSmall(path string, limit int) ([]byte, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > int64(limit) {
+		return nil, errIntegrity
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err == nil && int64(len(b)) != st.Size() {
+		err = errIntegrity
+	}
+	return b, err
+}
+
+func commitFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".qs-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+type transferCount struct{ Downloaded, Reused int64 }
+
+func (c transferCount) total() int64 { return c.Downloaded + c.Reused }
+
+func assemble(ctx context.Context, src sourceFunc, exe, dir string, img imageSpec, progress func(transferCount)) (string, error) {
+	cache := filepath.Join(dir, "blocks")
+	if err := safeDir(cache); err != nil {
+		return "", err
+	}
+	wanted := make(map[string]bool)
+	for _, b := range img.blocks {
+		wanted[b.hash+".qsb"] = true
+	}
+	// Prune only content-addressed files owned by this cache.
+	files, _ := os.ReadDir(cache)
+	for _, file := range files {
+		name := file.Name()
+		if !wanted[name] && file.Type().IsRegular() && strings.HasSuffix(name, ".qsb") && validDigest(strings.TrimSuffix(name, ".qsb")) {
+			_ = os.Remove(filepath.Join(cache, name))
+		}
+	}
+	old, err := os.Open(exe)
+	if err != nil {
+		return "", err
+	}
+	defer old.Close()
+	found := localParts(old)
+	f, err := os.CreateTemp(dir, "candidate-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	complete := false
+	defer func() {
+		f.Close()
+		if !complete {
+			os.Remove(f.Name())
+		}
+	}()
+	h := sha256.New()
+	buf := make([]byte, maxBlock)
+	var counts transferCount
+	for _, b := range img.blocks {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		var data []byte
+		if off, ok := found[b.hash]; ok {
+			if _, err := old.ReadAt(buf[:b.size], off); err == nil && sha(buf[:b.size]) == b.hash {
+				data = buf[:b.size]
+			}
+		}
+		name := b.hash + ".qsb"
+		file := filepath.Join(cache, name)
+		if data == nil {
+			if saved, err := readSmall(file, b.size); err == nil && len(saved) == b.size && sha(saved) == b.hash {
+				data = saved
+			}
+		}
+		if data != nil {
+			counts.Reused += int64(len(data))
+		} else {
+			data, err = src(ctx, "blocks/"+name, b.size)
+			if err != nil {
+				return "", err
+			}
+			if len(data) != b.size || sha(data) != b.hash {
+				return "", errIntegrity
+			}
+			if err := commitFile(file, data); err != nil {
+				return "", err
+			}
+			counts.Downloaded += int64(len(data))
+		}
+		if _, err = f.Write(data); err != nil {
+			return "", err
+		}
+		h.Write(data)
+		progress(counts)
+	}
+	if counts.total() != img.size || hex.EncodeToString(h.Sum(nil)) != img.hash {
+		return "", errIntegrity
+	}
+	if err = f.Sync(); err != nil {
+		return "", err
+	}
+	if err = f.Close(); err != nil {
+		return "", err
+	}
+	if err = validateImage(f.Name(), img); err != nil {
+		return "", err
+	}
+	complete = true
+	return f.Name(), nil
+}
+
+func fileHash(path string) (string, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() || st.Size() > maxImage {
+		return "", errIntegrity
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, maxImage+1))
+	if err != nil {
+		return "", err
+	}
+	if n != st.Size() {
+		return "", errIntegrity
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func validateImage(path string, img imageSpec) error {
+	sum, err := fileHash(path)
+	if err != nil {
+		return err
+	}
+	if sum != img.hash {
+		return errIntegrity
+	}
+	product, v := winapi.AppVersion(path)
+	if product != "AirPane" || v != versionName(img.serial) {
+		return errIdentity
+	}
+	return nil
+}
