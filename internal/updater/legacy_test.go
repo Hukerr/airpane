@@ -13,6 +13,36 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestControlLoginUpdateCopies(t *testing.T) {
+	const exe = "test directory/AirPane (2).exe"
+	const dest = "managed/AirPane.exe"
+	for _, tt := range []struct {
+		backup, installed, product string
+		want                       bool
+	}{
+		{"1.4.0", "1.4.0", "AirPane", true},
+		{"1.4.0", "", "AirPane", false},
+		{"", "1.4.0", "AirPane", false},
+		{"1.3.2", "1.4.0", "AirPane", false},
+		{"1.4.0", "1.4.1", "AirPane", false},
+		{"1.4.0", "1.4.0", "other", false},
+	} {
+		read := func(path string) (string, string) {
+			switch path {
+			case exe + ".42.old":
+				return "AirPane", tt.backup
+			case dest:
+				return tt.product, tt.installed
+			default:
+				return "", ""
+			}
+		}
+		if retryControlCopy(exe, 42, dest, read) != tt.want || retryControlCopy(exe, 43, dest, read) {
+			t.Fatalf("wrong recovery offer: %+v", tt)
+		}
+	}
+}
+
 func TestLegacyRecognition(t *testing.T) {
 	for _, name := range []string{"AirPane.exe", "AirPane(2).exe", "AirPane (1).exe", "AirPane-v0.5.12-beta.exe", "AirPane-v1.1.0 (1).exe", "SaveMMHost.exe", "savemm-host.exe", "SaveMM-client.exe"} {
 		if !appName.MatchString(name) {

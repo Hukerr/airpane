@@ -293,6 +293,13 @@ func main() {
 		defer guard.Release()
 	}
 
+	// The updater restarts the EXE with --wait-pid and the old startup flags.
+	// Restore the dashboard for this interactive update, not at every logon.
+	updatePID := 0
+	if !*controlSwitch && *adminRestart == 0 {
+		updatePID = *waitPID
+	}
+	launch := hub.DashboardStart(*tray, *controlSwitch, updatePID)
 	// Child windows and independent test instances never touch updater files.
 	if !*controlSwitch && *adminRestart == 0 && *configPath == "" {
 		updater.CleanupOldBinary()
@@ -300,7 +307,7 @@ func main() {
 
 	// If the UAC policy later changes, never silently launch the managed
 	// desktop and encoders with a full administrator token.
-	if (*tray || *controlSwitch) && winapi.IsCurrentProcessElevated() {
+	if (*tray || *controlSwitch || updatePID > 0) && winapi.IsCurrentProcessElevated() {
 		exe, exeErr := os.Executable()
 		dest, destErr := winapi.ManagedHostPath()
 		if exeErr == nil && destErr == nil && strings.EqualFold(exe, dest) {
@@ -353,7 +360,7 @@ func main() {
 	if *configPath != "" {
 		relaunchArgs = append(relaunchArgs, "--config", *configPath)
 	}
-	if err := hub.RunDaemonWithReady(srv, *tray, relaunchArgs, finishUpgrade); err != nil {
+	if err := hub.RunDaemonWithReady(srv, launch, relaunchArgs, finishUpgrade); err != nil {
 		log.Fatalf("AirPane 启动失败: %v", err)
 	}
 }

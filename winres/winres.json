@@ -42,22 +42,22 @@
           "0409": {
             "CompanyName": "AirPane Open Source (github.com/Hukerr/airpane)",
             "FileDescription": "AirPane - LAN Remote Desktop & File Transfer",
-            "FileVersion": "1.4.1-beta",
+            "FileVersion": "1.4.1",
             "InternalName": "AirPane",
             "LegalCopyright": "Copyright (c) 2026 Hukerr (MIT License)",
             "OriginalFilename": "AirPane.exe",
             "ProductName": "AirPane",
-            "ProductVersion": "1.4.1-beta"
+            "ProductVersion": "1.4.1"
           },
           "0804": {
             "CompanyName": "AirPane 开源项目 (github.com/Hukerr/airpane)",
             "FileDescription": "AirPane · 局域网远程桌面与双栏文件传输",
-            "FileVersion": "1.4.1-beta",
+            "FileVersion": "1.4.1",
             "InternalName": "AirPane",
             "LegalCopyright": "Copyright (c) 2026 Hukerr (MIT License)",
             "OriginalFilename": "AirPane.exe",
             "ProductName": "AirPane",
-            "ProductVersion": "1.4.1-beta"
+            "ProductVersion": "1.4.1"
           }
         }
       }

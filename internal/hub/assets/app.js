@@ -1608,14 +1608,36 @@ async function checkForUpdates(silent = false) {
 
 async function startAutoUpdate() {
   if (app.loginPending || app.adminPending || app.updateActive) return;
-  if (!window.confirm('更新后 AirPane 将自动重启，当前远控和文件传输会中断。更新时将清理可识别的旧版程序，保留设置和配对记录。现在更新吗？')) return;
-  const res = await apiPost('/api/hub/update/apply', { force: false });
-  if (!res.ok) {
-    showToast('启动更新失败：' + (res.error || ''));
-    return;
+  if (!window.confirm('更新会中断远控和文件传输。AirPane 将清理可识别的旧版程序，保留设置和配对记录，随后自动重启并打开主窗口。现在更新吗？')) return;
+  app.updateActive = true;
+  $('btnApplyUpdate').disabled = $('btnCheckUpdate').disabled = true;
+  try {
+    const res = await apiPost('/api/hub/update/apply', { force: false });
+    if (!res.ok) throw new Error(res.error || '请稍后重试');
+    showToast('正在后台下载并校验新版本...');
+    beginUpdateStatusPoll();
+  } catch (err) {
+    app.updateActive = false;
+    $('btnApplyUpdate').disabled = $('btnCheckUpdate').disabled = false;
+    showToast('启动更新失败：' + err.message);
   }
-  showToast('正在后台下载并校验新版本...');
-  beginUpdateStatusPoll();
+}
+
+// A restart can offer an action, but cannot consent on the user's behalf.
+function showStartupResult(startup, host, version) {
+  if (startup === 'updated' || startup === 'updated-retry') {
+    network.retryControl = startup === 'updated-retry' && !!host.allow_control &&
+      !host.elevated_task && !host.running_as_admin;
+    showToast('已更新到 AirPane v' + version);
+  } else if (startup === 'control-switch') {
+    if (host.running_as_admin && host.elevated_task && host.admin_login_ready && host.allow_control) {
+      showToast('完整控制已开启，可以远程操作任务管理器');
+    } else if (!host.running_as_admin && !host.elevated_task) {
+      showToast('已恢复普通权限');
+    } else {
+      showToast('请在「设置 → 安全」核对管理员窗口控制状态');
+    }
+  }
 }
 
 async function refreshState(force = false) {
@@ -1624,6 +1646,7 @@ async function refreshState(force = false) {
     const data = await apiGet('/api/hub/state' + (force ? '?refresh=1' : ''));
     if (gen !== app.discoverGen) return;
     app.hostSnap = data.host;
+    if (data.startup) showStartupResult(data.startup, data.host, data.current_version);
     app.savedDevices = data.devices || [];
     app.outgoing = data.outgoing || [];
     if (data.current_version && !app.currentVersion) {
@@ -1706,7 +1729,7 @@ async function scanDevices(background) {
 // Only a click on the dialog's confirmation button can request elevation.
 // A network change invalidates the token, including while UAC is on screen.
 const network = { access: null, checking: null, failed: false, busy: false, prompted: new Set(),
-  controlAvailable: false, offerControl: false, manual: false };
+  controlAvailable: false, offerControl: false, retryControl: false, manual: false };
 
 function canSetUpControl() {
   const h = app.hostSnap;
@@ -1715,8 +1738,9 @@ function canSetUpControl() {
     !app.pendingAction && !app.adminPending && !app.loginPending;
 }
 
-function offerFullControl() {
-  return canSetUpControl() && (network.manual || !app.hostSnap.control_prompted);
+function offerFullControl(profile) {
+  return canSetUpControl() && (network.manual || !app.hostSnap.control_prompted ||
+    (network.retryControl && networkReady(profile)));
 }
 const networkKinds = { public: '公用', private: '专用', domain: '域网络' };
 
@@ -1765,15 +1789,17 @@ function renderNetworkChoice() {
   const switching = !ready && network.access.networks.some(networkReady);
   $('networkName').textContent = profile.name || profile.adapter;
   $('networkKind').textContent = profile.adapter + ' · ' + networkKinds[profile.category];
-  const full = !switching && offerFullControl();
+  const full = !switching && offerFullControl(profile);
+  const retry = ready && full && network.retryControl;
   network.offerControl = full;
   $('networkTitle').textContent = ready
-    ? full ? '也允许远程操作任务管理器？' : '已允许局域网连接'
+    ? retry ? '重新允许远程操作任务管理器？' : full ? '也允许远程操作任务管理器？' : '已允许局域网连接'
     : '允许其他电脑连接这台电脑？';
   $('networkControlInfo').classList.toggle('hidden', !full);
   $('networkGuide').classList.toggle('hidden', ready || switching);
   $('networkExplanation').textContent = ready
-    ? full ? '普通连接已开启。保留此选项可继续操作普通窗口。' : '只允许所选网络同一子网内的设备连接。Windows 网络类型和其他应用的防火墙规则保持不变。'
+    ? retry ? 'AirPane 已更新。当前仍是普通连接。你可以重新申请完整控制，也可以保持现状。'
+      : full ? '普通连接已开启。保留此选项可继续操作普通窗口。' : '只允许所选网络同一子网内的设备连接。Windows 网络类型和其他应用的防火墙规则保持不变。'
     : (profile.category === 'public' ? '请确认这是你信任的网络。' : '') +
       '仅向本子网开放 AirPane。保留 Windows 当前网络类型，不改其他应用的防火墙规则。' +
       (switching ? '切换后，原网络上的共享和传输会中断。' : '');
@@ -1783,6 +1809,7 @@ function renderNetworkChoice() {
   $('btnNetworkAllow').classList.toggle('hidden', !!ready);
   $('btnNetworkAllow').classList.toggle('btn-primary', !full);
   $('btnNetworkFull').classList.toggle('hidden', !full);
+  $('btnNetworkFull').textContent = '允许完整控制';
   $('btnNetworkAllow').textContent = switching ? '切换并允许' : full ? '普通连接' : '允许连接';
   $('btnNetworkLater').textContent = ready ? full ? '保持普通连接' : '完成' : switching ? '取消' : '暂不允许';
   networkMessage();
@@ -1814,7 +1841,7 @@ async function checkNetwork(manual = false) {
   }
   // A confirmed public network is as ready as any other approved network.
   const choice = profiles.find(networkReady) || profiles.find(p => p.category !== 'public') || profiles[0];
-  if (!manual && ((networkReady(choice) && !offerFullControl()) || network.prompted.has(choice.token) ||
+  if (!manual && ((networkReady(choice) && !offerFullControl(choice)) || network.prompted.has(choice.token) ||
       app.view !== 'device' || app.cmOpen || app.hostSnap?.sessions?.length || app.outgoing.length ||
       app.pendingAction || app.updateActive || app.encoderBusy ||
       document.querySelector?.('.modal-backdrop:not(.hidden)') || $('inlinePinInput').value)) return;
@@ -1834,6 +1861,7 @@ function closeNetworkDialog() {
   if (network.busy || !$('networkDialog').open) return;
   const remember = network.offerControl && networkReady(selectedNetwork()) && !app.hostSnap?.control_prompted;
   $('networkDialog').close();
+  network.retryControl = false;
   if (app.view === 'device' && getSelectedDevice()) focusPairingField();
   // This decision only suppresses the upgrade offer. It never changes the LAN grant.
   if (remember) {
@@ -1866,7 +1894,7 @@ async function allowNetwork(full = false) {
       result = await apiPost('/api/hub/host/elevated-task',
         { enable: true, confirm: true, network_token: selected.token });
       if (result.ok) {
-        networkMessage('已授权，正在重启 AirPane…');
+        networkMessage('已授权，AirPane 将自动重启并打开主窗口。');
         return;
       }
     } else {
@@ -1877,6 +1905,7 @@ async function allowNetwork(full = false) {
     }
   } catch (_) {
     networkMessage('暂时无法确认配置结果，请稍后重新检查。', true);
+    if (full) $('btnNetworkFull').textContent = '重试完整控制';
     return;
   } finally {
     if (!full || !result?.ok) {
@@ -1897,6 +1926,7 @@ async function allowNetwork(full = false) {
       return;
     }
     networkMessage(result.error || '配置未完成，请重试。', true);
+    if (full) $('btnNetworkFull').textContent = '重试完整控制';
     if (!full && !network.offerControl) $('btnNetworkAllow').textContent = '重试';
     return;
   }

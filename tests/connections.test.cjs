@@ -264,6 +264,7 @@ function networkFixture(category = 'public', ready = false) {
     for (const p of access.networks) p.ready = p.token === body.token;
     return { ok: true };
   };
+  fixture.reloadDashboard = context.refreshState;
   context.refreshState = async force => checks.push(['state', force]);
   context.runDiscover = async force => checks.push(['discover', force]);
   return Object.assign(fixture, { profile, access, writes, checks, dialog });
@@ -347,9 +348,88 @@ test('already shared users get one optional upgrade and can reopen it from the d
     { enable: true, confirm: true, network_token: next.profile.token }]]);
 });
 
+test('update from a failed v1.4.0 setup offers an opt-in once without granting anything', async () => {
+  const f = controlFixture(true);
+  const { context, model, element, dialog, requests } = f;
+  model.hostSnap.control_prompted = true; // clicked 保持普通连接 to reach the updater
+  context.apiGet = async () => ({
+    current_version: '1.4.1', startup: 'updated-retry', host: model.hostSnap,
+  });
+  await f.reloadDashboard(false);
+  await context.offerSetup();
+  assert.match(element('toast').textContent, /1\.4\.1/);
+  assert.ok(dialog.open);
+  assert.match(element('networkTitle').textContent, /重新.*任务管理器/);
+  assert.equal(element('btnNetworkFull').textContent, '允许完整控制');
+  assert.equal(requests.length, 0);
+  assert.equal(f.writes.length, 0);
+  await element('btnNetworkLater').click();
+  f.profile.token = 'c'.repeat(64);
+  await context.offerSetup();
+  assert.equal(dialog.open, false);
+  assert.equal(requests.length, 0);
+  assert.equal(f.profile.ready, true);
+  assert.ok(model.hostSnap.control_prompted);
+});
+
+test('a restart hint cannot elevate, revive an unrelated dismissal, or preselect another LAN', async () => {
+  for (const [reason, change] of [
+    ['updated', {}], ['updated-retry', { running_as_admin: true }],
+    ['updated-retry', { elevated_task: true }], ['updated-retry', { allow_control: false }],
+    ['updated-retry', { sessions: [{id: 'active'}] }],
+  ]) {
+    const f = controlFixture(true);
+    Object.assign(f.model.hostSnap, { control_prompted: true }, change);
+    f.context.showStartupResult(reason, f.model.hostSnap, '1.4.1');
+    await f.context.offerSetup();
+    assert.equal(f.dialog.open, false);
+    assert.equal(f.requests.length, 0);
+  }
+  const other = controlFixture(false);
+  other.model.hostSnap.control_prompted = true;
+  other.context.showStartupResult('updated-retry', other.model.hostSnap, '1.4.1');
+  await other.context.offerSetup();
+  assert.ok(other.element('btnNetworkFull').classList.contains('hidden'));
+  assert.equal(other.requests.length, 0);
+});
+
+test('switch success depends on live Windows state, never the restart flag alone', () => {
+  const f = controlFixture(true);
+  const h = f.model.hostSnap;
+  h.elevated_task = true;
+  h.admin_login_ready = true;
+  f.context.showStartupResult('control-switch', h);
+  assert.doesNotMatch(f.element('toast').textContent, /完整控制已开启/);
+  h.running_as_admin = true;
+  f.context.showStartupResult('control-switch', h);
+  assert.match(f.element('toast').textContent, /完整控制已开启/);
+  assert.equal(f.requests.length, 0);
+});
+
+test('one updater request at a time, and a failed start can be retried in-place', async () => {
+  const { context, element, model } = hub();
+  context.window.confirm = () => true;
+  let finish, attempts = 0;
+  context.apiPost = () => { attempts++; return new Promise(resolve => { finish = resolve; }); };
+  const first = element('btnApplyUpdate').click();
+  await element('btnApplyUpdate').click();
+  assert.equal(attempts, 1);
+  assert.equal(model.updateActive, true);
+  finish({ ok: false, error: '稍后重试' });
+  await first;
+  assert.equal(element('btnApplyUpdate').disabled, false);
+  const second = element('btnApplyUpdate').click();
+  assert.equal(attempts, 2);
+  finish({ ok: true });
+  await second;
+  assert.equal(model.updateActive, true);
+});
+
 test('existing LAN sharing survives a full-control permission error and a manual retry', async () => {
   const f = controlFixture(true);
   const message = '暂时无法使用当前账户的普通权限，请在本机桌面就绪后重试';
+  f.model.hostSnap.control_prompted = true;
+  f.context.showStartupResult('updated-retry', f.model.hostSnap, '1.4.1');
   f.onControl = async () => ({ ok: false, error: message });
   await f.context.offerSetup();
   await f.element('btnNetworkFull').click();
@@ -357,6 +437,7 @@ test('existing LAN sharing survives a full-control permission error and a manual
   assert.equal(f.element('networkResult').textContent, message);
   assert.equal(f.element('btnNetworkLater').textContent, '保持普通连接');
   assert.equal(f.element('btnNetworkFull').disabled, false);
+  assert.equal(f.element('btnNetworkFull').textContent, '重试完整控制');
   assert.equal(f.profile.ready, true);
   assert.equal(f.model.loginPending, false);
   assert.equal(f.requests.length, 1);

@@ -71,6 +71,38 @@ func oldLabel(program, module, product, version, current string) string {
 	return ""
 }
 
+// RetryControlAfterUpdate recognizes a possible unfinished v1.4.0 setup
+// before CleanupOldBinary removes this particular updater backup. This is
+// only a UI hint. Neither a leftover file nor a flag authorizes a change.
+func RetryControlAfterUpdate(oldPID int) bool {
+	if oldPID <= 0 {
+		return false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	managed, err := winapi.ManagedHostPath()
+	if err != nil || strings.EqualFold(exe, managed) {
+		return false
+	}
+	return retryControlCopy(exe, oldPID, managed, func(path string) (string, string) {
+		if !localFile(path) {
+			return "", ""
+		}
+		return winapi.AppVersion(path)
+	})
+}
+
+func retryControlCopy(exe string, oldPID int, managed string, version func(string) (string, string)) bool {
+	for _, path := range []string{fmt.Sprintf("%s.%d.old", exe, oldPID), managed} {
+		if product, v := version(path); product != "AirPane" || v != "1.4.0" {
+			return false
+		}
+	}
+	return true
+}
+
 func cleanupArtifacts(exe string) {
 	dir, base := filepath.Dir(exe), filepath.Base(exe)
 	pattern := regexp.MustCompile(`(?i)^` + regexp.QuoteMeta(base) + `(\.[0-9]{1,10})?\.(old|update\.tmp)$`)

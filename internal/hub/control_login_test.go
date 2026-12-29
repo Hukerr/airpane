@@ -12,6 +12,31 @@ import (
 	"airpane/internal/winapi"
 )
 
+func TestControlLoginUpdateHandoff(t *testing.T) {
+	for _, tt := range []struct {
+		tray, switching bool
+		pid             int
+		want            DashboardLaunch
+	}{
+		{true, false, 0, LaunchTray},
+		{false, false, 0, LaunchHome},
+		{false, false, 321, LaunchUpdate},
+		{true, false, 321, LaunchUpdate}, // v1.4.0 replays its original --tray
+		{false, true, 321, LaunchControlSwitch},
+	} {
+		got := DashboardStart(tt.tray, tt.switching, tt.pid)
+		if got != tt.want {
+			t.Fatalf("startup %+v got %q", tt, got)
+		}
+	}
+	for _, kind := range []DashboardLaunch{LaunchRetryControl, LaunchUpdate, LaunchControlSwitch} {
+		d := &daemonController{startup: kind}
+		if d.takeDashboardLaunch() != kind || d.takeDashboardLaunch() != LaunchHome {
+			t.Fatalf("restart hint missing or repeated: %q", kind)
+		}
+	}
+}
+
 func TestControlLoginIPC(t *testing.T) {
 	// Only the request parser, origin token and guard. All valid requests
 	// stop at customConfig and cannot launch a helper or request elevation.

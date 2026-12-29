@@ -93,6 +93,7 @@ type daemonController struct {
 	pingCli    *http.Client
 	webViewEnv string
 
+	startup      DashboardLaunch // first dashboard only, protected by hubMu
 	networkMu    sync.Mutex
 	adminMu      sync.Mutex
 	customConfig bool
@@ -1276,11 +1277,11 @@ func RunDaemon(srv *host.Server, startInTray bool) error {
 
 // RunDaemonEx starts the resident daemon and preserves relaunchArgs across in-app self-updates.
 func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) error {
-	return RunDaemonWithReady(srv, startInTray, relaunchArgs, nil)
+	return RunDaemonWithReady(srv, DashboardStart(startInTray, false, 0), relaunchArgs, nil)
 }
 
 // RunDaemonWithReady hands off updater cleanup once the host and IPC are ready.
-func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []string, onReady func()) error {
+func RunDaemonWithReady(srv *host.Server, launch DashboardLaunch, relaunchArgs []string, onReady func()) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1307,6 +1308,7 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 	lanTr := winapi.NewDirectLANTransport()
 	ctrl := &daemonController{
 		srv:          srv,
+		startup:      launch,
 		local:        srv.Identity(),
 		devices:      LoadDeviceStore(),
 		upd:          upd,
@@ -1395,7 +1397,7 @@ func RunDaemonWithReady(srv *host.Server, startInTray bool, relaunchArgs []strin
 		}()
 	}
 
-	if !startInTray {
+	if launch != LaunchTray {
 		ctrl.openOrFocusHub()
 	}
 
@@ -1528,6 +1530,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			"outgoing":        d.listOutgoing(),
 			"prefs":           protocol.LoadUIPrefs(),
 			"current_version": protocol.Version,
+			"startup":         d.takeDashboardLaunch(),
 		}
 		writeJSON(w, resp)
 	})
