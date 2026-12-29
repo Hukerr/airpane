@@ -3,6 +3,7 @@ package host
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -62,21 +63,41 @@ func defaultConfigPath() string {
 	return filepath.Join(dir, "AirPane", "host.json")
 }
 
-// The helper needs the configured ports even before the first network grant.
-// Never take ports, paths, or an interface name from the dashboard.
-func SavedLANGrant() (string, winapi.LANPorts) {
-	var cfg rawConfigJSON
-	err := winapi.AsOrdinary(func() error {
-		b, err := os.ReadFile(defaultConfigPath())
-		if err != nil {
-			return err
-		}
-		return json.Unmarshal(b, &cfg)
+// Read the same configuration the replacement host will use. Do not
+// initialize defaults or rewrite a missing or malformed configuration.
+func SavedLANGrant() (string, winapi.LANPorts, error) {
+	return readLANGrant(defaultConfigPath(), winapi.AsOrdinary)
+}
+
+func readLANGrant(path string, ordinary func(func() error) error) (string, winapi.LANPorts, error) {
+	var data []byte
+	err := ordinary(func() error {
+		b, err := os.ReadFile(path)
+		data = b
+		return err
 	})
-	if err != nil || (cfg.AllowControl != nil && !*cfg.AllowControl) {
-		return "", winapi.LANPorts{}
+	if err != nil {
+		if errors.Is(err, winapi.ErrOrdinaryAccess) {
+			return "", winapi.LANPorts{}, err
+		}
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err // omit local profile paths from UI errors
+		}
+		return "", winapi.LANPorts{}, fmt.Errorf("%w（%w）", winapi.ErrControlConfig, err)
 	}
-	return cfg.SharedNetwork, winapi.LANPorts{TCP: cfg.Port, Discovery: cfg.DiscoverPort, Media: protocol.DefaultWebRTCUDPPort}
+	var c rawConfigJSON
+	if err := json.Unmarshal(data, &c); err != nil {
+		return "", winapi.LANPorts{}, winapi.ErrControlFormat
+	}
+	if c.AllowControl != nil && !*c.AllowControl {
+		return "", winapi.LANPorts{}, winapi.ErrControlDisabled
+	}
+	p := winapi.LANPorts{TCP: c.Port, Discovery: c.DiscoverPort, Media: protocol.DefaultWebRTCUDPPort}
+	if !p.Valid() {
+		return "", winapi.LANPorts{}, winapi.ErrControlPorts
+	}
+	return c.SharedNetwork, p, nil
 }
 
 func IdentityDir(configPath string) string {

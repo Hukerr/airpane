@@ -3,8 +3,10 @@
 package host
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,6 +123,66 @@ func TestControlLoginPairingSurvivesRestart(t *testing.T) {
 	last, err := peer.Open(IdentityDir(path))
 	if err != nil || last.Allowed(g.ID) {
 		t.Fatal("revoked grant reappeared")
+	}
+}
+
+func TestControlLoginSavedConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host.json")
+	checkError := func(want error) {
+		t.Helper()
+		network, ports, err := readLANGrant(path, winapi.AsOrdinary)
+		if !errors.Is(err, want) || network != "" || ports != (winapi.LANPorts{}) || strings.Contains(err.Error(), path) {
+			t.Fatalf("bad config failure: %v", err)
+		}
+	}
+	checkError(winapi.ErrControlConfig)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a failed read created a new host")
+	}
+	store := LoadConfigStore(path)
+	current := strings.Repeat("f", 64)
+	if err := store.RememberControlChoice(current); err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Get()
+	read := func() {
+		network, ports, err := readLANGrant(path, winapi.AsOrdinary)
+		if err != nil || network != current || ports != (winapi.LANPorts{TCP: cfg.Port, Discovery: cfg.DiscoverPort, Media: 9479}) {
+			t.Fatalf("could not read the saved network and ports: %v", err)
+		}
+	}
+	read()
+	// The former implementation returned zero ports for this unrelated error.
+	calls := 0
+	_, _, err := readLANGrant(path, func(func() error) error {
+		calls++
+		return winapi.ErrOrdinaryAccess
+	})
+	if calls != 1 || !errors.Is(err, winapi.ErrOrdinaryAccess) || errors.Is(err, winapi.ErrControlPorts) {
+		t.Fatalf("unexpected permission retry or error: %v", err)
+	}
+	read()
+	if err := store.Update(func(c *Config) { c.AllowControl = false }); err != nil {
+		t.Fatal(err)
+	}
+	checkError(winapi.ErrControlDisabled)
+	for _, bad := range []struct {
+		input string
+		want  error
+	}{
+		{`{"port":`, winapi.ErrControlFormat},
+		{`{"port":9477,"discover_port":9478,"pin":false}`, winapi.ErrControlFormat},
+		{`{"port":0,"discover_port":9478}`, winapi.ErrControlPorts},
+		{`{"port":9477,"discover_port":9479}`, winapi.ErrControlPorts},
+		{`{"port":9477,"discover_port":65536}`, winapi.ErrControlPorts},
+	} {
+		if err := os.WriteFile(path, []byte(bad.input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		checkError(bad.want)
+		if b, err := os.ReadFile(path); err != nil || string(b) != bad.input {
+			t.Fatal("invalid configuration rewritten")
+		}
 	}
 }
 

@@ -347,6 +347,26 @@ test('already shared users get one optional upgrade and can reopen it from the d
     { enable: true, confirm: true, network_token: next.profile.token }]]);
 });
 
+test('existing LAN sharing survives a full-control permission error and a manual retry', async () => {
+  const f = controlFixture(true);
+  const message = '暂时无法使用当前账户的普通权限，请在本机桌面就绪后重试';
+  f.onControl = async () => ({ ok: false, error: message });
+  await f.context.offerSetup();
+  await f.element('btnNetworkFull').click();
+  await f.context.checkNetwork();
+  assert.equal(f.element('networkResult').textContent, message);
+  assert.equal(f.element('btnNetworkLater').textContent, '保持普通连接');
+  assert.equal(f.element('btnNetworkFull').disabled, false);
+  assert.equal(f.profile.ready, true);
+  assert.equal(f.model.loginPending, false);
+  assert.equal(f.requests.length, 1);
+  f.onControl = async () => ({ ok: true });
+  await f.element('btnNetworkFull').click();
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.requests[0], f.requests[1]);
+  assert.match(f.element('networkResult').textContent, /重启/);
+});
+
 test('denying full control neither opens the firewall nor silently retries after refresh', async () => {
   const f = controlFixture();
   f.onControl = async () => ({ ok: false, error: '已取消管理员授权' });

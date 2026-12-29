@@ -26,7 +26,7 @@ type LANAccess struct {
 	Networks []LANProfile `json:"networks"`
 }
 
-func (p LANPorts) valid() bool {
+func (p LANPorts) Valid() bool {
 	return p.TCP > 0 && p.TCP <= 65535 && p.Discovery > 0 && p.Discovery <= 65535 &&
 		p.Media > 0 && p.Media != p.Discovery && p.Media <= 65535
 }
@@ -90,7 +90,7 @@ func (p LANPorts) Request(token string) error {
 	if token == "" {
 		return ErrNetworkChanged
 	}
-	if !p.valid() {
+	if !p.Valid() {
 		return errors.New("AirPane 尚未取得可用的监听端口，请稍后重试")
 	}
 	access, err := p.Inspect()
@@ -186,8 +186,14 @@ func (p LANPorts) apply(token string) error {
 // network and managed login together. It grants access to the protected
 // binary only, never to the download or a caller-supplied path.
 func (p LANPorts) AllowManagedNetwork(token string) error {
-	if !IsCurrentProcessElevated() || !p.valid() || token == "" {
-		return errors.New("请确认本机端口和管理员授权")
+	if !IsCurrentProcessElevated() {
+		return errors.New("完整控制需要在本机确认管理员授权")
+	}
+	if !p.Valid() {
+		return ErrControlPorts
+	}
+	if !ValidControlNetwork(token) {
+		return ErrNetworkChanged
 	}
 	dest, err := ManagedHostPath()
 	if err != nil {
@@ -205,7 +211,10 @@ func (p LANPorts) AllowManagedNetwork(token string) error {
 // CopyApprovedAccess only carries a complete existing allow-list across a
 // local move to the protected AirPane path. No input specifies a new path.
 func (p LANPorts) CopyApprovedAccess(token string) error {
-	if token == "" || !p.valid() {
+	if !p.Valid() {
+		return ErrControlPorts
+	}
+	if token == "" {
 		return nil
 	}
 	dest, err := ManagedHostPath()
@@ -266,7 +275,7 @@ const ruleDescription = "AirPane LAN v2 / "
 func (p LANPorts) rules(exe string, profile LANProfile) []lanRule {
 	mask := map[string]int32{"domain": 1, "private": 2, "public": 4}[profile.Category]
 	remote := subnetList(profile.Nets)
-	if !p.valid() || mask == 0 || remote == "" || profile.Adapter == "" || profile.Token == "" {
+	if !p.Valid() || mask == 0 || remote == "" || profile.Adapter == "" || profile.Token == "" {
 		return nil
 	}
 	// A display name is not a unique Windows rule ID. Keep new rules in a
@@ -294,7 +303,7 @@ func createDispatch(progID string) (*ole.IDispatch, error) {
 }
 
 func (p LANPorts) withFirewall(fn func(*ole.IDispatch, string) error) error {
-	if !p.valid() {
+	if !p.Valid() {
 		return errors.New("无效的本机端口")
 	}
 	exe, err := os.Executable()

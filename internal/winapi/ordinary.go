@@ -4,6 +4,7 @@ package winapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -11,7 +12,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
-	"unsafe"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -21,50 +22,21 @@ import (
 // cannot opt in to a managed login with elevated input.
 var unsplitAccount = sync.OnceValue(func() bool {
 	const elevationTypeDefault = 1
-	var kind, size uint32
-	err := windows.GetTokenInformation(windows.GetCurrentProcessToken(), windows.TokenElevationType,
-		(*byte)(unsafe.Pointer(&kind)), 4, &size)
-	return err == nil && size == 4 && kind == elevationTypeDefault
+	kind, err := tokenValue(windows.GetCurrentProcessToken(), windows.TokenElevationType)
+	return err == nil && kind == elevationTypeDefault
 })
 
-// Use the signed-in user's ordinary token for the dashboard, media and files.
-func ordinaryToken() (windows.Token, error) {
-	// The primary integrity of a running host is stable. The common case
-	// should not need a process-token query on every filesystem request.
-	level := ownIntegrity()
-	switch {
-	case level == 0:
-		return 0, errors.New("无法核实本机进程权限")
-	case level < 0x3000 || unsplitAccount():
-		return 0, nil
-	}
-	primary, err := windows.GetCurrentProcessToken().GetLinkedToken()
-	if err != nil {
-		return 0, errors.New("无法取得当前用户的普通权限，请开启 Windows 用户账户控制后重新登录")
-	}
-	user, userErr := primary.GetTokenUser()
-	self, selfErr := windows.GetCurrentProcessToken().GetTokenUser()
-	if userErr != nil || selfErr != nil || !self.User.Sid.Equals(user.User.Sid) ||
-		primary.IsElevated() || tokenIntegrity(primary) != 0x2000 {
-		primary.Close()
-		return 0, errors.New("无法确认同一账户的普通 Windows 权限")
-	}
-	return primary, nil
-}
-
-// Use the split token only around process creation. Go duplicates the
-// handles needed by the child, so no process-lifetime token is necessary.
+// Children always use a verified ordinary primary token in managed mode.
 func StartOrdinary(cmd *exec.Cmd) error {
-	token, err := ordinaryToken()
+	access, err := getOrdinaryAccess()
 	if err != nil {
 		return err
 	}
-	if token != 0 {
-		defer token.Close()
+	if access.process != 0 {
 		if cmd.SysProcAttr == nil {
 			cmd.SysProcAttr = &syscall.SysProcAttr{}
 		}
-		cmd.SysProcAttr.Token = syscall.Token(token)
+		cmd.SysProcAttr.Token = syscall.Token(access.process)
 		defer func() { cmd.SysProcAttr.Token = 0 }()
 	}
 	return cmd.Start()
@@ -74,37 +46,60 @@ func CheckOrdinaryAccess() error {
 	if ownIntegrity() < 0x3000 || unsplitAccount() {
 		return errors.New("管理员窗口控制需要当前 Windows 管理员账户已启用用户账户控制 (UAC)")
 	}
-	t, err := ordinaryToken()
-	if t != 0 {
-		t.Close()
+	// Actually switch the thread, not just query the linked account.
+	return AsOrdinary(func() error {
+		if tokenIntegrity(windows.GetCurrentThreadEffectiveToken()) != 0x2000 {
+			return ErrOrdinaryAccess
+		}
+		return nil
+	})
+}
+
+// At login the shell can appear shortly after the scheduled tray. Only
+// this startup path waits, and only for a missing interactive desktop.
+func WaitForOrdinaryDesktop() error {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		err := CheckOrdinaryAccess()
+		if !errors.Is(err, errDesktopStarting) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
-	return err
 }
 
 // The callback runs synchronously on a pinned thread. Do not dispatch
 // filesystem work to another goroutine from inside this scope.
 func AsOrdinary(fn func() error) error {
-	token, err := ordinaryToken()
+	access, err := getOrdinaryAccess()
 	if err != nil {
 		return err
 	}
-	if token == 0 {
+	if access.thread == 0 {
 		return fn()
 	}
-	defer token.Close()
-	var imp windows.Token
-	if err := windows.DuplicateTokenEx(token, windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY, nil, windows.SecurityImpersonation, windows.TokenImpersonation, &imp); err != nil {
-		return err
-	}
-	defer imp.Close()
+	return withOrdinaryThread(access.thread, fn)
+}
+
+func withOrdinaryThread(imp windows.Token, fn func() error) error {
 	runtime.LockOSThread()
+	var previous windows.Token
+	err := windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY, true, &previous)
+	if err != nil && !errors.Is(err, windows.ERROR_NO_TOKEN) {
+		runtime.UnlockOSThread()
+		return fmt.Errorf("%w（%w）", ErrOrdinaryAccess, err)
+	}
+	if previous != 0 {
+		defer previous.Close()
+	}
 	if err := windows.SetThreadToken(nil, imp); err != nil {
 		runtime.UnlockOSThread()
-		return err
+		return fmt.Errorf("%w（%w）", ErrOrdinaryAccess, err)
 	}
 	defer func() {
-		if windows.RevertToSelf() != nil {
-			// Never recycle a thread if its token could not be reset.
+		// A nested write must return to its caller's ordinary identity.
+		// Never return a thread to the runtime with a stale identity.
+		if windows.SetThreadToken(nil, previous) != nil {
 			runtime.Goexit()
 		}
 		runtime.UnlockOSThread()

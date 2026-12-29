@@ -84,6 +84,50 @@ func TestControlLoginNetworkApproval(t *testing.T) {
 	}
 }
 
+func TestControlLoginRevokeAfterRestartFailure(t *testing.T) {
+	err := switchLogin(false, nil, func() error { return nil }, nil, func() error { return winapi.ErrOrdinaryAccess })
+	if !errors.Is(err, winapi.ErrControlRestart) || winapi.ControlFailureExit(err) != winapi.ControlFailureExit(winapi.ErrControlRestart) {
+		t.Fatal("dashboard must report revocation even when ordinary restart fails")
+	}
+}
+
+func TestControlLoginGrantChanged(t *testing.T) {
+	ports := winapi.LANPorts{TCP: 9477, Discovery: 9478, Media: 9479}
+	for _, tc := range []struct {
+		token         string
+		tcp           int
+		readErr, want error
+	}{
+		{"a", 9477, nil, nil},
+		{"b", 9477, nil, winapi.ErrControlChanged},
+		{"a", 9800, nil, winapi.ErrControlChanged},
+		{"", 0, winapi.ErrOrdinaryAccess, winapi.ErrOrdinaryAccess},
+		{"", 0, winapi.ErrControlDisabled, winapi.ErrControlDisabled},
+	} {
+		removed, activated := false, false
+		err := switchLogin(true, func() error { return nil }, func() error { removed = true; return nil }, func() error {
+			err := verifyControlGrant("a", ports, func() (string, winapi.LANPorts, error) {
+				p := ports
+				p.TCP = tc.tcp
+				return tc.token, p, tc.readErr
+			})
+			if err != nil {
+				return err
+			}
+			activated = true
+			return nil
+		}, nil)
+		if !errors.Is(err, tc.want) || activated != (tc.want == nil) || removed == activated {
+			t.Fatalf("case %+v: activation=%v rollback=%v failure=%v", tc, activated, removed, err)
+		}
+	}
+	fail := func() error { return winapi.ErrOrdinaryAccess }
+	err := switchLogin(true, func() error { return nil }, fail, fail, nil)
+	if !errors.Is(err, winapi.ErrControlRollback) || winapi.ControlFailureExit(err) != winapi.ControlFailureExit(winapi.ErrControlRollback) {
+		t.Fatal("rollback failure masked by original cause")
+	}
+}
+
 func TestControlLoginSwitch(t *testing.T) {
 	for _, test := range []struct {
 		enable     bool

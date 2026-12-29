@@ -5,7 +5,6 @@ package hub
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -166,7 +165,15 @@ func ConfigureControlLogin(mode string, owner int, network string) (bool, error)
 		return false, err
 	}
 	dest := exe
+	var token string
+	var ports winapi.LANPorts
 	if enable {
+		// Read as the ordinary user before any side effects. Revalidate
+		// after registration before opening the approved network.
+		token, ports, err = host.SavedLANGrant()
+		if err != nil {
+			return false, err
+		}
 		dest, err = winapi.InstallHostImage(protocol.Version, updater.CompareVersions)
 		if err != nil {
 			return false, err
@@ -190,7 +197,9 @@ func ConfigureControlLogin(mode string, owner int, network string) (bool, error)
 	activate := func() error {
 		// Explicit setup authorizes exactly the selected adapter. A legacy
 		// settings-only request may only carry an existing complete grant.
-		token, ports := host.SavedLANGrant()
+		if err := verifyControlGrant(token, ports, host.SavedLANGrant); err != nil {
+			return err
+		}
 		if network != "" {
 			if err := ports.AllowManagedNetwork(network); err != nil {
 				return err
@@ -204,6 +213,17 @@ func ConfigureControlLogin(mode string, owner int, network string) (bool, error)
 	return err == nil, err
 }
 
+func verifyControlGrant(token string, ports winapi.LANPorts, read func() (string, winapi.LANPorts, error)) error {
+	saved, current, err := read()
+	if err != nil {
+		return err
+	}
+	if current != ports || saved != token {
+		return winapi.ErrControlChanged
+	}
+	return nil
+}
+
 // Removing an elevated login is final even if the ordinary restart fails.
 // A failed opt-in must never leave a newly created login behind.
 func switchLogin(enable bool, register, remove, activate, ordinary func() error) error {
@@ -212,7 +232,7 @@ func switchLogin(enable bool, register, remove, activate, ordinary func() error)
 			return err
 		}
 		if err := ordinary(); err != nil {
-			return fmt.Errorf("已撤销登录任务，当前进程仍保留原权限。请从托盘彻底退出后正常启动：%w", err)
+			return errors.Join(winapi.ErrControlRestart, err)
 		}
 		return nil
 	}
@@ -221,7 +241,7 @@ func switchLogin(enable bool, register, remove, activate, ordinary func() error)
 	}
 	if err := activate(); err != nil {
 		if rollback := remove(); rollback != nil {
-			return fmt.Errorf("切换失败且未能移除登录任务，请在设置中检查管理员窗口控制：%w", errors.Join(err, rollback))
+			return errors.Join(winapi.ErrControlRollback, err, rollback)
 		}
 		return err
 	}

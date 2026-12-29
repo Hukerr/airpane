@@ -102,11 +102,11 @@ func main() {
 		}
 		done, err := hub.ConfigureControlLogin(*controlMode, *controlOwner, *allowNetwork)
 		if err != nil {
-			if errors.Is(err, winapi.ErrNetworkChanged) {
-				os.Exit(winapi.NetworkChangedExit)
+			code := winapi.ControlFailureExit(err)
+			if code == 1 {
+				winapi.AdminRestartNotice(err.Error())
 			}
-			winapi.AdminRestartNotice(err.Error())
-			os.Exit(1)
+			os.Exit(code)
 		}
 		if !done {
 			os.Exit(winapi.ControlDeclined)
@@ -300,11 +300,11 @@ func main() {
 
 	// If the UAC policy later changes, never silently launch the managed
 	// desktop and encoders with a full administrator token.
-	if *tray && winapi.IsCurrentProcessElevated() {
+	if (*tray || *controlSwitch) && winapi.IsCurrentProcessElevated() {
 		exe, exeErr := os.Executable()
 		dest, destErr := winapi.ManagedHostPath()
 		if exeErr == nil && destErr == nil && strings.EqualFold(exe, dest) {
-			if err := winapi.CheckOrdinaryAccess(); err != nil {
+			if err := winapi.WaitForOrdinaryDesktop(); err != nil {
 				winapi.AdminRestartNotice(err.Error())
 				return
 			}
