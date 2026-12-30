@@ -1,0 +1,3253 @@
+controlCenter, #btnControlCenter')) {
+        cc.classList.add('hidden');
+        $('btnControlCenter')?.classList.remove('active');
+        $('btnControlCenter')?.setAttribute('aria-expanded', 'false');
+        scheduleCloseHud(480);
+      }
+    }
+  });
+}
+
+/* ================= Binary Mouse & Control Messaging ================= */
+function sendBinaryMouseAbs(dc, nx, ny) {
+  const ux = Math.max(0, Math.min(65535, Math.round(nx * 65535)));
+  const uy = Math.max(0, Math.min(65535, Math.round(ny * 65535)));
+  binMouseView.setUint8(0, 0x01);
+  binMouseView.setUint16(1, ux, false);
+  binMouseView.setUint16(3, uy, false);
+  dc.send(binMouseBuf);
+}
+
+function sendBinaryMouseRel(dc, dx, dy) {
+  const cdx = Math.max(-32768, Math.min(32767, Math.round(dx)));
+  const cdy = Math.max(-32768, Math.min(32767, Math.round(dy)));
+  binMouseView.setUint8(0, 0x02);
+  binMouseView.setInt16(1, cdx, false);
+  binMouseView.setInt16(3, cdy, false);
+  dc.send(binMouseBuf);
+}
+
+// Mouse packets are five bytes. On a busy link keep just the newest
+// position (or summed game deltas) instead of enqueueing a trail of moves.
+// Wake on data-channel drain, without a polling interval or a per-move timer.
+const MOUSE_BACKLOG = 5 * 16;
+
+function mouseChannel() {
+  if (state.viewOnly || state.controlDisabled || state.hostLocked || state.phase !== 'connected') return null;
+  if (state.fastDC?.readyState === 'open') return state.fastDC;
+  return state.ctrlDC?.readyState === 'open' ? state.ctrlDC : null;
+}
+
+function stopMouseWait() {
+  if (state.waitingMouseChannel) {
+    state.waitingMouseChannel.onbufferedamountlow = null;
+    state.waitingMouseChannel = null;
+  }
+  if (state.moveTimer !== null) {
+    clearTimeout(state.moveTimer);
+    state.moveTimer = null;
+  }
+}
+
+function clearMouseQueue() {
+  stopMouseWait();
+  state.pendingAbs = null;
+  state.pendingRelDX = state.pendingRelDY = 0;
+  state.lastMoveSent = -Infinity;
+}
+
+function waitForMouseDrain(dc) {
+  if (state.waitingMouseChannel === dc) return;
+  stopMouseWait();
+  state.waitingMouseChannel = dc;
+  dc.bufferedAmountLowThreshold = MOUSE_BACKLOG / 2;
+  dc.onbufferedamountlow = () => {
+    if (state.waitingMouseChannel === dc) flushMouseQueue();
+  };
+}
+
+function flushMouseQueue() {
+  stopMouseWait();
+  const dc = mouseChannel();
+  if (!dc) return clearMouseQueue();
+  if (dc.bufferedAmount >= MOUSE_BACKLOG) return waitForMouseDrain(dc);
+  if (state.pendingAbs) {
+    const p = state.pendingAbs;
+    state.pendingAbs = null;
+    state.lastMoveSent = performance.now();
+    sendBinaryMouseAbs(dc, p.x, p.y);
+  } else if (state.pendingRelDX || state.pendingRelDY) {
+    const dx = state.pendingRelDX, dy = state.pendingRelDY;
+    state.pendingRelDX = state.pendingRelDY = 0;
+    sendBinaryMouseRel(dc, dx, dy);
+  }
+}
+
+function queueAbsoluteMouse(nx, ny) {
+  const dc = mouseChannel();
+  if (!dc) return;
+  const now = performance.now();
+  if (now - state.lastMoveSent >= 2 && dc.bufferedAmount < MOUSE_BACKLOG) {
+    stopMouseWait();
+    state.lastMoveSent = now;
+    state.pendingAbs = null;
+    sendBinaryMouseAbs(dc, nx, ny);
+    return;
+  }
+  const pending = state.pendingAbs ??= {};
+  pending.x = nx;
+  pending.y = ny;
+  if (dc.bufferedAmount >= MOUSE_BACKLOG) return waitForMouseDrain(dc);
+  if (state.moveTimer === null) state.moveTimer = setTimeout(flushMouseQueue, 2);
+}
+
+function queueRelativeMouse(dx, dy) {
+  const dc = mouseChannel();
+  if (!dc) return;
+  state.pendingRelDX += dx;
+  state.pendingRelDY += dy;
+  if (dc.bufferedAmount >= MOUSE_BACKLOG) return waitForMouseDrain(dc);
+  flushMouseQueue();
+}
+
+function clearPendingInput() {
+  clearMouseQueue();
+  state.wheelAccX = state.wheelAccY = 0;
+  state.pressedButtons.clear();
+  state.remoteCtrlKeys.clear();
+  state.handledPaste = false;
+}
+
+function clearStreamPatch() {
+  clearTimeout(state.streamTimer);
+  state.streamTimer = null;
+  state.streamPatch = null;
+}
+
+function flushStreamPatch() {
+  const update = state.streamPatch;
+  clearStreamPatch();
+  if (update && state.ctrlDC?.readyState === 'open') state.ctrlDC.send(JSON.stringify(update));
+}
+
+function sendCtrl(obj) {
+  if (state.ctrlDC?.readyState !== 'open') return;
+  if (obj.t === 'release_all_keys') clearPendingInput();
+  if (obj.t === 'switch_display' || obj.pause || (obj.t === 'mouse_btn' && obj.hp)) clearMouseQueue();
+  if (obj.t === 'set_stream' && obj.pause === undefined && obj.aud === undefined) {
+    // A quick sequence of profile/FPS/bitrate changes needs one encoder restart.
+    state.streamPatch = { ...state.streamPatch, ...obj };
+    clearTimeout(state.streamTimer);
+    state.streamTimer = setTimeout(flushStreamPatch, 140);
+    return;
+  }
+  if (obj.t === 'switch_display' || obj.pause !== undefined) flushStreamPatch();
+  state.ctrlDC.send(JSON.stringify(obj));
+  if (obj.t === 'key' && (obj.vk === 0xA2 || obj.vk === 0xA3)) {
+    if (obj.dn) state.remoteCtrlKeys.add(obj.vk);
+    else state.remoteCtrlKeys.delete(obj.vk);
+  }
+}
+
+// Mouse moves often outnumber rendered frames. Keep the rendered image
+// bounds until a layout/stream change. Buttons always remeasure, including
+// between a native window resize and delivery of ResizeObserver events.
+let mouseArea = null;
+function invalidateMouseArea() {
+  mouseArea = null;
+}
+
+function measureMouseArea() {
+  const v = $('remoteVideo');
+  let { left, top, width, height } = v.getBoundingClientRect();
+  if (width <= 0 || height <= 0) return null;
+  const contain = state.fitMode === 'contain';
+  if (contain && v.videoWidth && v.videoHeight) {
+    const ratio = v.videoWidth / v.videoHeight;
+    if (width / height > ratio) {
+      left += (width - height * ratio) / 2;
+      width = height * ratio;
+    } else {
+      top += (height - width / ratio) / 2;
+      height = width / ratio;
+    }
+  }
+  return { left, top, width, height, contain };
+}
+
+function getNormCoords(clientX, clientY, clampOutside = true, moving = false) {
+  if (!moving || !mouseArea) mouseArea = measureMouseArea();
+  if (!mouseArea) return null;
+  const { left, top, width, height, contain } = mouseArea;
+  const rx = clientX - left;
+  const ry = clientY - top;
+  if (contain && !clampOutside && (rx < 0 || rx > width || ry < 0 || ry > height)) return null;
+  return { x: Math.max(0, Math.min(1, rx / width)), y: Math.max(0, Math.min(1, ry / height)) };
+}
+
+function applyCursorStyle() {
+  const vp = $('viewport');
+  if (state.hardwareCursor) {
+    vp.classList.remove('hide-cursor');
+    vp.style.cursor = ALLOWED_CURSORS.has(state.remoteCursorCSS) ? state.remoteCursorCSS : 'default';
+  } else {
+    vp.style.cursor = '';
+    vp.classList.add('hide-cursor');
+  }
+}
+
+function syncNativeSize() {
+  invalidateMouseArea();
+  const video = $('remoteVideo');
+  // CSS pixels can be 1.25x or 1.5x physical pixels on Windows.
+  const native = state.fitMode === 'none' && video.videoWidth && video.videoHeight;
+  const scale = window.devicePixelRatio || 1;
+  video.style.width = native ? (video.videoWidth / scale) + 'px' : '';
+  video.style.height = native ? (video.videoHeight / scale) + 'px' : '';
+}
+
+function applyViewportStyle() {
+  syncNativeSize();
+  const vp = $('viewport');
+  vp.classList.toggle('fit-fill', state.fitMode === 'fill');
+  vp.classList.toggle('fit-native', state.fitMode === 'none');
+  applyCursorStyle();
+}
+
+function updateProfileBtn() {
+  if ($('selProfile')) $('selProfile').value = state.profile;
+  if ($('ccStreamHint')) {
+    const brTxt = state.bitrateKbps >= 1000 ? `${Math.round(state.bitrateKbps / 1000)}M` : `${state.bitrateKbps}K`;
+    $('ccStreamHint').textContent = `${state.fps} FPS Â· ${brTxt}`;
+  }
+  syncCustomizationControls();
+}
+
+// Use the display chosen for this connection, not the previous session's
+// clamped values. An explicit FPS, bitrate or size always takes precedence.
+function streamPreset(profile, disp, caps, viewerHz = state.viewerHz) {
+  const { maxFPS, maxBR } = computeEffectiveLimits(disp, caps);
+  const pixels = (disp?.width || 0) * (disp?.height || 0);
+  const large = pixels > 2560 * 1600;
+  const medium = pixels > 1920 * 1200;
+  const game = profile === 'game';
+  const targetFPS = game && !large ? 120 : 60;
+  const fps = Math.min(targetFPS, maxFPS, viewerHz >= 24 ? viewerHz : targetFPS);
+  if (profile === 'remote') return { profile, fps, bitrateKbps: Math.min(8000, maxBR), maxHeight: 1080 };
+  let peak = large ? 60000 : medium ? 40000 : 30000;
+  if (game) {
+    peak = large || (medium && fps > 60) ? 80000 : medium || fps > 60 ? 60000 : 50000;
+  }
+  return { profile, fps, bitrateKbps: Math.min(peak, maxBR), maxHeight: 0 };
+}
+
+// The authenticated window bridge already pins the host certificate. Run this
+// small metadata request alongside ICE, with a bounded fallback for older hosts.
+async function readPresetInfo(bridge) {
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(), 200);
+  try {
+    const response = await fetch(bridge + '/api/info', { signal: abort.signal, cache: 'no-store' });
+    if (!response.ok) return null;
+    const info = await response.json();
+    if (!info.caps || !Array.isArray(info.displays)) return null;
+    const display = info.displays.find(d => d.id === state.displayId) || info.displays[0];
+    return display ? streamPreset(state.profile, display, info.caps) : null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function applyProfileQuick(nextProfile) {
+  if (!['office', 'remote', 'game'].includes(nextProfile)) return;
+  state.autoPreset = true;
+  Object.assign(state, streamPreset(nextProfile, getCurrentDisplay(), state.hostCaps));
+  const patch = { t: 'set_stream', pr: state.profile, br: state.bitrateKbps, fps: state.fps, mh: state.maxHeight };
+  setUserStreamTarget(state.profile, state.bitrateKbps);
+  resetAbrCooldown(15000);
+  updateProfileBtn();
+  syncStreamSelects();
+  updateDynamicJitterBuffer(state.lastJitterMs || 0, state.lastLossPct || 0, state.rttMs || 0, true);
+  sendCtrl(patch);
+  persistClientConfig();
+}
+
+function h264ProfileRank(fmtp) {
+  const s = (fmtp || '').toLowerCase();
+  if (s.includes('profile-level-id=640c')) return 0;
+  if (s.includes('profile-level-id=6400')) return 1;
+  if (s.includes('profile-level-id=4d00')) return 2;
+  if (s.includes('profile-level-id=42e0')) return 3;
+  if (s.includes('profile-level-id=4200')) return 4;
+  return 5;
+}
+
+function configureVideoCodecPreference(transceiver) {
+  if (!transceiver || !transceiver.setCodecPreferences || !RTCRtpReceiver.getCapabilities) return;
+  try {
+    const caps = RTCRtpReceiver.getCapabilities('video');
+    if (!caps || !caps.codecs) return;
+    const h265 = caps.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h265');
+    const h264 = caps.codecs
+      .filter(c => c.mimeType.toLowerCase() === 'video/h264')
+      .sort((a, b) => h264ProfileRank(a.sdpFmtpLine) - h264ProfileRank(b.sdpFmtpLine));
+    const rest = caps.codecs.filter(c => {
+      const m = c.mimeType.toLowerCase();
+      return m !== 'video/h265' && m !== 'video/h264';
+    });
+    if (state.codec === 'h264') {
+      if (h264.length) transceiver.setCodecPreferences([...h264, ...rest]);
+    } else {
+      const ordered = [...h265, ...h264, ...rest];
+      if (ordered.length) transceiver.setCodecPreferences(ordered);
+    }
+  } catch (_) {}
+}
+
+function getCurrentDisplay() {
+  return (state.displays || []).find(d => d.id === state.displayId) || (state.displays || [])[0] || null;
+}
+
+function computeEffectiveLimits(disp, caps) {
+  const monHz = (disp && disp.refresh_rate > 0) ? disp.refresh_rate : 60;
+  const backend = (caps && caps.backend) || 'x264';
+  const backendMaxFPS = (caps && caps.max_fps_cap > 0) ? caps.max_fps_cap : 60;
+  let maxFPS = Math.min(monHz, backendMaxFPS);
+  let maxBR = (caps && caps.max_bitrate_kbps > 0) ? caps.max_bitrate_kbps : 25000;
+  const is4K = disp && (disp.width >= 3000 || disp.height >= 1800);
+
+  if ((backend === 'qsv' || backend === 'amf') && is4K) {
+    maxFPS = Math.min(maxFPS, 60);
+  } else if (backend === 'x264') {
+    if (is4K) {
+      maxFPS = Math.min(maxFPS, 30);
+      maxBR = Math.min(maxBR, 20000);
+    } else {
+      maxFPS = Math.min(maxFPS, 60);
+    }
+  }
+  maxFPS = Math.max(30, maxFPS);
+  return { monHz, maxFPS, maxBR, backend };
+}
+
+function detectLocalBrowserDecoder() {
+  try {
+    if (!RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
+    const caps = RTCRtpReceiver.getCapabilities('video');
+    state.localHasH265 = !!(caps && caps.codecs && caps.codecs.some(c => c.mimeType.toLowerCase() === 'video/h265'));
+    const sel = $('selInitCodec');
+    const optAuto = sel && sel.querySelector('option[value="auto"]');
+    if (!state.localHasH265 && optAuto) {
+      optAuto.textContent = 'è‡ªåŠ¨ï¼ˆå½“å‰æ§åˆ¶ç«¯ä»…æ”¯æŒ H.264ï¼‰';
+    }
+  } catch (_) {}
+}
+
+/* ================= LAN Discovery ================= */
+function renderDirectTarget() {
+  const addr = normAddr($('inputHost').value);
+  const selected = state.directPeer?.addr === addr ? state.directPeer : null;
+  const name = selected?.name || (selected?.id ? 'ä¸Šæ¬¡è¿æ¥çš„ç”µè„‘' : addr);
+  $('directTarget').textContent = name ? `è¿æ¥åˆ° ${name}` : 'è¯·é€‰æ‹©è¦è¿æ¥çš„ç”µè„‘';
+  $('discoveredList').querySelectorAll('.host-card').forEach(el => {
+    const active = !!selected && el.dataset.addr === selected.addr && el.dataset.id === selected.id;
+    el.setAttribute('aria-pressed', String(active));
+    el.querySelector('.host-card-meta').textContent = active ? 'å·²é€‰æ‹©' : 'é€‰æ‹©';
+  });
+}
+
+function selectDirectHost(host) {
+  const addr = formatHostPort(host.ip, host.port);
+  const id = host.peer_id || '';
+  if (addr !== normAddr($('inputHost').value) || id !== state.directPeer?.id) {
+    $('inputPin').value = '';
+  }
+  $('inputHost').value = addr;
+  state.directPeer = { addr, id, name: host.hostname };
+  $('connectError').classList.add('hidden');
+  renderDirectTarget();
+  state.hostMAC = host.mac || '';
+  updateWakeBtn();
+}
+
+function directPeerID() {
+  return state.directPeer?.addr === state.hostAddr ? state.directPeer.id : '';
+}
+
+window.__onDiscoveredHosts = (hosts) => {
+  const list = $('discoveredList');
+  hosts = (hosts || []).filter(h => formatHostPort(h.ip, h.port));
+  list.innerHTML = hosts.map(h => `
+    <button class="host-card" data-id="${escHtml(h.peer_id || '')}" data-addr="${escHtml(formatHostPort(h.ip, h.port))}">
+      <span class="host-card-title">${escHtml(h.hostname || 'å±€åŸŸç½‘ç”µè„‘')}</span>
+      <span class="host-card-meta">é€‰æ‹©</span>
+    </button>
+  `).join('') || '<div class="empty-hint">è¿˜æ²¡å‘ç°å…¶ä»–ç”µè„‘ï¼Œè¯·ç¡®è®¤å¯¹æ–¹å·²æ‰“å¼€ AirPaneã€‚</div>';
+  list.querySelectorAll('.host-card').forEach((el, i) => {
+    el.addEventListener('click', () => {
+      if ($('btnConnect').disabled) return;
+      selectDirectHost(hosts[i]);
+      $('inputPin').focus();
+    });
+  });
+  const saved = state.directPeer?.id && hosts.find(h => h.peer_id === state.directPeer.id);
+  if (!$('btnConnect').disabled && (saved || (hosts.length === 1 && !$('inputHost').value))) {
+    selectDirectHost(saved || hosts[0]);
+  } else {
+    renderDirectTarget();
+  }
+};
+
+function scanLAN() {
+  const list = $('discoveredList');
+  list.innerHTML = '<div class="empty-hint">æ­£åœ¨æŸ¥æ‰¾ç”µè„‘â€¦</div>';
+  renderDirectTarget();
+  try {
+    if (window.clientDiscoverHostsAsync) {
+      window.clientDiscoverHostsAsync();
+    } else {
+      list.innerHTML = '<div class="empty-hint">æš‚æ—¶æ— æ³•æŸ¥æ‰¾ç”µè„‘ï¼Œè¯·æ‰‹åŠ¨è¾“å…¥åœ°å€ã€‚</div>';
+    }
+  } catch (_) {
+    list.innerHTML = '<div class="empty-hint">æŸ¥æ‰¾å¤±è´¥ï¼Œè¯·é‡è¯•æˆ–æ‰‹åŠ¨è¾“å…¥åœ°å€ã€‚</div>';
+  }
+}
+
+function showConnOverlay(mode, title, desc, opts = {}) {
+  if (mode === 'error') {
+    reportSession('failed');
+    updateWindowTitle();
+  }
+  const ov = $('connOverlay');
+  if (!ov) return;
+  ov.classList.remove('hidden');
+  $('connOverlayTitle').textContent = title || '';
+  $('connOverlayDesc').textContent = desc || '';
+  const isErr = mode === 'error';
+  $('connSpinner').classList.toggle('hidden', isErr);
+  $('connErrIcon').classList.toggle('hidden', !isErr);
+  $('connOverlayActions').classList.toggle('hidden', !isErr);
+  const pinRow = $('connPinRow');
+  pinRow.classList.toggle('hidden', !opts.needPin);
+  if (opts.needPin) {
+    $('connPinInput').value = '';
+    setTimeout(() => $('connPinInput').focus(), 40);
+  }
+  $('btnConnRetry').textContent = opts.needPin ? 'éªŒè¯ PIN å¹¶è¿æ¥' : 'é‡è¯•è¿æ¥';
+}
+
+function hideConnOverlay() {
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
+  $('connOverlay')?.classList.add('hidden');
+}
+
+function friendlyConnectError(err) {
+  const raw = String((err && err.message) || err || '');
+  const low = raw.toLowerCase();
+  if (raw.includes('ä¸€æ¬¡æ€§é…å¯¹ç ')) {
+    return { title: 'éœ€è¦ä¸€æ¬¡æ€§é…å¯¹ç ', desc: 'è¯·æ‰“å¼€ AirPane å·¥ä½œå°ï¼Œç‚¹å‡»ã€Œå…¶ä»–è¿æ¥æ–¹å¼ã€ç²˜è´´å¯¹æ–¹çš„é…å¯¹ç ã€‚' };
+  }
+  if (raw.includes('æ¬¡æ•°è¿‡å¤š')) return { title: 'è¯·ç¨åé‡è¯•', desc: raw.trim() };
+  if (err && err.needPin) {
+    return {
+      needPin: true,
+      title: 'è¯·æ ¸å¯¹å¯¹æ–¹ PIN',
+      desc: 'åœ¨å¯¹æ–¹ç”µè„‘ä¸Šç‚¹å‡»ã€Œæœ¬æœº PINã€æŸ¥çœ‹ï¼Œè¾“å…¥åæŒ‰å›è½¦ã€‚',
+    };
+  }
+  if (err && err.name === 'AbortError') {
+    return {
+      title: 'è¿æ¥è¶…æ—¶',
+      desc: 'è¯·ç¡®è®¤ä¸¤å°ç”µè„‘åœ¨åŒä¸€å±€åŸŸç½‘ï¼Œå¹¶åœ¨å¯¹æ–¹çš„ AirPane ä¸­ç‚¹ã€Œå…è®¸è¿æ¥ã€ã€‚',
+    };
+  }
+  if (low.includes('failed to fetch') || low.includes('networkerror') || low.includes('load failed')) {
+    return {
+      title: 'æš‚æ—¶è¿ä¸ä¸Šè¿™å°ç”µè„‘',
+      desc: 'è¯·ç¡®è®¤ç”µè„‘åœ¨çº¿å¹¶å…è®¸äº’è®¿ï¼Œå†å›åˆ°è®¾å¤‡åˆ—è¡¨é‡æ–°æŸ¥æ‰¾ã€‚',
+    };
+  }
+  return {
+    title: 'å»ºç«‹è¿œç¨‹è¿æ¥å¤±è´¥',
+    desc: raw || 'è¯·æ£€æŸ¥ç½‘ç»œè¿æ¥ä¸è¢«æ§ç«¯çŠ¶æ€åé‡è¯•ã€‚',
+  };
+}
+
+/* ================= WebRTC Connection Lifecycle ================= */
+function reportSession(phase) {
+  state.phase = phase;
+  renderInputNotice();
+  if (phase !== 'connected' || state.viewOnly) closeVoice();
+  if (!state.managed) return;
+  fetch('/api/session/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      phase, addr: state.hostAddr, display_id: state.displayId, view_only: state.viewOnly,
+      revision: ++state.sessionRevision,
+    }),
+  }).catch(() => {});
+}
+
+async function resolveReconnectRoute(signal) {
+  const response = await fetch('/api/session/resolve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      failed_addr: state.hostAddr,
+      rediscover: state.reconnectAttempt === 2 || state.reconnectAttempt % 5 === 0,
+    }),
+    signal,
+  });
+  if (!response.ok) throw new Error('æš‚æ—¶æ— æ³•æŸ¥è¯¢è®¾å¤‡åœ°å€');
+  const probe = await response.json();
+  if (probe.error_code === 'unsaved') return { active_addr: state.hostAddr };
+  if (probe.error_code === 'invite_required') {
+    const error = new Error('æˆæƒå·²å¤±æ•ˆï¼Œè¯·ä½¿ç”¨å¯¹æ–¹æ–°ç”Ÿæˆçš„ä¸€æ¬¡æ€§é…å¯¹ç ');
+    error.revoked = true;
+    throw error;
+  }
+  if (probe.need_pin && probe.error_code !== 'rate_limited') {
+    if (state.bridge) {
+      const error = new Error('è¯¥ç”µè„‘å·²æ’¤é”€æˆæƒï¼Œè¯·å›åˆ°ä¸»ç•Œé¢é‡æ–°é…å¯¹');
+      error.revoked = true;
+      throw error;
+    }
+    const error = new Error(probe.error_hint || 'è¯·é‡æ–°éªŒè¯ PIN ç ');
+    error.needPin = true;
+    throw error;
+  }
+  if (!probe.online || !probe.auth_ok || !probe.active_addr) {
+    throw new Error(probe.error_hint || 'æš‚æ—¶æ‰¾ä¸åˆ°è¿™å°ç”µè„‘');
+  }
+  return probe;
+}
+
+function updateWindowTitle() {
+  if (!window.clientSetTitle) return;
+  const pending = { connecting: 'è¿æ¥ä¸­', reconnecting: 'æ­£åœ¨é‡è¿', failed: 'è¿æ¥å¤±è´¥', locked: 'å·²é”å±' };
+  const prefix = pending[state.phase] || (state.popout ? 'ç‹¬ç«‹å‰¯å±' : (state.viewOnly ? 'è§‚çœ‹æ¨¡å¼' : 'æ§åˆ¶ä¸­'));
+  const label = state.hostAlias || state.hostAddr;
+  window.clientSetTitle(`AirPane Â· ${label} Â· ${prefix} #${state.displayId}`);
+}
+
+async function connect(isReconnect = false, resolveRoute = isReconnect) {
+  const errBox = $('connectError');
+  errBox.classList.add('hidden');
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
+  if (state.sigAbort) {
+    try { state.sigAbort.abort(); } catch (_) {}
+    state.sigAbort = null;
+  }
+  const myGen = ++state.connGen;
+  const startedAt = Date.now();
+  state.firstFrameMs = null;
+  state.hostLocked = false;
+  state.controlDisabled = false;
+  state.inputIssue = '';
+  renderInputNotice();
+  state.clipboardAck = null;
+  clearStreamPatch();
+  clearPendingInput();
+  $('stageNotice').textContent = '';
+  $('stageNotice').classList.add('hidden');
+
+  if (!isReconnect) {
+    state.manualDisconnect = false;
+    state.reconnectAttempt = 0;
+    state.hasConnectedOnce = false;
+    const prevHost = state.hostAddr;
+    const rawHost = $('inputHost').value.trim();
+    const normHost = normAddr(rawHost);
+    state.hostAddr = normHost;
+    if (normHost && normHost !== rawHost) $('inputHost').value = normHost;
+    if (prevHost && prevHost !== state.hostAddr && !directPeerID()) {
+      state.hostMAC = '';
+      updateWakeBtn();
+    }
+    state.pin = $('inputPin').value.trim();
+    state.hookHotkeys = $('chkHookHotkeys').checked;
+    state.hardwareCursor = $('chkHardwareCursor').checked;
+    state.autoConnect = $('chkAutoConnect').checked;
+    state.codec = $('selInitCodec').value;
+  } else {
+    state.hostAddr = normAddr(state.hostAddr);
+  }
+
+  if (!state.hostAddr) {
+    const msg = $('inputHost').value.trim() ? 'è¯·æ£€æŸ¥æ‰‹åŠ¨è¾“å…¥çš„å±€åŸŸç½‘åœ°å€ã€‚' : 'è¯·å…ˆé€‰æ‹©è¦è¿æ¥çš„ç”µè„‘ã€‚';
+    if (state.fromHub) {
+      $('connectView').classList.add('hidden');
+      $('stageView').classList.remove('hidden');
+      updateTitlebarSessionState(true);
+      showConnOverlay('error', 'åœ°å€æ ¼å¼æ— æ•ˆ', msg);
+    } else {
+      errBox.textContent = msg;
+      errBox.classList.remove('hidden');
+    }
+    return;
+  }
+
+  if (state.standalone) state.hostAlias = state.directPeer?.name || '';
+  const targetLabel = state.hostAlias || 'å¯¹æ–¹ç”µè„‘';
+  reportSession(isReconnect ? 'reconnecting' : 'connecting');
+  if (state.fromHub && !isReconnect) {
+    $('connectView').classList.add('hidden');
+    $('stageView').classList.remove('hidden');
+    updateTitlebarSessionState(true);
+    renderMonitorBar();
+    updateSignalIndicator(false);
+    showConnOverlay('connecting', `æ­£åœ¨è¿æ¥ ${targetLabel}`, 'æ­£åœ¨éªŒè¯è®¾å¤‡å¹¶å»ºç«‹åŠ å¯†è¿æ¥â€¦');
+  }
+
+  $('btnConnect').disabled = true;
+  $('btnConnect').textContent = isReconnect ? 'é‡è¿ä¸­...' : 'æ­£åœ¨å»ºç«‹ç›´è¿...';
+
+  try {
+    releasePeer();
+    if (state.standalone && !isReconnect) {
+      const res = await fetch('/api/direct', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ addr: state.hostAddr, pin: state.pin, peer_id: directPeerID() }),
+      });
+      if (!res.ok) {
+        const err = new Error(await res.text());
+        err.needPin = err.message.includes('PIN');
+        throw err;
+      }
+      const direct = await res.json();
+      if (myGen !== state.connGen) return;
+      state.bridge = direct.bridge;
+      if (direct.peer_id) {
+        state.directPeer = { addr: state.hostAddr, id: direct.peer_id, name: state.hostAlias };
+        state.pin = 'cert:' + direct.peer_id;
+        $('inputPin').value = '';
+      }
+    }
+    if (resolveRoute && state.managed) {
+      const routeAbort = new AbortController();
+      state.sigAbort = routeAbort;
+      const timer = setTimeout(() => routeAbort.abort(), 4500);
+      try {
+        const route = await resolveReconnectRoute(routeAbort.signal);
+        if (myGen !== state.connGen) return;
+        state.hostAddr = normAddr(route.active_addr);
+        $('inputHost').value = state.hostAddr;
+      } finally {
+        clearTimeout(timer);
+        if (state.sigAbort === routeAbort) state.sigAbort = null;
+      }
+    }
+
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    state.pc = pc;
+    state.videoReceiver = null;
+    state.audioReceiver = null;
+    state.curVideoJbMs = -1;
+    state.curAudioJbMs = -1;
+    state.fastPingSupported = false;
+    state.missedFastPings = 0;
+    state.iceRttMs = -1;
+    state.baselineRttMs = 0;
+    state.lastJitterMs = 0;
+    state.activeRouteLabel = '';
+    state.activeRouteDetail = '';
+
+    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    configureVideoCodecPreference(videoTransceiver);
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    const fastDC = pc.createDataChannel('input-fast', { ordered: false, maxRetransmits: 0 });
+    fastDC.binaryType = 'arraybuffer';
+    const ctrlDC = pc.createDataChannel('control', { ordered: true });
+    state.fastDC = fastDC;
+    state.ctrlDC = ctrlDC;
+
+    const sendFastPingNow = () => {
+      if (state.fastDC && state.fastDC.readyState === 'open') {
+        try {
+          binPingView.setUint8(0, 0x03);
+          binPingView.setFloat64(1, performance.now(), false);
+          state.fastDC.send(binPingBuf);
+          return true;
+        } catch (_) {}
+      }
+      return false;
+    };
+    fastDC.onopen = () => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      if (state.waitingMouseChannel) flushMouseQueue();
+      sendFastPingNow();
+    };
+    fastDC.onclose = () => {
+      if (myGen === state.connGen && pc === state.pc && state.waitingMouseChannel === fastDC) flushMouseQueue();
+    };
+    fastDC.onmessage = (ev) => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength !== 9) return;
+      const view = new DataView(ev.data);
+      if (view.getUint8(0) !== 0x03) return;
+      const sentTs = view.getFloat64(1, false);
+      const rtt = Math.max(0, Math.round(performance.now() - sentTs));
+      if (rtt > 60000) return;
+      state.fastPingSupported = true;
+      state.missedFastPings = 0;
+      state.rttMs = rtt;
+      state.inflightPingAt = 0;
+      if ($('tbRtt')) $('tbRtt').textContent = `${state.rttMs} ms`;
+      if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+      updateSignalIndicator(pc.connectionState === 'connected');
+    };
+
+    let firstFrame = false;
+    const markReady = () => {
+      if (myGen !== state.connGen || pc !== state.pc || !firstFrame || state.hostLocked ||
+          pc.connectionState !== 'connected' || ctrlDC.readyState !== 'open') return;
+      if (state.phase === 'connected') return;
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+      state.reconnectAttempt = 0;
+      state.hasConnectedOnce = true;
+      if (!state.connectedAt) state.connectedAt = Date.now();
+      reportSession('connected');
+      updateWindowTitle();
+      if (window.clientSetActiveHost) window.clientSetActiveHost(hostBaseURL(), state.pin);
+      hideConnOverlay();
+      updateSignalIndicator(true);
+      updateStatsHUD();
+      $('reconnectBanner').classList.add('hidden');
+    };
+    ctrlDC.onopen = () => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      syncSessionVisibility();
+      if (state.wantPrivacyOnConnect && !state.viewOnly) {
+        state.wantPrivacyOnConnect = false;
+        sendCtrl({ t: 'privacy_screen', priv: true });
+      }
+      markReady();
+      clearInterval(state.pingTimer);
+      state.inflightPingAt = 0;
+      let pingTick = 0;
+      const sendPing = () => {
+        if (sessionHidden()) return;
+        pingTick++;
+        const nowWall = Date.now();
+        if (state.inflightPingAt && state.fastPingSupported) {
+          state.missedFastPings++;
+        }
+        if (!state.inflightPingAt) state.inflightPingAt = nowWall;
+        // Prefer 9-byte unordered binary ping on fastDC (immune to SCTP head-of-line blocking).
+        sendFastPingNow();
+        // Keep JSON control ping as fallback for older hosts or if >=3 consecutive fastDC pings drop.
+        if ((!state.fastPingSupported && (pingTick === 1 || pingTick % 2 === 0)) || state.missedFastPings >= 3) {
+          sendCtrl({ t: 'ping', ts: nowWall });
+        }
+      };
+      sendPing();
+      state.pingTimer = setInterval(sendPing, 1000);
+    };
+    ctrlDC.onmessage = (ev) => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      handleHostControl(ev.data);
+      if (state.hostLocked && state.phase !== 'locked') {
+        sendCtrl({ t: 'release_all_keys' });
+        if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
+        reportSession('locked');
+        updateWindowTitle();
+        showConnOverlay('connecting', 'å¯¹æ–¹ç”µè„‘å·²é”å±', 'ç­‰å¾… Windows è§£é”ï¼Œéšåè‡ªåŠ¨æ¢å¤ç”»é¢ã€‚');
+      } else if (!state.hostLocked && state.phase === 'locked') {
+        markReady();
+        if (!firstFrame) showConnOverlay('connecting', 'å·²è§£é”', 'æ­£åœ¨ç­‰å¾…æ¡Œé¢ç”»é¢â€¦');
+      }
+    };
+    ctrlDC.onclose = () => {
+      if (myGen === state.connGen && pc === state.pc && state.hasConnectedOnce) scheduleReconnect();
+    };
+
+    // Separate video & audio streams completely eliminate Chromium A/V lip-sync delay!
+    const videoStream = new MediaStream();
+    state.videoStream = videoStream;
+    const audioStream = new MediaStream();
+    const videoEl = $('remoteVideo');
+    const audioEl = $('remoteAudio');
+    videoEl.srcObject = videoStream;
+    videoEl.muted = true;
+    videoEl.disablePictureInPicture = true;
+    if ('disableRemotePlayback' in videoEl) videoEl.disableRemotePlayback = true;
+    const onVideoFrame = () => {
+      if (myGen !== state.connGen || pc !== state.pc || videoEl.srcObject !== videoStream) return;
+      if (videoEl.videoWidth > 0 && videoEl.readyState >= 2) {
+        syncNativeSize();
+        if (!firstFrame) state.firstFrameMs = Date.now() - startedAt;
+        firstFrame = true;
+        markReady();
+      }
+      updateStatsHUD();
+    };
+    videoEl.onloadeddata = onVideoFrame;
+    videoEl.onplaying = onVideoFrame;
+    videoEl.onresize = onVideoFrame;
+    audioEl.srcObject = audioStream;
+    audioEl.muted = state.muted;
+
+    pc.ontrack = (ev) => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      if (ev.track.kind === 'video') {
+        videoStream.addTrack(ev.track);
+        if (ev.receiver) {
+          state.videoReceiver = ev.receiver;
+          // Adapt the initial delay to measured jitter and packet loss.
+          const initVideoMs = state.profile === 'remote' ? 10 : 0;
+          applyReceiverJitterTarget(ev.receiver, initVideoMs, 'video');
+        }
+        if (!state.videoPaused) videoEl.play().catch(() => {});
+      } else if (ev.track.kind === 'audio') {
+        audioStream.addTrack(ev.track);
+        if (ev.receiver) {
+          state.audioReceiver = ev.receiver;
+          const initAudioMs = state.profile === 'remote' ? 16 : 8;
+          applyReceiverJitterTarget(ev.receiver, initAudioMs, 'audio');
+        }
+        audioEl.play().catch(() => {});
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (myGen !== state.connGen || pc !== state.pc) return;
+      if (pc.connectionState === 'connected') {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+        clearTimeout(state.iceWatchdogTimer);
+        state.iceWatchdogTimer = null;
+        markReady();
+        if (state.phase !== 'connected') {
+          if (!isReconnect && !state.hostLocked) showConnOverlay('connecting', `æ­£åœ¨è¿æ¥ ${targetLabel}`, 'æ­£åœ¨ç­‰å¾…å¯¹æ–¹çš„æ¡Œé¢ç”»é¢â€¦');
+          state.frameResumeDeadline = 0;
+          const checkFrame = () => {
+            if (myGen !== state.connGen || pc !== state.pc || state.phase === 'connected') return;
+            if (state.hostLocked || sessionHidden()) {
+              state.iceWatchdogTimer = setTimeout(checkFrame, 12000);
+              return;
+            }
+            const remaining = state.frameResumeDeadline - Date.now();
+            if (remaining > 0) {
+              state.iceWatchdogTimer = setTimeout(checkFrame, remaining);
+              return;
+            }
+            const warning = $('stageNotice').classList.contains('hidden') ? '' : $('stageNotice').textContent;
+            const reason = firstFrame ? 'æ§åˆ¶é€šé“æ²¡æœ‰å°±ç»ªï¼Œè¯·é‡è¯•ã€‚'
+              : warning || 'è¯·ç¡®è®¤å¯¹æ–¹å·²è¿›å…¥ Windows æ¡Œé¢ï¼Œä¸”å·²å‡†å¤‡å¥½ ffmpeg.exeã€‚';
+            disconnect(false);
+            showConnOverlay('error', firstFrame ? 'æ§åˆ¶é€šé“è¿æ¥è¶…æ—¶' : 'å·²è¿ä¸Šç”µè„‘ï¼Œä½†æ²¡æœ‰æ”¶åˆ°ç”»é¢', reason);
+          };
+          state.iceWatchdogTimer = setTimeout(checkFrame, 12000);
+        }
+        startTelemetryLoop();
+      } else if (pc.connectionState === 'failed') {
+        if (!state.hasConnectedOnce && !isReconnect) {
+          clearTimeout(state.iceWatchdogTimer);
+          state.iceWatchdogTimer = null;
+          disconnect(false);
+          showConnOverlay(
+            'error',
+            'è§†é¢‘é€šé“å»ºç«‹å¤±è´¥',
+            'å·²æ‰¾åˆ°å¯¹æ–¹ç”µè„‘ã€‚è¯·åœ¨å¯¹æ–¹ç”µè„‘ç‚¹å‡»ã€Œè¿™å°ç”µè„‘ã€æ—çš„ã€Œå…è®¸è¿æ¥ã€ï¼Œç¡®è®¤åé‡è¯•ã€‚'
+          );
+          return;
+        }
+        if (!state.manualDisconnect) scheduleReconnect();
+      } else if (pc.connectionState === 'disconnected') {
+        if ((state.hasConnectedOnce || state.hostLocked) && !state.manualDisconnect) scheduleReconnect();
+      }
+    };
+
+    const presetInfo = !isReconnect && state.autoPreset && state.bridge
+      ? readPresetInfo(state.bridge) : null;
+    const offer = await pc.createOffer();
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+    await pc.setLocalDescription(offer);
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+
+    const gatherCapMs = 400;
+    await new Promise((resolve) => {
+      if (pc.iceGatheringState === 'complete') return resolve();
+      const timer = setTimeout(resolve, gatherCapMs);
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === 'complete') {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+    });
+    const preset = await presetInfo;
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+    if (preset) Object.assign(state, preset);
+
+    const offerSDPOut = lanSDP(pc.localDescription.sdp, true);
+    const sigAbort = new AbortController();
+    state.sigAbort = sigAbort;
+    const sigTimeout = setTimeout(() => sigAbort.abort(), 12000);
+    let resp;
+    try {
+      resp = await fetch(hostBaseURL() + '/api/signal/offer', {
+        method: 'POST',
+        signal: sigAbort.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-AirPane-PIN': state.pin,
+        },
+        body: JSON.stringify({
+          sdp: offerSDPOut,
+          type: pc.localDescription.type,
+          config: {
+            display_id: state.displayId,
+            fps: state.fps,
+            bitrate_kbps: state.bitrateKbps,
+            codec: state.codec,
+            profile: state.profile,
+            max_height: state.maxHeight,
+            audio: !state.muted,
+            draw_mouse: !state.hardwareCursor,
+            capture_mode: state.captureMode,
+          },
+        }),
+      });
+    } finally {
+      clearTimeout(sigTimeout);
+      if (state.sigAbort === sigAbort) state.sigAbort = null;
+    }
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+
+    if (resp.status === 401 && state.bridge) {
+      const err = new Error('è¿™å°ç”µè„‘çš„æˆæƒå·²å¤±æ•ˆï¼Œè¯·å…³é—­çª—å£åé‡æ–°é…å¯¹');
+      err.revoked = true;
+      throw err;
+    }
+    if (resp.status === 401) {
+      const e = new Error('PIN ç é”™è¯¯');
+      e.needPin = true;
+      throw e;
+    }
+    if (!resp.ok) {
+      const txt = await resp.text();
+      throw new Error(txt || ('HTTP ' + resp.status));
+    }
+
+    const ans = await resp.json();
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+    await pc.setRemoteDescription({ type: ans.type, sdp: lanSDP(ans.sdp) });
+    if (myGen !== state.connGen) { try { pc.close(); } catch (_) {} return; }
+
+    if (state.pinEditedInOverlay) {
+      state.pinEditedInOverlay = false;
+      if (state.fromHub && window.clientSyncDevicePIN) {
+        window.clientSyncDevicePIN(state.hostAddr, state.pin);
+      }
+    }
+
+    if (ans.host_mac) {
+      state.hostMAC = ans.host_mac;
+      updateWakeBtn();
+    }
+    if (!isReconnect) await persistClientConfig(false);
+
+    state.displays = ans.displays || [];
+    if (ans.caps) state.hostCaps = ans.caps;
+    if (ans.active) {
+      state.displayId = ans.active.display_id;
+      state.encoderText = ans.active.encoder;
+      state.privacyScreen = !!ans.active.privacy_screen;
+      if (ans.active.fps > 0) state.fps = ans.active.fps;
+      if (ans.active.bitrate_kbps > 0) state.bitrateKbps = ans.active.bitrate_kbps;
+      if (ans.active.profile) state.profile = ans.active.profile;
+      if (ans.active.host_mem_mb) state.hostMemMB = ans.active.host_mem_mb;
+    }
+    if (!isReconnect) {
+      setUserStreamTarget(state.profile, state.bitrateKbps);
+    }
+
+    $('connectView').classList.add('hidden');
+    $('stageView').classList.remove('hidden');
+    updateTitlebarSessionState(true);
+    if (pc.connectionState !== 'connected') {
+      if (!isReconnect) {
+        showConnOverlay('connecting', `æ­£åœ¨å»ºç«‹ç›´è¿é€šé“`, `ä¿¡ä»¤æ¡æ‰‹æˆåŠŸï¼Œæ­£åœ¨æ‰“é€š ${targetLabel} éŸ³è§†é¢‘ç›´è¿...`);
+      }
+      state.iceWatchdogTimer = setTimeout(() => {
+        if (myGen !== state.connGen || pc !== state.pc || pc.connectionState === 'connected') return;
+        if (!isReconnect && !state.hasConnectedOnce) {
+          disconnect(false);
+          showConnOverlay(
+            'error',
+            'è§†é¢‘ç›´è¿é€šé“è¶…æ—¶',
+            'æ¡æ‰‹æˆåŠŸï¼Œä½†æœªèƒ½å»ºç«‹è§†é¢‘è¿æ¥ã€‚è¯·åœ¨å¯¹æ–¹çš„ AirPane ä¸­æ‰“å¼€ã€Œè½¯ä»¶è®¾ç½® â†’ å¸¸è§„ â†’ æ£€æŸ¥ç½‘ç»œã€ï¼Œå¹¶ç¡®è®¤ Wi-Fi å…è®¸è®¾å¤‡äº’è®¿ã€‚'
+          );
+        } else if (!state.manualDisconnect) {
+          releasePeer();
+          scheduleReconnect();
+        }
+      }, 10000);
+    }
+
+    renderMonitorBar();
+    updateProfileBtn();
+    updateAudioBtn();
+    updateHotkeyBtn();
+    updateViewOnlyBtn();
+    updatePrivacyBtn();
+    syncStreamSelects();
+    applyViewportStyle();
+    applyUIPrefs();
+    updateStatsHUD();
+
+    if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
+    updateWindowTitle();
+    $('viewport').focus();
+  } catch (e) {
+    if (myGen !== state.connGen) return;
+    if (isReconnect && !state.manualDisconnect && !e?.needPin && !e?.revoked) {
+      releasePeer();
+      scheduleReconnect();
+      return;
+    }
+    disconnect(false);
+    const info = friendlyConnectError(e);
+    if (state.fromHub || isReconnect || (e && e.needPin && !$('stageView').classList.contains('hidden'))) {
+      $('connectView').classList.add('hidden');
+      $('stageView').classList.remove('hidden');
+      updateTitlebarSessionState(true);
+      renderMonitorBar();
+      showConnOverlay('error', info.title, info.desc, { needPin: !!info.needPin });
+    } else {
+      errBox.textContent = `${info.title}ï¼š${info.desc}`;
+      if (info.needPin) {
+        $('inputPin').focus();
+        $('inputPin').select();
+      }
+      errBox.classList.remove('hidden');
+    }
+  } finally {
+    if (myGen === state.connGen) {
+      $('btnConnect').disabled = false;
+      $('btnConnect').textContent = 'è¿æ¥æ¡Œé¢';
+    }
+  }
+}
+
+function scheduleReconnect() {
+  if (state.manualDisconnect || state.reconnectTimer) return;
+  if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
+  updateSignalIndicator(false);
+  const limit = state.managed ? 30 : 8;
+  if (state.reconnectAttempt >= limit) {
+    disconnect(false);
+    showConnOverlay('error', 'æš‚æ—¶æ— æ³•é‡æ–°è¿æ¥', 'è¯·ç¡®è®¤å¯¹æ–¹ç”µè„‘åœ¨çº¿ï¼Œå†ç‚¹å‡»é‡è¯•ã€‚');
+    return;
+  }
+  reportSession('reconnecting');
+  updateWindowTitle();
+  hideConnOverlay();
+  state.reconnectAttempt++;
+  const delayMs = Math.min(5000, state.reconnectAttempt * 1200);
+  $('reconnectBanner').classList.remove('hidden');
+  $('reconnectText').textContent = `æ­£åœ¨é‡æ–°è¿æ¥ ${state.hostAlias || 'å¯¹æ–¹ç”µè„‘'} (${state.reconnectAttempt}/${limit})â€¦`;
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    if (!state.manualDisconnect) connect(true);
+  }, delayMs);
+}
+
+// Release the old tracks and their JS closures before any reconnect can
+// create another decoder. Never stop a track on a temporary minimize.
+function releasePeer() {
+  invalidateMouseArea();
+  state.inputIssue = '';
+  renderInputNotice();
+  clearTimeout(state.iceWatchdogTimer);
+  clearTimeout(state.desktopHint);
+  state.iceWatchdogTimer = null;
+  clearInterval(state.pingTimer);
+  clearInterval(state.statsTimer);
+  clearTimeout(state.pauseTimer);
+  state.pauseTimer = null;
+  clearMouseQueue();
+  const pc = state.pc;
+  state.pc = null;
+  for (const dc of [state.fastDC, state.ctrlDC]) {
+    if (dc) dc.onopen = dc.onmessage = dc.onclose = null;
+  }
+  state.fastDC = state.ctrlDC = null;
+  state.videoReceiver = state.audioReceiver = null;
+  state.videoPaused = false;
+  const video = $('remoteVideo');
+  video.onloadeddata = video.onplaying = video.onresize = null;
+  for (const el of [video, $('remoteAudio')]) {
+    const stream = el === video ? state.videoStream : el.srcObject;
+    el.pause?.();
+    el.srcObject = null;
+    for (const track of stream?.getTracks?.() || []) track.stop();
+  }
+  state.videoStream = null;
+  if (pc) {
+    pc.ontrack = pc.onconnectionstatechange = pc.onicegatheringstatechange = null;
+    try { pc.close(); } catch (_) {}
+  }
+}
+
+function disconnect(showLauncher = true) {
+  closeVoice();
+  clearStreamPatch();
+  clearPendingInput();
+  state.manualDisconnect = true;
+  state.connGen++;
+  $('btnConnect').disabled = false;
+  $('btnConnect').textContent = 'è¿æ¥æ¡Œé¢';
+  if (state.sigAbort) {
+    try { state.sigAbort.abort(); } catch (_) {}
+    state.sigAbort = null;
+  }
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  clearTimeout(state.iceWatchdogTimer);
+  state.iceWatchdogTimer = null;
+  clearTimeout(state.hudHideTimer);
+  state.inflightPingAt = 0;
+  state.abrHighStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrCleanStreak = 0;
+  state.abrCooldownUntil = 0;
+  if (state.abrActive) {
+    state.profile = state.userTargetProfile;
+    state.bitrateKbps = state.userTargetBitrateKbps;
+  }
+  state.abrActive = false;
+  state.abrCeilingKbps = 0;
+  state.abrLastStepUpAt = 0;
+  state.curVideoJbMs = -1;
+  state.curAudioJbMs = -1;
+  state.fastPingSupported = false;
+  state.missedFastPings = 0;
+  state.iceRttMs = -1;
+  state.baselineRttMs = 0;
+  state.lastJitterMs = 0;
+  state.activeRouteLabel = '';
+  state.activeRouteDetail = '';
+  state.connectedAt = 0;
+  state.lastFps = 0;
+  state.lastMbps = 0;
+  state.lastLossPct = 0;
+  updateSignalIndicator(false);
+  if ($('tbDuration')) $('tbDuration').textContent = '00:00:00';
+  if ($('tbRtt')) $('tbRtt').textContent = '-- ms';
+  if ($('stmDur')) $('stmDur').textContent = '00:00:00';
+  state.pressedButtons.clear();
+  setGameMode(false);
+  closeQuickText();
+  if (window.clientSetHookEnabled) window.clientSetHookEnabled(false);
+  if (window.clientSetActiveHost) window.clientSetActiveHost('', '');
+  sendCtrl({ t: 'release_all_keys' });
+  releasePeer();
+  $('reconnectBanner').classList.add('hidden');
+  closePopovers();
+  if (showLauncher) {
+    $('stageView').classList.add('hidden');
+    $('connectView').classList.remove('hidden');
+    updateTitlebarSessionState(false);
+    if (window.clientSetTitle) window.clientSetTitle('AirPane æ§åˆ¶ç«¯ Â· è¶…ä½å»¶è¿Ÿè¿œç¨‹æ¡Œé¢');
+  }
+}
+
+function sessionHidden() {
+  return state.minimized || document.hidden;
+}
+
+// A native minimize need not produce a DOM visibilitychange. Also check
+// when control opens, including a reconnect completed in the background.
+function syncSessionVisibility() {
+  const pc = state.pc;
+  if (!pc) return;
+  if (sessionHidden()) {
+    if (state.videoPaused || state.pauseTimer || state.ctrlDC?.readyState !== 'open') return;
+    const timer = setTimeout(() => {
+      if (timer !== state.pauseTimer || pc !== state.pc) return;
+      state.pauseTimer = null;
+      if (!sessionHidden() || state.ctrlDC?.readyState !== 'open') return;
+      try {
+        sendCtrl({ t: 'set_stream', pause: true });
+      } catch (_) {
+        // A closing channel will be replaced by the reconnect handler.
+        return;
+      }
+      state.videoPaused = true;
+      // Detach the video sink so the compositor can discard its last
+      // surfaces. Keep WebRTC, audio and the original track alive.
+      const video = $('remoteVideo');
+      video.pause?.();
+      video.srcObject = null;
+    }, 1200);
+    state.pauseTimer = timer;
+    return;
+  }
+
+  if (!state.pauseTimer && !state.videoPaused) return;
+  clearTimeout(state.pauseTimer);
+  state.pauseTimer = null;
+  state.inflightPingAt = 0;
+  state.missedFastPings = 0;
+  state.abrHighStreak = state.abrMildStreak = state.abrCleanStreak = 0;
+  state.abrCooldownUntil = Date.now() + 8000;
+  state.prevStatsTs = 0;
+  if (!state.videoPaused) return;
+  // A remote host may need to restart its encoder after resuming. Never
+  // count time spent minimized against a pending first-frame timeout.
+  state.frameResumeDeadline = Date.now() + 12000;
+  state.videoPaused = false;
+  const video = $('remoteVideo');
+  video.srcObject = state.videoStream;
+  video.play?.().catch(() => {});
+  sendCtrl({ t: 'set_stream', pause: false });
+}
+
+window.__onMinimized = minimized => {
+  state.minimized = minimized;
+  syncSessionVisibility();
+};
+document.addEventListener('visibilitychange', syncSessionVisibility);
+
+/* ================= Dynamic Jitter Buffer, Active Route & Bidirectional ABR ================= */
+const ABR_LADDER_KBPS = [2000, 3000, 4000, 5000, 8000, 12000, 16000, 20000, 25000, 30000, 40000, 50000, 60000, 80000, 100000];
+
+function setUserStreamTarget(profile, bitrateKbps) {
+  state.userTargetProfile = profile || state.profile;
+  state.userTargetBitrateKbps = bitrateKbps || state.bitrateKbps;
+  state.abrActive = false;
+  state.abrCeilingKbps = 0;
+  state.abrLastStepUpAt = 0;
+  state.abrCleanStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrHighStreak = 0;
+}
+
+function applyReceiverJitterTarget(receiver, targetMs, kind) {
+  if (!receiver) return;
+  const clamped = Math.max(0, Math.min(80, Math.round(targetMs)));
+  if (kind === 'video' && state.curVideoJbMs === clamped) return;
+  if (kind === 'audio' && state.curAudioJbMs === clamped) return;
+  try {
+    if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = clamped;
+    if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = clamped / 1000;
+    if (kind === 'video') state.curVideoJbMs = clamped;
+    else state.curAudioJbMs = clamped;
+  } catch (_) {}
+}
+
+function computeDynamicJitterTargets(profile, jitterMs, lossPct, rttMs) {
+  if (profile === 'game') {
+    // Let short bursts settle without adding a buffer on a clean LAN.
+    const videoMs = jitterMs < 4 && lossPct < 0.5 ? 0 : Math.min(12, Math.round(jitterMs + lossPct * 2));
+    return { videoMs, audioMs: lossPct >= 2 ? 14 : 8 };
+  }
+  if (lossPct < 0.5 && jitterMs < 4) {
+    return { videoMs: 0, audioMs: 10 };
+  }
+  if (lossPct < 0.5 && jitterMs < 5 && rttMs > 0 && rttMs < 30) {
+    return { videoMs: 4, audioMs: 14 };
+  }
+  const rawVideo = Math.round(jitterMs * 2.1 + lossPct * 4.5);
+  const videoMs = Math.max(0, Math.min(45, rawVideo));
+  const audioMs = Math.max(10, Math.min(60, videoMs + 10));
+  return { videoMs, audioMs };
+}
+
+function updateDynamicJitterBuffer(jitterMs, lossPct, rttMs, immediate = false) {
+  const desired = computeDynamicJitterTargets(state.profile, jitterMs, lossPct, rttMs);
+
+  let nextV = desired.videoMs;
+  if (!immediate && state.curVideoJbMs >= 0 && desired.videoMs < state.curVideoJbMs) {
+    // Fast attack on jitter spike, gentle step-down (-3 ms/s) when link cleans up.
+    nextV = Math.max(desired.videoMs, state.curVideoJbMs - 3);
+  }
+  let nextA = desired.audioMs;
+  if (!immediate && state.curAudioJbMs >= 0 && desired.audioMs < state.curAudioJbMs) {
+    nextA = Math.max(desired.audioMs, state.curAudioJbMs - 4);
+  }
+  applyReceiverJitterTarget(state.videoReceiver, nextV, 'video');
+  applyReceiverJitterTarget(state.audioReceiver, nextA, 'audio');
+}
+
+function inspectSelectedCandidatePair(stats) {
+  let selectedPairId = '';
+  let selectedPair = null;
+  const locals = new Map();
+  const remotes = new Map();
+  stats.forEach(rep => {
+    if (rep.type === 'transport' && rep.selectedCandidatePairId) {
+      selectedPairId = rep.selectedCandidatePairId;
+    } else if (rep.type === 'local-candidate') {
+      locals.set(rep.id, rep);
+    } else if (rep.type === 'remote-candidate') {
+      remotes.set(rep.id, rep);
+    }
+  });
+  if (selectedPairId && stats.get) {
+    selectedPair = stats.get(selectedPairId) || null;
+  }
+  if (!selectedPair) {
+    stats.forEach(rep => {
+      if (rep.type === 'candidate-pair' && (rep.selected || (rep.nominated && rep.state === 'succeeded'))) {
+        selectedPair = rep;
+      }
+    });
+  }
+  if (!selectedPair) return;
+
+  if (typeof selectedPair.currentRoundTripTime === 'number' && selectedPair.currentRoundTripTime >= 0) {
+    state.iceRttMs = Math.round(selectedPair.currentRoundTripTime * 1000);
+    if (!state.fastPingSupported && state.rttMs === 0) {
+      state.rttMs = state.iceRttMs;
+    }
+  }
+  const lc = locals.get(selectedPair.localCandidateId);
+  const rc = remotes.get(selectedPair.remoteCandidateId);
+  if (!rc) return;
+  const rip = rc.address || rc.ip || '';
+  const lip = (lc && (lc.address || lc.ip)) || '';
+  const rtype = rc.candidateType || '';
+  const proto = (rc.protocol || 'udp').toUpperCase();
+  state.activeRouteLabel = `${proto} å±€åŸŸç½‘${rip.includes(':') ? ' IPv6' : ''}`;
+  if (lip && rip) {
+    const portSuffix = rc.port ? `:${rc.port}` : '';
+    state.activeRouteDetail = `${proto} ${lip} â†’ ${rip}${portSuffix} [${rtype || 'host'}]`;
+  }
+}
+
+function stepDownOneRung(curBrKbps) {
+  const lower = ABR_LADDER_KBPS.filter(v => v < curBrKbps).pop();
+  return lower || null;
+}
+
+function stepUpOneRung(curBrKbps, capKbps) {
+  const higher = ABR_LADDER_KBPS.find(v => v > curBrKbps && v <= capKbps);
+  if (higher) return higher;
+  if (curBrKbps < capKbps) return capKbps;
+  return null;
+}
+
+function computeAutoBitrateStep(profile, curBrKbps, cleanMbps, effectiveRttMs, deltaLossRate, baselineRttMs = 0) {
+  const isGame = profile === 'game';
+  const targetMbps = curBrKbps / 1000;
+  const rttDelta = baselineRttMs > 0 ? Math.max(0, effectiveRttMs - baselineRttMs) : effectiveRttMs;
+
+  const severe = isGame
+    ? ((effectiveRttMs >= 260 && cleanMbps > 0.2 && cleanMbps < targetMbps * 0.85) ||
+        effectiveRttMs >= 600 ||
+        (deltaLossRate >= 0.12 && cleanMbps > 1.0))
+    : (cleanMbps >= 1.8 && (effectiveRttMs >= 320 || deltaLossRate >= 0.12)) || effectiveRttMs >= 700;
+
+  if (severe) {
+    if (isGame && (curBrKbps <= 3000 || (curBrKbps <= 4000 && effectiveRttMs >= 600))) {
+      return { severity: 'severe', profile: 'remote', bitrateKbps: Math.min(curBrKbps, 4000) };
+    }
+    const desired = cleanMbps > 0.5
+      ? Math.min(curBrKbps * 0.58, cleanMbps * 1000 * 0.72)
+      : curBrKbps * 0.5;
+    let nextBr = ABR_LADDER_KBPS[0];
+    for (const step of ABR_LADDER_KBPS) {
+      if (step <= desired && step < curBrKbps) nextBr = step;
+    }
+    if (nextBr >= curBrKbps) {
+      const lower = stepDownOneRung(curBrKbps);
+      if (!lower) return null;
+      nextBr = lower;
+    }
+    return { severity: 'severe', profile: null, bitrateKbps: nextBr };
+  }
+
+  // Proactive mild congestion guard: step down 1 rung when real queueing delay or sustained loss appears.
+  const mild = cleanMbps >= 2.0 && (rttDelta >= 85 || deltaLossRate >= 0.045);
+  if (mild) {
+    const lower = stepDownOneRung(curBrKbps);
+    if (!lower) return null;
+    return { severity: 'mild', profile: null, bitrateKbps: lower };
+  }
+  return null;
+}
+
+// VBR can encode a scrolling desktop using far less than half its peak.
+// Require actual video traffic and sustained clean samples before stepping up.
+function recoverStreamQuality(nowMs, mbps, rttDelta, lossRate, jitterMs) {
+  if (!state.abrActive) return null;
+  if (nowMs - state.abrLastStepUpAt >= 120000) state.abrCeilingKbps = 0;
+  const cap = Math.min(state.userTargetBitrateKbps, state.abrCeilingKbps || Infinity);
+  const restoreProfile = state.profile !== state.userTargetProfile && !state.abrCeilingKbps;
+  if ((state.bitrateKbps >= cap && !restoreProfile) ||
+      mbps < Math.min(2, state.bitrateKbps / 2000) ||
+      rttDelta >= 22 || lossRate >= 0.008 || jitterMs >= 10) {
+    state.abrCleanStreak = 0;
+    return null;
+  }
+  if (++state.abrCleanStreak < 12) return null;
+  const next = stepUpOneRung(state.bitrateKbps, cap) || state.bitrateKbps;
+  const patch = { t: 'set_stream', br: next };
+  state.bitrateKbps = next;
+  state.abrLastStepUpAt = nowMs;
+  if (next >= state.userTargetBitrateKbps) {
+    state.abrActive = false;
+    if (restoreProfile) {
+      state.profile = state.userTargetProfile;
+      patch.pr = state.profile;
+    }
+  }
+  resetAbrCooldown(15000);
+  return patch;
+}
+
+function resetAbrCooldown(ms = 15000) {
+  state.abrHighStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrCleanStreak = 0;
+  state.abrCooldownUntil = Date.now() + ms;
+}
+
+function startTelemetryLoop() {
+  clearInterval(state.statsTimer);
+  state.prevBytes = 0;
+  state.prevStatsTs = 0;
+  state.prevPktsRecv = 0;
+  state.prevPktsLost = 0;
+  state.prevDecodeTime = 0;
+  state.prevFramesDecoded = 0;
+  state.prevJBDelay = 0;
+  state.prevJBEmitted = 0;
+  state.abrHighStreak = 0;
+  state.abrMildStreak = 0;
+  state.abrCleanStreak = 0;
+  state.abrCooldownUntil = Date.now() + 5000;
+
+  state.statsTimer = setInterval(async () => {
+    if (!state.pc || sessionHidden()) return;
+    try {
+      const pc = state.pc;
+      const stats = await pc.getStats();
+      if (pc !== state.pc || sessionHidden()) return;
+      inspectSelectedCandidatePair(stats);
+      stats.forEach(rep => {
+        if (rep.type === 'inbound-rtp' && rep.kind === 'video') {
+          const now = rep.timestamp || performance.now();
+          let mbps = 0;
+          if (state.prevStatsTs > 0 && now > state.prevStatsTs) {
+            const dt = (now - state.prevStatsTs) / 1000;
+            mbps = ((rep.bytesReceived - state.prevBytes) * 8) / dt / 1e6;
+          }
+          const pktsRecv = rep.packetsReceived || 0;
+          const pktsLost = rep.packetsLost || 0;
+          let deltaLossRate = 0;
+          let displayLossPct = 0;
+          if (state.prevStatsTs > 0) {
+            const dRecv = Math.max(0, pktsRecv - state.prevPktsRecv);
+            const dLost = Math.max(0, pktsLost - state.prevPktsLost);
+            if (dRecv + dLost > 0) displayLossPct = (dLost / (dRecv + dLost)) * 100;
+            if (dRecv + dLost >= 40) deltaLossRate = dLost / (dRecv + dLost);
+          }
+          let decMs = 0;
+          if (rep.framesDecoded > state.prevFramesDecoded && rep.totalDecodeTime >= state.prevDecodeTime) {
+            decMs = ((rep.totalDecodeTime - state.prevDecodeTime) / (rep.framesDecoded - state.prevFramesDecoded)) * 1000;
+          }
+          let jbMs = 0;
+          if (rep.jitterBufferEmittedCount > state.prevJBEmitted && rep.jitterBufferDelay >= state.prevJBDelay) {
+            jbMs = ((rep.jitterBufferDelay - state.prevJBDelay) / (rep.jitterBufferEmittedCount - state.prevJBEmitted)) * 1000;
+          }
+          state.prevBytes = rep.bytesReceived || 0;
+          state.prevStatsTs = now;
+          state.prevPktsRecv = pktsRecv;
+          state.prevPktsLost = pktsLost;
+          state.prevDecodeTime = rep.totalDecodeTime || 0;
+          state.prevFramesDecoded = rep.framesDecoded || 0;
+          state.prevJBDelay = rep.jitterBufferDelay || 0;
+          state.prevJBEmitted = rep.jitterBufferEmittedCount || 0;
+
+          const v = $('remoteVideo');
+          const fps = rep.framesPerSecond ? Math.round(rep.framesPerSecond) : 0;
+          const jitterNum = rep.jitter ? rep.jitter * 1000 : 0;
+          const cleanMbps = Math.max(0, mbps);
+          const inflightAge = state.inflightPingAt ? Math.max(0, Date.now() - state.inflightPingAt) : 0;
+          // On unreliable unordered fastDC, a single dropped probe under 2-3% loss is NOT a 1000ms stall;
+          // only escalate via inflightAge once >=2 consecutive probes miss (or on reliable ctrlDC).
+          const stalledAge = (!state.fastPingSupported || state.missedFastPings >= 2) ? inflightAge : 0;
+          const effectiveRttMs = Math.max(state.rttMs, stalledAge);
+
+          // Track baseline RTT using clean samples from the current LAN.
+          if (state.rttMs > 0 && displayLossPct < 1.0) {
+            if (!state.baselineRttMs || state.rttMs < state.baselineRttMs) {
+              state.baselineRttMs = state.rttMs;
+            } else if (cleanMbps < (state.bitrateKbps / 1000) * 0.65) {
+              state.baselineRttMs = state.baselineRttMs * 0.96 + state.rttMs * 0.04;
+            }
+          }
+
+          state.lastFps = fps;
+          state.lastMbps = cleanMbps;
+          state.lastLossPct = displayLossPct;
+          state.lastJitterMs = jitterNum;
+
+          // Dynamically tune WebRTC video/audio jitter buffer from live link health & route bypass status!
+          updateDynamicJitterBuffer(jitterNum, displayLossPct, state.rttMs, false);
+
+          const durTxt = state.connectedAt ? formatDuration(Date.now() - state.connectedAt) : '00:00:00';
+          // Collect link health for ABR regardless of overlay visibility.
+          // Render only the selected layout, avoiding hidden DOM writes.
+          if (state.showStats && uiPrefs.statsStyle === 'card') {
+            const res = v.videoWidth ? `${v.videoWidth}Ã—${v.videoHeight}` : '--';
+            $('stEnc').textContent = state.encoderText;
+            $('stRes').textContent = res;
+            $('stFps').textContent = `${fps} FPS`;
+            $('stMbps').textContent = `${cleanMbps.toFixed(2)} Mbps`;
+            $('stRtt').textContent = `${state.rttMs} ms`;
+            $('stJitterBuf').textContent = `${jbMs.toFixed(1)} ms`;
+            $('stDec').textContent = `${decMs.toFixed(1)} ms`;
+            $('stLoss').textContent = `${jitterNum.toFixed(1)}ms / ${pktsLost}`;
+            $('stHostMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(1)} MB` : '--';
+          } else if (state.showStats && uiPrefs.statsStyle === 'pill') {
+            $('stPillFps').textContent = `${fps} FPS`;
+            $('stPillRtt').textContent = `${state.rttMs} ms`;
+            $('stPillMbps').textContent = `${cleanMbps.toFixed(1)}M`;
+            $('stPillJb').textContent = `ç¼“å†² ${jbMs.toFixed(1)}ms`;
+          } else if (state.showStats) {
+            const routeTxt = state.activeRouteLabel || 'UDP å±€åŸŸç½‘';
+            if ($('stmDur')) $('stmDur').textContent = durTxt;
+            if ($('stmRoute')) $('stmRoute').textContent = routeTxt;
+            if ($('stmFps')) $('stmFps').textContent = `${fps} fps`;
+            if ($('stmMbps')) $('stmMbps').textContent = `${cleanMbps.toFixed(1)} Mbps`;
+            if ($('stmRtt')) $('stmRtt').textContent = `${state.rttMs} ms`;
+            if ($('stmJb')) $('stmJb').textContent = `${jbMs.toFixed(1)} ms ç¼“å†²`;
+            if ($('stmDec')) $('stmDec').textContent = `${decMs.toFixed(1)} ms è§£ç `;
+            if ($('stmLoss')) $('stmLoss').textContent = `${displayLossPct.toFixed(1)}% ä¸¢åŒ…`;
+            if ($('stmRes')) $('stmRes').textContent = formatResShort(v.videoWidth, v.videoHeight);
+            if ($('stmEnc')) $('stmEnc').textContent = state.encoderText;
+            if ($('stmMem')) $('stmMem').textContent = state.hostMemMB ? `${state.hostMemMB.toFixed(0)} MB` : '--';
+          }
+
+          // Unified titlebar status & fullscreen collapsed pull pill
+          if ($('tbDuration')) $('tbDuration').textContent = durTxt;
+          if ($('tbRtt')) $('tbRtt').textContent = `${state.rttMs} ms`;
+          if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+          updateSignalIndicator(state.pc && state.pc.connectionState === 'connected');
+          if (!$('controlCenter').classList.contains('hidden')) updateStatsHUD();
+
+          // Session-only bidirectional ABR with baseline RTT + anti-oscillation ceiling lock.
+          const nowMs = Date.now();
+          if (
+            !state.videoPaused && state.phase === 'connected' &&
+            state.pc && state.pc.connectionState === 'connected' &&
+            state.ctrlDC && state.ctrlDC.readyState === 'open' &&
+            nowMs >= state.abrCooldownUntil
+          ) {
+            const action = computeAutoBitrateStep(
+              state.profile, state.bitrateKbps, cleanMbps, effectiveRttMs, deltaLossRate, state.baselineRttMs
+            );
+            if (action) {
+              state.abrCleanStreak = 0;
+              if (action.severity === 'severe') {
+                state.abrHighStreak++;
+                state.abrMildStreak = 0;
+              } else {
+                state.abrMildStreak++;
+                state.abrHighStreak = 0;
+              }
+              const hitSevere = action.severity === 'severe' && state.abrHighStreak >= 2;
+              const hitMild = action.severity === 'mild' && state.abrMildStreak >= 4;
+              if (hitSevere || hitMild) {
+                // If congestion recurred shortly after auto-recovery, lock ceiling to avoid FFmpeg restart flap.
+                if (state.abrLastStepUpAt && (nowMs - state.abrLastStepUpAt) <= 60000) {
+                  state.abrCeilingKbps = action.bitrateKbps;
+                }
+                state.abrActive = true;
+                resetAbrCooldown(hitSevere ? 16000 : 20000);
+                const patch = { t: 'set_stream', br: action.bitrateKbps };
+                state.bitrateKbps = action.bitrateKbps;
+                if (action.profile) {
+                  state.profile = action.profile;
+                  patch.pr = action.profile;
+                  showToast(`é“¾è·¯æ‹¥å µï¼ˆ${Math.round(effectiveRttMs)}msï¼‰ï¼Œå·²ä¸´æ—¶åˆ‡ä¸ºã€Œçœæµæµç•…ã€`);
+                } else {
+                  showToast(`é“¾è·¯æ³¢åŠ¨ï¼ˆ${Math.round(effectiveRttMs)}msï¼‰ï¼Œå·²ä¸´æ—¶é™è‡³ ${(action.bitrateKbps / 1000).toFixed(0)} Mbps`);
+                }
+                updateProfileBtn();
+                sendCtrl(patch);
+              }
+            } else {
+              state.abrHighStreak = 0;
+              state.abrMildStreak = 0;
+              const rttDelta = state.baselineRttMs > 0 ? Math.max(0, effectiveRttMs - state.baselineRttMs) : 0;
+              const patch = recoverStreamQuality(nowMs, cleanMbps, rttDelta, deltaLossRate, jitterNum);
+              if (patch) {
+                updateProfileBtn();
+                sendCtrl(patch);
+              }
+            }
+          }
+        }
+      });
+    } catch (_) {}
+  }, 1000);
+}
+
+/* ================= Host Control Messages ================= */
+function canRecoverInput() {
+  return state.phase === 'connected' && !state.viewOnly && !state.popout &&
+    !state.hostLocked && !state.controlDisabled && !!state.inputIssue;
+}
+
+function renderInputNotice() {
+  const show = canRecoverInput();
+  $('inputNotice').classList.toggle('hidden', !show);
+  if (!show) return;
+  const higher = state.inputIssue === 'higher';
+  $('inputNoticeTitle').textContent = higher ? 'å½“å‰çª—å£çš„æƒé™é«˜äº AirPane' : 'Windows æœªæ¥æ”¶éƒ¨åˆ†é”®é¼ æ“ä½œ';
+  $('inputNoticeHelp').textContent = higher
+    ? 'å¯å…ˆæ˜¾ç¤ºæ¡Œé¢ã€‚è¯·æ–­å¼€è¿æ¥ï¼Œåœ¨è¢«æ§ç”µè„‘çš„ AirPane é¦–é¡µç‚¹ã€Œå…è®¸å®Œæ•´æ§åˆ¶ã€ï¼Œæˆæƒåå³å¯æ“ä½œä»»åŠ¡ç®¡ç†å™¨ç­‰ç®¡ç†å‘˜çª—å£ã€‚'
+    : 'è¯·å°è¯•æ˜¾ç¤ºæ¡Œé¢ï¼Œæˆ–åœ¨è¢«æ§ç”µè„‘æŒ‰ Alt + Tab åˆ‡å›æ™®é€šçª—å£ã€‚';
+}
+
+function requestRemoteDesktop() {
+  if (!canRecoverInput() || state.ctrlDC?.readyState !== 'open') return;
+  clearPendingInput();
+  sendCtrl({ t: 'show_desktop' });
+  $('viewport').focus();
+  const notice = $('inputNoticeHelp');
+  const generation = state.connGen;
+  clearTimeout(state.desktopHint);
+  state.desktopHint = setTimeout(() => {
+    if (generation === state.connGen && canRecoverInput()) {
+      notice.textContent = 'ä»æœªæ¢å¤æ—¶ï¼Œè¯·åœ¨è¢«æ§ç”µè„‘æŒ‰ Alt + Tab åˆ‡å›æ™®é€šçª—å£ï¼Œæˆ–æ–­å¼€ååœ¨è¢«æ§ç”µè„‘çš„ AirPane é¦–é¡µé€‰æ‹©ã€Œå…è®¸å®Œæ•´æ§åˆ¶ã€ã€‚';
+    }
+  }, 2200);
+}
+
+function handleHostControl(raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch (_) { return; }
+  switch (msg.t) {
+    case 'pong':
+      state.rttMs = Math.max(0, Date.now() - msg.ts);
+      state.missedFastPings = 0;
+      if (state.inflightPingAt && msg.ts >= state.inflightPingAt) state.inflightPingAt = 0;
+      if ($('tbRtt')) $('tbRtt').textContent = `${state.rttMs} ms`;
+      if ($('handleRtt')) $('handleRtt').textContent = `${state.rttMs} ms`;
+      updateSignalIndicator(state.pc && state.pc.connectionState === 'connected');
+      break;
+    case 'input_status': {
+      const prev = state.inputIssue;
+      state.inputIssue = ['higher', 'blocked'].includes(msg.txt) ? msg.txt : '';
+      if (!state.inputIssue) clearTimeout(state.desktopHint);
+      if (state.inputIssue && !prev && canRecoverInput()) {
+        if (state.gameMode) setGameMode(false);
+        else sendCtrl({ t: 'release_all_keys' });
+      }
+      renderInputNotice();
+      break;
+    }
+    case 'status':
+      if (msg.displays && msg.displays.length) state.displays = msg.displays;
+      if (msg.caps) state.hostCaps = msg.caps;
+      if (msg.status) {
+        state.hostLocked = !!msg.status.locked;
+        state.controlDisabled = !!msg.status.control_disabled;
+        state.clipboardAck = !!msg.status.clipboard_ack;
+        renderInputNotice();
+        if (state.hostLocked || state.controlDisabled) {
+          clearMouseQueue();
+          closeVoice();
+        }
+        state.displayId = msg.status.display_id;
+        state.encoderText = msg.status.encoder || '--';
+        state.privacyScreen = !!msg.status.privacy_screen;
+        if (msg.status.fps > 0) state.fps = msg.status.fps;
+        if (msg.status.bitrate_kbps > 0) state.bitrateKbps = msg.status.bitrate_kbps;
+        if (msg.status.profile) state.profile = msg.status.profile;
+        if (msg.status.host_mem_mb) state.hostMemMB = msg.status.host_mem_mb;
+        const notice = $('stageNotice');
+        if (msg.status.warning) {
+          notice.textContent = msg.status.warning;
+          notice.classList.remove('hidden');
+        } else {
+          notice.classList.add('hidden');
+        }
+      }
+      renderMonitorBar();
+      updateProfileBtn();
+      updatePrivacyBtn();
+      if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
+      if (!$('minimapModal').classList.contains('hidden')) renderMinimap();
+      updateStatsHUD();
+      break;
+    case 'error':
+      if (msg.err) showToast(msg.err);
+      break;
+    case 'cursor':
+      if (msg.txt && ALLOWED_CURSORS.has(msg.txt)) {
+        state.remoteCursorCSS = msg.txt;
+        if (state.hardwareCursor) applyCursorStyle();
+      }
+      break;
+    case 'clipboard_ack':
+      receiveVoiceReceipt(msg);
+      break;
+    case 'clipboard':
+      if (!state.voice && msg.txt && !state.popout && window.clientApplyClipboard) {
+        window.clientApplyClipboard(msg.txt);
+      }
+      break;
+    case 'clipboard_img':
+      if (!state.voice && !state.popout && window.clientPullClipboardImage) {
+        window.clientPullClipboardImage(hostBaseURL(), state.pin);
+      }
+      break;
+  }
+}
+
+/* ================= Multi-Monitor Bar & 2D Topology ================= */
+function updateHandleLabel() {
+  if (!$('handleLabel')) return;
+  const cur = getCurrentDisplay();
+  const base = cur ? `æ˜¾ç¤ºå™¨ ${Number(cur.id) || state.displayId}` : `æ˜¾ç¤ºå™¨ ${state.displayId}`;
+  $('handleLabel').textContent = state.viewOnly ? `è§‚çœ‹ Â· ${base}` : base;
+}
+
+function switchToDisplay(id) {
+  const exists = (state.displays || []).some(d => d.id === id);
+  if (!exists || id === state.displayId) return;
+  sendCtrl({ t: 'release_all_keys' });
+  state.displayId = id;
+  if (state.phase === 'connected') reportSession('connected');
+  const patch = { t: 'switch_display', disp: id };
+  if (state.autoPreset && !state.abrActive) {
+    const preset = streamPreset(state.profile, getCurrentDisplay(), state.hostCaps);
+    patch.fps = state.fps = preset.fps;
+    patch.br = state.bitrateKbps = preset.bitrateKbps;
+    setUserStreamTarget(state.profile, patch.br);
+    updateProfileBtn();
+  }
+  sendCtrl(patch);
+  renderMonitorBar();
+  if (!$('settingsModal').classList.contains('hidden')) syncStreamSelects();
+  if (!$('controlCenter').classList.contains('hidden')) syncStreamSelects();
+  if (!$('minimapModal').classList.contains('hidden')) renderMinimap();
+  showToast(`å·²åˆ‡æ¢åˆ°æ˜¾ç¤ºå™¨ ${id}`);
+  updateWindowTitle();
+}
+
+function renderMonitorBar() {
+  const bar = $('monitorBar');
+  if (!bar) return;
+  const list = state.displays || [];
+  if (!list.length) {
+    bar.innerHTML = `
+      <button class="mon-tab active" role="tab" aria-selected="true" type="button">
+        <span class="mon-tab-ic">${SVG_MONITOR}</span>
+        <span class="mon-tab-text">æ˜¾ç¤ºå™¨ ${Number(state.displayId) || 1}</span>
+      </button>`;
+    updateHandleLabel();
+    return;
+  }
+  const single = list.length === 1;
+  bar.innerHTML = list.map(d => {
+    const id = Number(d.id) || 1;
+    const isAct = id === state.displayId;
+    const resShort = formatResShort(Number(d.width) || 0, Number(d.height) || 0);
+    const label = single && resShort !== '--'
+      ? `æ˜¾ç¤ºå™¨ ${id} (${resShort})`
+      : `${d.primary ? 'æ˜¾ç¤ºå™¨' : 'å‰¯å±'} ${id}`;
+    const tip = `${d.label || label}${d.adapter_name ? ' Â· ' + d.adapter_name : ''} (Ctrl+Alt+${id})`;
+    return `
+      <button class="mon-tab ${isAct ? 'active' : ''}" role="tab" aria-selected="${isAct}" data-id="${id}" title="${escHtml(tip)}" type="button">
+        <span class="mon-tab-ic">${SVG_MONITOR}</span>
+        <span class="mon-tab-text">${escHtml(label)}</span>
+      </button>`;
+  }).join('');
+
+  updateHandleLabel();
+
+  bar.querySelectorAll('.mon-tab[data-id]').forEach(btn => {
+    btn.addEventListener('click', () => switchToDisplay(Number(btn.dataset.id)));
+  });
+}
+
+function renderMinimap() {
+  const canvas = $('minimapCanvas');
+  const ds = state.displays || [];
+  if (!ds.length) {
+    canvas.innerHTML = '<div class="empty-hint">æš‚æ— å±å¹•ä¿¡æ¯</div>';
+    return;
+  }
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  ds.forEach(d => {
+    minX = Math.min(minX, d.x);
+    minY = Math.min(minY, d.y);
+    maxX = Math.max(maxX, d.x + d.width);
+    maxY = Math.max(maxY, d.y + d.height);
+  });
+  const totalW = Math.max(1, maxX - minX);
+  const totalH = Math.max(1, maxY - minY);
+  const pad = 16;
+  const cw = canvas.clientWidth || 420;
+  const ch = canvas.clientHeight || 225;
+  const scale = Math.min((cw - pad * 2) / totalW, (ch - pad * 2) / totalH);
+  const ox = (cw - totalW * scale) / 2;
+  const oy = (ch - totalH * scale) / 2;
+
+  canvas.innerHTML = ds.map(d => {
+    const id = Number(d.id) || 1;
+    const dw = Number(d.width) || 0;
+    const dh = Number(d.height) || 0;
+    const dx = Number(d.x) || 0;
+    const dy = Number(d.y) || 0;
+    const left = Math.round(ox + (dx - minX) * scale);
+    const top = Math.round(oy + (dy - minY) * scale);
+    const w = Math.max(44, Math.round(dw * scale) - 3);
+    const h = Math.max(30, Math.round(dh * scale) - 3);
+    const gpuShort = (d.adapter_name || '').includes('NVIDIA') ? 'RTX' : ((d.adapter_name || '').includes('Intel') ? 'Intel' : 'GPU');
+    return `
+      <div class="mm-screen ${id === state.displayId ? 'active' : ''}" data-id="${id}"
+           style="left:${left}px;top:${top}px;width:${w}px;height:${h}px;" title="${escHtml(d.label)} Â· ${escHtml(d.adapter_name || '')}">
+        <button class="mm-pop" data-id="${id}" title="å¼¹å‡ºç‹¬ç«‹çª—å£">${SVG_POPOUT}</button>
+        <div class="mm-title">${d.primary ? 'ä¸»' : 'å±'}${id}</div>
+        <div class="mm-sub">${dw}Ã—${dh} Â· ${gpuShort}</div>
+      </div>
+    `;
+  }).join('');
+
+  canvas.querySelectorAll('.mm-screen').forEach(el => {
+    el.addEventListener('click', () => {
+      switchToDisplay(Number(el.dataset.id));
+      closePopovers();
+    });
+  });
+  canvas.querySelectorAll('.mm-pop').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = Number(btn.dataset.id);
+      if (window.clientOpenMonitorWindow) {
+        window.clientOpenMonitorWindow(state.hostAddr, state.pin, id);
+        showToast(`å·²å¼¹å‡ºç‹¬ç«‹çª—å£æŸ¥çœ‹å±å¹• #${id}`);
+      }
+      closePopovers();
+    });
+  });
+}
+
+function updateStatsHUD() {
+  const v = $('remoteVideo');
+  const res = formatResShort(v.videoWidth, v.videoHeight);
+  if ($('ccHostName')) $('ccHostName').textContent = state.hostAlias || state.hostAddr || 'è¿œç¨‹è®¾å¤‡';
+  if ($('ccMeta')) {
+    const parts = [state.activeRouteLabel ? state.activeRouteLabel.replace(/^UDP\s+/, '') : 'å±€åŸŸç½‘'];
+    if (res !== '--') parts.push(res);
+    if (state.lastFps > 0) parts.push(`${state.lastFps} fps`);
+    if (state.rttMs > 0 || state.connectedAt) parts.push(`${state.rttMs} ms`);
+    $('ccMeta').textContent = parts.join(' Â· ');
+  }
+  if ($('stmRoute')) $('stmRoute').textContent = state.activeRouteLabel || 'UDP å±€åŸŸç½‘';
+  if ($('stmRes') && v.videoWidth) $('stmRes').textContent = res;
+}
+
+function updateAudioBtn() {
+  const btn = $('btnAudio');
+  if (btn) {
+    btn.classList.toggle('muted-off', state.muted);
+    btn.title = state.muted ? 'å·²é™éŸ³ï¼ˆç‚¹å‡»å¼€å¯è¢«æ§ç«¯å£°éŸ³ï¼‰' : 'å£°éŸ³å¼€å¯ï¼ˆç‚¹å‡»é™éŸ³ï¼‰';
+  }
+  $('iconAudioOn')?.classList.toggle('hidden', state.muted);
+  $('iconAudioOff')?.classList.toggle('hidden', !state.muted);
+  if ($('chkStageAudio')) $('chkStageAudio').checked = !state.muted;
+  if ($('chkCcAudio')) $('chkCcAudio').checked = !state.muted;
+  $('remoteAudio').muted = state.muted;
+}
+
+function updateHotkeyBtn() {
+  if ($('chkStageHookHotkeys')) $('chkStageHookHotkeys').checked = state.hookHotkeys;
+  if ($('chkCcHotkey')) $('chkCcHotkey').checked = state.hookHotkeys;
+}
+
+function updateWakeBtn() {
+  const btn = $('btnWakeHost');
+  if (state.hostMAC) {
+    btn.classList.remove('hidden');
+    btn.title = `å‘è¢«æ§ç«¯ç½‘å¡ (${state.hostMAC}) å‘é€å±€åŸŸç½‘å”¤é†’åŒ… (WOL)`;
+  } else {
+    btn.classList.add('hidden');
+  }
+}
+
+function setStatsOverlayVisible(on, persist = true) {
+  state.showStats = !!on;
+  $('statsOverlay').classList.toggle('hidden', !state.showStats);
+  $('btnStats')?.classList.toggle('active', state.showStats);
+  $('tbStatusBtn')?.classList.toggle('stats-on', state.showStats);
+  if (state.showStats) {
+    applyStatsAnchorPosition();
+    updateStatsHUD();
+  }
+  if (persist) saveUIPrefs();
+  syncCustomizationControls();
+}
+
+function toggleStatsOverlay() {
+  setStatsOverlayVisible(!state.showStats, true);
+}
+
+/* Local IME draft. Only an explicit copy sends text to the selected PC. */
+function voiceBlocked() {
+  if (state.viewOnly) return 'å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œè¯·å…ˆæ¢å¤æ“æ§';
+  if (state.hostLocked) return 'å¯¹æ–¹ç”µè„‘å·²é”å±';
+  if (state.controlDisabled) return 'å¯¹æ–¹æœªå…è®¸è¿œç¨‹æ“æ§';
+  if (state.phase !== 'connected' || !state.pc || state.ctrlDC?.readyState !== 'open') return 'è¯·ç­‰å¾…è¿œç¨‹è¿æ¥æ¢å¤';
+  return '';
+}
+
+function voiceStatus(text = '', error = false) {
+  $('voiceStatus').textContent = text;
+  $('voiceStatus').dataset.error = String(error);
+  const busy = !!(state.voice?.request || state.voice?.copying);
+  $('voiceDraft').readOnly = busy;
+  $('btnVoiceCopy').disabled = busy || !!state.voice?.composing || !$('voiceDraft').value.trim();
+}
+
+function closeVoice() {
+  if (!state.voice) return;
+  clearTimeout(state.voice.timer);
+  state.voice = null;
+  $('voiceDialog').close();
+  $('voiceDraft').value = '';
+  window.clientSetLocalInput(false).catch(() => showToast('æ¢å¤è¿œæ§å¿«æ·é”®å¤±è´¥ï¼Œè¯·é‡æ–°è¿æ¥'));
+  $('viewport').focus();
+}
+
+async function openVoice() {
+  const blocked = voiceBlocked();
+  if (blocked) return showToast(blocked);
+  if (state.voice) return;
+  if (state.gameMode) setGameMode(false);
+  closePopovers();
+  closeQuickText();
+  sendCtrl({ t: 'release_all_keys' });
+  $('toast').classList.remove('show');
+  const editor = { request: 0, timer: null, composing: false };
+  state.voice = editor;
+  // Let the local IME receive even system shortcuts before focusing the field.
+  try {
+    await window.clientSetLocalInput(true);
+  } catch (_) {
+    if (state.voice === editor) {
+      state.voice = null;
+      showToast('æ— æ³•åˆ‡æ¢ä¸ºæœ¬æœºè¾“å…¥ï¼Œè¯·é‡è¯•');
+    }
+    return;
+  }
+  if (state.voice !== editor) return;
+  if (voiceBlocked()) return closeVoice();
+  $('voiceTarget').textContent = state.hostAlias || state.hostAddr || 'å¯¹æ–¹ç”µè„‘';
+  voiceStatus();
+  $('voiceDialog').showModal();
+  $('voiceDraft').focus();
+}
+
+function voiceCopyFailed(message) {
+  clearTimeout(state.voice.timer);
+  state.voice.request = 0;
+  voiceStatus(message, true);
+}
+
+function receiveVoiceReceipt(msg) {
+  if (!state.voice?.request || state.voice.request !== msg.ts || voiceBlocked()) return;
+  if (msg.err) return voiceCopyFailed('å·²å¤åˆ¶åˆ°æœ¬æœºã€‚' + msg.err);
+  closeVoice();
+  showToast('å·²åŒæ­¥åˆ°å¯¹æ–¹å‰ªè´´æ¿ï¼Œç‚¹å‡»è¾“å…¥æ¡†åæŒ‰ Ctrl + V ç²˜è´´');
+}
+
+async function copyVoiceText(operation = 'sync') {
+  const editor = state.voice;
+  if (!editor || editor.composing || editor.request || editor.copying) return;
+  const blocked = voiceBlocked();
+  if (blocked) return voiceStatus(blocked, true);
+  // Keep partial copies and cuts local, including with other AirPane windows open.
+  const draft = $('voiceDraft');
+  const { value, selectionStart: start, selectionEnd: end } = draft;
+  const partial = start !== end && end - start !== value.length;
+  const localOnly = operation === 'cut' || (operation === 'copy' && partial);
+  const txt = (localOnly ? value.slice(start, end) : value).replace(/\r?\n/g, '\r\n');
+  if (!txt || (!localOnly && !txt.trim())) return;
+  if (txt.includes('\0') || new TextEncoder().encode(txt).length > 12 * 1024) {
+    return voiceStatus('è¯·ç§»é™¤æ— æ•ˆå­—ç¬¦æˆ–åˆ†æ®µå¤åˆ¶ï¼Œæ¯æ¬¡æœ€å¤š 12 KBã€‚', true);
+  }
+  const dc = state.ctrlDC;
+  editor.copying = true;
+  voiceStatus('æ­£åœ¨å¤åˆ¶åˆ°æœ¬æœºâ€¦');
+  try {
+    await window.clientCopySessionText(txt);
+  } catch (_) {
+    editor.copying = false;
+    if (state.voice === editor) voiceCopyFailed('æœ¬æœºå‰ªè´´æ¿æ­£å¿™ï¼Œè¯·é‡è¯•ã€‚');
+    return;
+  }
+  editor.copying = false;
+  if (state.voice !== editor) return;
+  if (localOnly) {
+    if (operation === 'cut' && draft.value === value) draft.setRangeText('', start, end, 'end');
+    return voiceStatus('é€‰ä¸­éƒ¨åˆ†å·²å¤åˆ¶åˆ°æœ¬æœºã€‚ç”¨ã€Œå¤åˆ¶å¹¶åŒæ­¥ã€å‘é€æ•´æ®µæ–‡å­—ã€‚');
+  }
+  if (state.ctrlDC !== dc || voiceBlocked()) return voiceCopyFailed('å·²å¤åˆ¶åˆ°æœ¬æœºã€‚è¿æ¥å‘ç”Ÿå˜åŒ–ï¼Œè¯·é‡è¯•ã€‚');
+  const request = ++state.voiceSequence;
+  editor.request = request;
+  try {
+    dc.send(JSON.stringify({ t: 'clipboard', txt, ts: request }));
+  } catch (_) {
+    return voiceCopyFailed('å·²å¤åˆ¶åˆ°æœ¬æœºã€‚å‘é€å¤±è´¥ï¼Œè¯·é‡è¯•ã€‚');
+  }
+  if (state.clipboardAck === false) {
+    closeVoice();
+    return showToast('å·²å¤åˆ¶åˆ°æœ¬æœºï¼Œå¯¹æ–¹ç‰ˆæœ¬ä¸æ”¯æŒç¡®è®¤ï¼Œè¯·æ ¸å¯¹ç²˜è´´å†…å®¹');
+  }
+  voiceStatus('å·²å¤åˆ¶åˆ°æœ¬æœºï¼Œæ­£åœ¨ç­‰å¾…å¯¹æ–¹ç”µè„‘ç¡®è®¤â€¦');
+  editor.timer = setTimeout(() => {
+    if (state.voice === editor && editor.request === request) {
+      voiceCopyFailed('å·²å¤åˆ¶åˆ°æœ¬æœºã€‚æœªæ”¶åˆ°å¯¹æ–¹ç¡®è®¤ï¼Œè¯·é‡è¯•æˆ–æ£€æŸ¥å¯¹æ–¹ç‰ˆæœ¬ã€‚');
+    }
+  }, 3500);
+}
+
+function bindVoiceInput() {
+  $('btnVoice').addEventListener('click', openVoice);
+  $('btnVoiceClose').addEventListener('click', closeVoice);
+  $('btnVoiceCopy').addEventListener('click', () => copyVoiceText());
+  const draft = $('voiceDraft');
+  draft.addEventListener('input', () => voiceStatus());
+  for (const type of ['compositionstart', 'compositionend']) {
+    draft.addEventListener(type, () => {
+      if (!state.voice) return;
+      state.voice.composing = type === 'compositionstart';
+      voiceStatus();
+    });
+  }
+  for (const type of ['copy', 'cut']) {
+    draft.addEventListener(type, e => {
+      e.preventDefault();
+      return copyVoiceText(type);
+    });
+  }
+  draft.addEventListener('keydown', e => {
+    if (state.voice?.composing || e.isComposing || e.keyCode === 229) return;
+    if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.code !== 'KeyC') return;
+    e.preventDefault();
+    if (!e.repeat) return copyVoiceText('copy');
+  });
+  $('voiceDialog').addEventListener('cancel', e => {
+    e.preventDefault();
+    if (state.voice?.composing) return;
+    state.swallowEscUp = true;
+    closeVoice();
+  });
+}
+
+function openQuickText() {
+  if (state.viewOnly) {
+    showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œå·²ç¦æ­¢æ“æ§');
+    return;
+  }
+  closePopovers();
+  sendCtrl({ t: 'release_all_keys' });
+  $('quickTextBar').classList.remove('hidden');
+  const inp = $('quickTextInput');
+  inp.value = '';
+  inp.focus();
+}
+
+function closeQuickText() {
+  $('quickTextBar').classList.add('hidden');
+  $('viewport').focus();
+}
+
+function sendQuickText() {
+  if (state.viewOnly) {
+    closeQuickText();
+    showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œå·²ç¦æ­¢æ“æ§');
+    return;
+  }
+  const txt = $('quickTextInput').value;
+  if (txt) {
+    sendCtrl({ t: 'unicode_text', txt });
+    $('quickTextInput').value = '';
+    showToast('å·²å‘é€åˆ°è¢«æ§ç«¯å½“å‰å…‰æ ‡å¤„');
+  }
+  closeQuickText();
+}
+
+async function captureScreenshotToClipboard() {
+  if (state.capturing) return;
+  const v = $('remoteVideo');
+  const width = v.videoWidth, height = v.videoHeight;
+  if (!width || !height || !state.screenshotToken) {
+    showToast('å½“å‰å°šæ— ç”»é¢å¯æˆªå›¾');
+    return;
+  }
+  const gen = state.connGen;
+  const canvas = document.createElement('canvas');
+  state.capturing = true;
+  try {
+    showToast('æ­£åœ¨ä¿å­˜åŸå›¾åˆ°æ§åˆ¶ç«¯å‰ªè´´æ¿â€¦');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d', { alpha: false }).drawImage(v, 0, 0, width, height);
+    // toBlob snapshots the canvas before returning. Release the rendering
+    // surface while Chromium compresses the PNG off the input path.
+    const pending = new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    canvas.width = canvas.height = 0;
+    const blob = await pending;
+    if (gen !== state.connGen) return;
+    if (!blob) throw new Error('æˆªå›¾å¤±è´¥ï¼Œè¯·é‡è¯•');
+    const res = await fetch('/api/screenshot', {
+      method: 'POST', headers: { 'X-AirPane-Screenshot': state.screenshotToken, 'Content-Type': 'image/png' },
+      body: blob, mode: 'same-origin', redirect: 'error',
+    });
+    if (!res.ok) throw new Error((await res.text()).trim() || 'ä¿å­˜æˆªå›¾å¤±è´¥');
+    if (gen === state.connGen) showToast(`å·²æˆªå– ${width}Ã—${height} åŸå›¾åˆ°æ§åˆ¶ç«¯å‰ªè´´æ¿ï¼ˆå¯ç›´æ¥ Ctrl+Vï¼‰`);
+  } catch (e) {
+    if (gen === state.connGen) showToast(e.message || 'æˆªå›¾å¤±è´¥ï¼Œè¯·é‡è¯•');
+  } finally {
+    state.capturing = false;
+  }
+}
+
+/* ================= Settings Sheet Sync & Hardware Auto-Detection ================= */
+function openSettingsTab(tabName) {
+  document.querySelectorAll('#settingsTabs .seg-tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.tab === tabName);
+  });
+  document.querySelectorAll('.settings-sheet .tab-pane').forEach(p => {
+    p.classList.toggle('active', p.id === `tab-${tabName}`);
+  });
+}
+
+function syncStreamSelects() {
+  const disp = getCurrentDisplay();
+  const caps = state.hostCaps;
+  const lim = computeEffectiveLimits(disp, caps);
+
+  const summaryEl = $('hwAutoSummary');
+  if (summaryEl) {
+    const label = (caps && caps.backend_label) || 'æ£€æµ‹ä¸­';
+    const isHW = !caps || caps.has_hardware_enc;
+    const resTxt = disp ? `${disp.width}Ã—${disp.height} ${lim.monHz}Hz` : '--';
+    summaryEl.classList.toggle('warn', !isHW);
+    summaryEl.textContent = isHW
+      ? `ç¡¬ä»¶åŠ é€Ÿå·²å°±ç»ªï¼š${label} Â· å½“å‰å±å¹• ${resTxt}ï¼ˆå®‰å…¨ä¸Šé™ ${lim.maxFPS} FPS / ${Math.round(lim.maxBR / 1000)}Mï¼‰`
+      : `å½“å‰è¢«æ§ç«¯æ— ç‹¬ç«‹ç¡¬ç¼–ï¼š${label} Â· å½“å‰å±å¹• ${resTxt}ï¼ˆå·²è‡ªåŠ¨é™åˆ¶ â‰¤${lim.maxFPS} FPS é˜²å¡é¡¿ï¼‰`;
+  }
+
+  const diagEl = $('hwDiagBox');
+  if (diagEl) {
+    const gpuLine = disp ? `${disp.adapter_name || 'æœªçŸ¥æ˜¾å¡'} Â· åæ ‡ (${disp.x}, ${disp.y})` : '--';
+    diagEl.textContent = [
+      `è¿æ¥çº¿è·¯ï¼šå±€åŸŸç½‘ Â· ${state.bridge ? 'å·²åŠ å¯†é…å¯¹' : 'æœ¬æœºè¿æ¥'}`,
+      `æœ¬æ¬¡ç­‰å¾…é¦–å¸§ï¼š${state.firstFrameMs == null ? 'ç­‰å¾…ä¸­' : state.firstFrameMs + ' ms'}`,
+      `å®é™…åª’ä½“é€šé“ï¼š${state.activeRouteDetail || (state.activeRouteLabel || 'åå•†ä¸­')}`,
+      `åŠ¨æ€é˜²æŠ–ç›®æ ‡ï¼šè§†é¢‘ ${state.curVideoJbMs >= 0 ? state.curVideoJbMs : '--'} ms Â· éŸ³é¢‘ ${state.curAudioJbMs >= 0 ? state.curAudioJbMs : '--'} ms`,
+      `RTT åŸºå‡† / æ¢é’ˆï¼š${state.baselineRttMs ? Math.round(state.baselineRttMs) + ' ms' : '--'} Â· ${state.fastPingSupported ? 'æ— åº UDP ç›´æµ‹' : 'æ§åˆ¶é€šé“'}${state.iceRttMs >= 0 ? `ï¼ˆICE ${state.iceRttMs} msï¼‰` : ''}`,
+      `è¢«æ§ç«¯ç¡¬ä»¶ç¼–ç ï¼š${(caps && caps.backend_label) || '--'}ï¼ˆH.265 ${caps && caps.has_hevc ? 'æ”¯æŒ' : 'ä¸æ”¯æŒ'}ï¼‰`,
+      `æ§åˆ¶ç«¯æµè§ˆå™¨ H.265 è§£ç ï¼š${state.localHasH265 ? 'æ”¯æŒ' : 'ä»… H.264'}`,
+      `å½“å‰æ¿€æ´»å±å¹•ï¼š${disp ? disp.label : '--'}`,
+      `å½“å‰å±å¹•æ‰€å±æ˜¾å¡ï¼š${gpuLine}`,
+      `è¢«æ§ç«¯å¸¸é©»å†…å­˜ï¼š${state.hostMemMB ? state.hostMemMB.toFixed(1) + ' MB' : '--'}`,
+    ].join('\n');
+  }
+
+  const selFps = $('selFps');
+  const fpsSet = new Set([30, 60, 90, 120, 144]);
+  if (lim.monHz >= 30 && lim.monHz <= 144) fpsSet.add(lim.monHz);
+  if (state.viewerHz >= 24 && state.viewerHz <= 144) fpsSet.add(state.viewerHz);
+  if (state.fps > 0 && state.fps <= lim.maxFPS) fpsSet.add(state.fps);
+  const fpsList = Array.from(fpsSet).sort((a, b) => a - b);
+  const clampedFps = Math.min(state.fps, lim.maxFPS);
+  selFps.innerHTML = fpsList.map(v => {
+    const over = v > lim.maxFPS;
+    let note = '';
+    if (over) {
+      note = v > lim.monHz ? `ï¼ˆè¶…å‡ºå±å¹• ${lim.monHz}Hzï¼‰` : 'ï¼ˆè¶…å‡ºå½“å‰ç¼–ç ä¸Šé™ï¼‰';
+    } else if (v === lim.maxFPS) {
+      note = 'ï¼ˆå½“å‰å±æ»¡åˆ·ï¼‰';
+    }
+    return `<option value="${v}" ${over ? 'disabled' : ''}>${v} FPS${note}</option>`;
+  }).join('');
+  const bestFps = fpsList.filter(v => v <= clampedFps).pop() || lim.maxFPS;
+  selFps.value = String(bestFps);
+
+  const ccFps = $('ccFps');
+  if (ccFps) {
+    ccFps.innerHTML = fpsList.map(v => {
+      const over = v > lim.maxFPS;
+      return `<option value="${v}" ${over ? 'disabled' : ''}>${v} FPS</option>`;
+    }).join('');
+    ccFps.value = String(bestFps);
+  }
+
+  const selBr = $('selBitrate');
+  const brOpts = [
+    [2000, '2 Mbpsï¼ˆå¼±ç½‘ä¿æµç•…ï¼‰'],
+    [3000, '3 Mbpsï¼ˆå¼±ç½‘çœæµï¼‰'],
+    [4000, '4 Mbpsï¼ˆä½å¸¦å®½æµç•…ï¼‰'],
+    [5000, '5 Mbpsï¼ˆWi-Fi æµç•…ï¼‰'],
+    [8000, '8 Mbpsï¼ˆWi-Fi æ¸…æ™°æ¨èï¼‰'],
+    [12000, '12 Mbpsï¼ˆWi-Fi é«˜æ¸…ï¼‰'],
+    [16000, '16 Mbpsï¼ˆæµç•…æ¸…æ™°ï¼‰'],
+    [20000, '20 Mbps'],
+    [25000, '25 Mbps'],
+    [30000, '30 Mbpsï¼ˆåŠå…¬ï¼‰'],
+    [40000, '40 Mbps'],
+    [50000, '50 Mbpsï¼ˆæ¸¸æˆï¼‰'],
+    [60000, '60 Mbps'],
+    [80000, '80 Mbpsï¼ˆ4K æ¸¸æˆï¼‰'],
+    [100000, '100 Mbps'],
+  ];
+  const clampedBr = Math.min(state.bitrateKbps, lim.maxBR);
+  selBr.innerHTML = brOpts.map(([v, txt]) => {
+    const over = v > lim.maxBR;
+    return `<option value="${v}" ${over ? 'disabled' : ''}>${txt}${over ? ' Â· è¶…å‡ºä¸Šé™' : ''}</option>`;
+  }).join('');
+  const bestBr = brOpts.map(x => x[0]).filter(v => v <= clampedBr).pop() || 2000;
+  selBr.value = String(bestBr);
+
+  const ccBr = $('ccBitrate');
+  if (ccBr) {
+    ccBr.innerHTML = brOpts.map(([v]) => {
+      const over = v > lim.maxBR;
+      return `<option value="${v}" ${over ? 'disabled' : ''}>${Math.round(v / 1000)} Mbps</option>`;
+    }).join('');
+    ccBr.value = String(bestBr);
+  }
+
+  $('selProfile').value = state.profile;
+  $('selProfile').dataset.auto = String(state.autoPreset);
+  $('selMaxHeight').value = String(state.maxHeight);
+  $('selFitMode').value = state.fitMode;
+  $('selCaptureMode').value = state.captureMode;
+  $('chkStageHardwareCursor').checked = state.hardwareCursor;
+  $('chkStageHookHotkeys').checked = state.hookHotkeys;
+  $('chkStageAudio').checked = !state.muted;
+  if ($('chkCcCursor')) $('chkCcCursor').checked = state.hardwareCursor;
+  if ($('chkCcHotkey')) $('chkCcHotkey').checked = state.hookHotkeys;
+  if ($('chkCcAudio')) $('chkCcAudio').checked = !state.muted;
+  if ($('ccStreamHint')) $('ccStreamHint').textContent = `${bestFps} FPS Â· ${Math.round(bestBr / 1000)}M`;
+  syncCustomizationControls();
+}
+
+function setGameMode(on) {
+  state.gameMode = on;
+  if (window.clientSetGameMode) window.clientSetGameMode(on);
+
+  const btn = $('btnGameMode');
+  const pill = $('gamePill');
+
+  document.documentElement.classList.toggle('is-gamemode', !!on);
+  btn?.classList.toggle('game-on', on);
+  if (on) {
+    closePopovers();
+    closeQuickText();
+    if (state.profile !== 'game') {
+      applyProfileQuick('game');
+    }
+    pill.classList.remove('hidden', 'dim');
+    clearTimeout(pill._t);
+    pill._t = setTimeout(() => pill.classList.add('dim'), 2500);
+
+    const v = $('remoteVideo');
+    try {
+      const p = v.requestPointerLock({ unadjustedMovement: true });
+      if (p && p.catch) p.catch(() => v.requestPointerLock());
+    } catch (_) {
+      try { v.requestPointerLock(); } catch (__) {}
+    }
+  } else {
+    pill.classList.add('hidden');
+    if (document.pointerLockElement) document.exitPointerLock();
+    sendCtrl({ t: 'release_all_keys' });
+  }
+}
+
+document.addEventListener('pointerlockchange', () => {
+  clearMouseQueue();
+  if (!document.pointerLockElement && state.gameMode) {
+    setGameMode(false);
+    showToast('å·²é€€å‡ºæ¸¸æˆé”é¼ æ¨¡å¼');
+  }
+});
+
+function updateViewOnlyBtn() {
+  const btn = $('btnViewOnly');
+  const txt = $('viewOnlyText');
+  if (btn) btn.classList.toggle('active', state.viewOnly);
+  if (txt) txt.textContent = state.viewOnly ? 'è§‚çœ‹ä¸­' : 'ä»…è§‚çœ‹';
+  renderInputNotice();
+  updateHandleLabel();
+  updateModeBadge();
+}
+
+function updatePrivacyBtn() {
+  const btn = $('btnPrivacyScreen');
+  const txt = $('privacyText');
+  if (btn) btn.classList.toggle('active', state.privacyScreen);
+  if (txt) txt.textContent = state.privacyScreen ? 'éšç§ä¸­' : 'éšç§å±';
+  updateModeBadge();
+}
+
+async function toggleFullscreenUI() {
+  if (!window.clientToggleFullscreen) return;
+  try {
+    const isFS = await window.clientToggleFullscreen();
+    applyWindowState(state.isMaximized, !!isFS);
+  } catch (_) {}
+}
+
+// Native Go callbacks
+window.__onNativeKey = (vk, scan, down, ext) => {
+  if (state.voice || !state.pc || state.viewOnly) return;
+  if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  sendCtrl({ t: 'key', vk, sc: scan, dn: down, ext });
+};
+window.__onToggleGameMode = () => {
+  if (state.voice || !state.pc || state.viewOnly) {
+    if (state.pc && state.viewOnly) showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œè¯·å…ˆåˆ‡æ¢ä¸ºæ“æ§ä¸­');
+    return;
+  }
+  sendCtrl({ t: 'release_all_keys' });
+  setGameMode(!state.gameMode);
+};
+window.__onToggleStats = () => {
+  if (state.voice || !state.pc) return;
+  sendCtrl({ t: 'release_all_keys' });
+  toggleStatsOverlay();
+};
+window.__onQuickText = () => {
+  if (state.voice || !state.pc) return;
+  if ($('quickTextBar').classList.contains('hidden')) openQuickText();
+  else closeQuickText();
+};
+window.__onSwitchDisplay = (id) => {
+  if (state.voice || !state.pc) return;
+  sendCtrl({ t: 'release_all_keys' });
+  switchToDisplay(id);
+};
+window.__onLocalClipboard = (txt) => {
+  if (state.voice || !state.pc || state.popout || state.viewOnly) return;
+  sendCtrl({ t: 'clipboard', txt });
+};
+window.__onClipToast = (msg) => showToast(msg);
+
+/* ================= Stage Input Binding ================= */
+function bindStageInput() {
+  $('btnShowDesktop').addEventListener('click', requestRemoteDesktop);
+  const vp = $('viewport');
+  vp.addEventListener('scroll', invalidateMouseArea, { passive: true });
+  vp.addEventListener('mouseenter', invalidateMouseArea);
+  if (window.ResizeObserver) {
+    const resize = new ResizeObserver(invalidateMouseArea);
+    resize.observe(vp);
+    resize.observe($('remoteVideo'));
+  }
+  vp.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  vp.addEventListener('mousemove', (e) => {
+    if (!state.pc || state.viewOnly) return;
+    if (state.gameMode && document.pointerLockElement) {
+      if (e.movementX || e.movementY) queueRelativeMouse(e.movementX, e.movementY);
+      return;
+    }
+    const p = getNormCoords(e.clientX, e.clientY, true, true);
+    if (!p) return;
+    queueAbsoluteMouse(p.x, p.y);
+  });
+
+  vp.addEventListener('mousedown', (e) => {
+    if (hasOpenOverlay()) {
+      e.preventDefault();
+      closePopovers();
+      vp.focus();
+      return;
+    }
+    if (!state.pc || state.viewOnly) return;
+    e.preventDefault();
+    vp.focus();
+    if (state.gameMode && document.pointerLockElement) {
+      state.pressedButtons.add(e.button);
+      sendCtrl({ t: 'mouse_btn', btn: e.button, dn: true, hp: false });
+    } else {
+      const p = getNormCoords(e.clientX, e.clientY, false);
+      if (!p) return;
+      state.pressedButtons.add(e.button);
+      sendCtrl({ t: 'mouse_btn', btn: e.button, dn: true, hp: true, x: p.x, y: p.y });
+    }
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (!state.pc || state.viewOnly || !state.pressedButtons.has(e.button)) return;
+    state.pressedButtons.delete(e.button);
+    if (state.gameMode && document.pointerLockElement) {
+      sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: false });
+    } else {
+      const p = getNormCoords(e.clientX, e.clientY, true);
+      if (!p) {
+        sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: false });
+        return;
+      }
+      sendCtrl({ t: 'mouse_btn', btn: e.button, dn: false, hp: true, x: p.x, y: p.y });
+    }
+  });
+
+  vp.addEventListener('wheel', (e) => {
+    if (!state.pc || state.viewOnly) return;
+    e.preventDefault();
+    let dy = 0, dx = 0;
+    if (e.deltaMode === 1) {
+      dy = Math.round(-e.deltaY * 40);
+      dx = Math.round(e.deltaX * 40);
+    } else if (e.deltaMode === 2) {
+      dy = e.deltaY > 0 ? -360 : 360;
+    } else {
+      const addY = -e.deltaY * 1.2;
+      const addX = e.deltaX * 1.2;
+      if (addY !== 0 && state.wheelAccY !== 0 && Math.sign(addY) !== Math.sign(state.wheelAccY)) state.wheelAccY = 0;
+      if (addX !== 0 && state.wheelAccX !== 0 && Math.sign(addX) !== Math.sign(state.wheelAccX)) state.wheelAccX = 0;
+      state.wheelAccY += addY;
+      state.wheelAccX += addX;
+      if (Math.abs(state.wheelAccY) >= 12) {
+        dy = Math.trunc(state.wheelAccY);
+        state.wheelAccY -= dy;
+      }
+      if (Math.abs(state.wheelAccX) >= 12) {
+        dx = Math.trunc(state.wheelAccX);
+        state.wheelAccX -= dx;
+      }
+    }
+    if (dy !== 0 || dx !== 0) {
+      sendCtrl({ t: 'mouse_wheel', dx, dy });
+    }
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target === $('btnShowDesktop') && (e.code === 'Enter' || e.code === 'Space')) return;
+    if (state.voice || !state.pc || state.phase !== 'connected' || e.isComposing || e.keyCode === 229) return;
+    if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+
+    if (e.code === 'Escape' && !state.gameMode && hasOpenOverlay()) {
+      e.preventDefault();
+      state.swallowEscUp = true;
+      closePopovers();
+      $('viewport')?.focus();
+      return;
+    }
+    if (e.code === 'F11' && !state.gameMode) {
+      e.preventDefault();
+      toggleFullscreenUI();
+      return;
+    }
+    if (state.viewOnly) return;
+    const mapped = CODE_TO_VK[e.code];
+    if (!mapped) return;
+    e.preventDefault();
+    // Ctrl may still be held locally after Ctrl+C in the draft. In that
+    // case the remote never saw it go down. Only act on an actual paste.
+    if (e.code === 'KeyV' && e.ctrlKey && !e.altKey && !e.metaKey && !state.remoteCtrlKeys.size) {
+      state.handledPaste = true;
+      if (!e.repeat) {
+        for (const [vk, dn] of [[0xA2, true], [0x56, true], [0x56, false], [0xA2, false]]) {
+          sendCtrl({ t: 'key', vk, dn, ext: false });
+        }
+      }
+      return;
+    }
+    if (e.code === 'KeyV') state.handledPaste = false;
+    sendCtrl({ t: 'key', vk: mapped[0], dn: true, ext: mapped[1] });
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.target === $('btnShowDesktop') && (e.code === 'Enter' || e.code === 'Space')) return;
+    if (e.code === 'KeyV' && state.handledPaste) {
+      state.handledPaste = false;
+      e.preventDefault();
+      return;
+    }
+    if (e.code === 'Escape' && state.swallowEscUp) {
+      state.swallowEscUp = false;
+      e.preventDefault();
+      return;
+    }
+    if (state.voice || !state.pc || state.viewOnly) return;
+    const inInput = document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
+    if (inInput && !MODIFIER_CODES.has(e.code)) return;
+    if (e.code === 'F11' && !state.gameMode) {
+      e.preventDefault();
+      return;
+    }
+    const mapped = CODE_TO_VK[e.code];
+    if (!mapped) return;
+    if (!inInput) e.preventDefault();
+    sendCtrl({ t: 'key', vk: mapped[0], dn: false, ext: mapped[1] });
+  });
+
+  window.addEventListener('blur', () => {
+    clearPendingInput();
+    if (state.pc) sendCtrl({ t: 'release_all_keys' });
+  });
+}
+
+/* ================= File Upload & Remote File Browser ================= */
+function uploadFiles(fileList) {
+  if (state.viewOnly) {
+    showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œå·²ç¦æ­¢ä¸Šä¼ æ–‡ä»¶');
+    return;
+  }
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let idx = 0;
+
+  const next = () => {
+    if (idx >= files.length) {
+      $('uploadBar').classList.add('hidden');
+      showToast(`å·²ä¼ é€ ${files.length} ä¸ªæ–‡ä»¶åˆ°è¢«æ§ç«¯`);
+      if (!$('fileDrawer').classList.contains('hidden')) loadRemoteFiles(state.curDir || 'received');
+      return;
+    }
+    const f = files[idx++];
+    $('uploadBar').classList.remove('hidden');
+    $('uploadName').textContent = `ä¸Šä¼ ï¼š${f.name}`;
+    $('uploadPct').textContent = '0%';
+    $('uploadFill').style.width = '0%';
+
+    const startTime = Date.now();
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${hostBaseURL()}/api/files/upload?name=${encodeURIComponent(f.name)}`);
+    xhr.setRequestHeader('X-AirPane-PIN', state.pin);
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      const sec = Math.max(0.1, (Date.now() - startTime) / 1000);
+      const mbps = (ev.loaded / 1024 / 1024 / sec).toFixed(1);
+      $('uploadPct').textContent = `${pct}% (${mbps} MB/s)`;
+      $('uploadFill').style.width = `${pct}%`;
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) next();
+      else {
+        $('uploadBar').classList.add('hidden');
+        showToast('æ–‡ä»¶ä¸Šä¼ å¤±è´¥ï¼š' + xhr.responseText);
+      }
+    };
+    xhr.onerror = () => {
+      $('uploadBar').classList.add('hidden');
+      showToast('ä¸Šä¼ ç½‘ç»œä¸­æ–­');
+    };
+    xhr.send(f);
+  };
+  next();
+}
+
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+  return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+async function loadRemoteFiles(dir) {
+  const list = $('fileList');
+  list.innerHTML = '<div class="empty-hint">åŠ è½½ç›®å½•ä¸­...</div>';
+  try {
+    const resp = await fetch(`${hostBaseURL()}/api/files/list?dir=${encodeURIComponent(dir)}`, {
+      headers: { 'X-AirPane-PIN': state.pin },
+    });
+    if (!resp.ok) throw new Error(await resp.text());
+    const data = await resp.json();
+    state.curDir = data.dir;
+    state.parentDir = data.parent;
+    $('curDirPath').textContent = data.dir;
+    $('curDirPath').title = data.dir;
+
+    const entries = data.entries || [];
+    if (!entries.length) {
+      list.innerHTML = '<div class="empty-hint">å½“å‰ç›®å½•ä¸ºç©º</div>';
+      return;
+    }
+    list.innerHTML = entries.map(e => {
+      const isDir = Boolean(e.is_dir);
+      return `
+      <div class="file-item" data-path="${encodeURIComponent(e.path || '')}" data-dir="${isDir ? 'true' : 'false'}">
+        <span class="file-name">${isDir ? SVG_FOLDER : SVG_FILE}<span>${escHtml(e.name)}</span></span>
+        <span class="file-size">${isDir ? 'æ–‡ä»¶å¤¹' : formatSize(Number(e.size) || 0)}</span>
+      </div>
+    `;
+    }).join('');
+    list.querySelectorAll('.file-item').forEach(el => {
+      el.addEventListener('click', () => {
+        const p = decodeURIComponent(el.dataset.path);
+        if (el.dataset.dir === 'true') loadRemoteFiles(p);
+        else {
+          const url = `${hostBaseURL()}/api/files/download?path=${encodeURIComponent(p)}&pin=${encodeURIComponent(state.pin)}`;
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = '';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast('å¼€å§‹é«˜é€Ÿä¸‹è½½åˆ°æ§åˆ¶ç«¯...');
+        }
+      });
+    });
+  } catch (e) {
+    list.innerHTML = `<div class="empty-hint">è¯»å–å¤±è´¥ï¼š${escHtml(e.message)}</div>`;
+  }
+}
+
+function closePopovers() {
+  $('controlCenter')?.classList.add('hidden');
+  $('btnControlCenter')?.classList.remove('active');
+  $('btnControlCenter')?.setAttribute('aria-expanded', 'false');
+  $('settingsModal').classList.add('hidden');
+  $('fileDrawer').classList.add('hidden');
+  $('minimapModal').classList.add('hidden');
+  scheduleCloseHud(480);
+}
+
+/* ================= Customization Control Bindings ================= */
+function bindCustomizationUI() {
+  // Quick theme button on launcher
+  $('btnThemeQuick')?.addEventListener('click', () => {
+    uiPrefs.theme = uiPrefs.theme === 'light' ? 'dark' : 'light';
+    applyUIPrefs();
+    saveUIPrefs();
+  });
+
+  // Settings tabs
+  document.querySelectorAll('#settingsTabs .seg-tab').forEach(tab => {
+    tab.addEventListener('click', () => openSettingsTab(tab.dataset.tab));
+  });
+
+  // Video Profile mini-segmented control
+  document.querySelectorAll('#segProfile button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      $('selProfile').value = btn.dataset.val;
+      $('selProfile').dataset.auto = 'true';
+      const preset = streamPreset(btn.dataset.val, getCurrentDisplay(), state.hostCaps);
+      $('selFps').value = String(preset.fps);
+      $('selBitrate').value = String(preset.bitrateKbps);
+      $('selMaxHeight').value = String(preset.maxHeight);
+      document.querySelectorAll('#segProfile button').forEach(b => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  for (const id of ['selFps', 'selBitrate', 'selMaxHeight']) {
+    $(id).addEventListener('change', () => { $('selProfile').dataset.auto = 'false'; });
+  }
+
+  // Instant Control switches in Tab 2 & Control Center
+  const applyHardwareCursor = (on, notify = false) => {
+    state.hardwareCursor = !!on;
+    if ($('chkStageHardwareCursor')) $('chkStageHardwareCursor').checked = state.hardwareCursor;
+    if ($('chkCcCursor')) $('chkCcCursor').checked = state.hardwareCursor;
+    applyViewportStyle();
+    sendCtrl({ t: 'set_stream', dm: !state.hardwareCursor });
+    saveUIPrefs();
+    persistClientConfig();
+    if (notify) showToast(state.hardwareCursor ? 'å·²å¼€å¯æœ¬åœ°é›¶å»¶è¿Ÿå…‰æ ‡' : 'å·²åˆ‡å›è§†é¢‘å†…åµŒè¿œç«¯å…‰æ ‡');
+  };
+  const applyHotkeyHook = (on) => {
+    state.hookHotkeys = !!on;
+    updateHotkeyBtn();
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
+    persistClientConfig();
+  };
+  const applyAudioEnabled = (on) => {
+    state.muted = !on;
+    updateAudioBtn();
+    sendCtrl({ t: 'set_stream', aud: !state.muted });
+  };
+
+  $('chkStageHardwareCursor').addEventListener('change', (e) => applyHardwareCursor(e.target.checked, true));
+  $('chkCcCursor')?.addEventListener('change', (e) => applyHardwareCursor(e.target.checked, false));
+  $('chkStageHookHotkeys').addEventListener('change', (e) => applyHotkeyHook(e.target.checked));
+  $('chkCcHotkey')?.addEventListener('change', (e) => applyHotkeyHook(e.target.checked));
+  $('chkStageAudio').addEventListener('change', (e) => applyAudioEnabled(e.target.checked));
+  $('chkCcAudio')?.addEventListener('change', (e) => applyAudioEnabled(e.target.checked));
+
+  // Control Center instant profile / fps / bitrate selectors
+  document.querySelectorAll('#ccProfileSeg button').forEach(btn => {
+    btn.addEventListener('click', () => applyProfileQuick(btn.dataset.val));
+  });
+  $('ccFps')?.addEventListener('change', () => {
+    state.autoPreset = false;
+    state.fps = Number($('ccFps').value);
+    if ($('selFps')) $('selFps').value = String(state.fps);
+    updateProfileBtn();
+    sendCtrl({ t: 'set_stream', fps: state.fps });
+    persistClientConfig();
+  });
+  $('ccBitrate')?.addEventListener('change', () => {
+    state.autoPreset = false;
+    state.bitrateKbps = Number($('ccBitrate').value);
+    if ($('selBitrate')) $('selBitrate').value = String(state.bitrateKbps);
+    setUserStreamTarget(state.profile, state.bitrateKbps);
+    resetAbrCooldown(20000);
+    updateProfileBtn();
+    sendCtrl({ t: 'set_stream', br: state.bitrateKbps });
+    persistClientConfig();
+  });
+
+  // Floating Stats Widget customization (Tab 3)
+  $('chkShowStats').addEventListener('change', (e) => setStatsOverlayVisible(e.target.checked));
+  document.querySelectorAll('#segStatsStyle button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      uiPrefs.statsStyle = btn.dataset.val;
+      applyUIPrefs();
+      saveUIPrefs();
+    });
+  });
+  $('rngStatsOpacity').addEventListener('input', (e) => {
+    uiPrefs.statsOpacity = Number(e.target.value);
+    applyUIPrefs();
+    saveUIPrefs();
+  });
+  $('chkStatsBlur').addEventListener('change', (e) => {
+    uiPrefs.statsBlur = e.target.checked;
+    applyUIPrefs();
+    saveUIPrefs();
+  });
+  document.querySelectorAll('#segStatsSize button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      uiPrefs.statsSize = btn.dataset.val;
+      applyUIPrefs();
+      saveUIPrefs();
+    });
+  });
+  $('chkStatsClickThrough').addEventListener('change', (e) => {
+    uiPrefs.statsClickThrough = e.target.checked;
+    applyUIPrefs();
+    saveUIPrefs();
+    showToast(uiPrefs.statsClickThrough ? 'æ‚¬æµ®çª—å·²é”å®šé¼ æ ‡ç©¿é€' : 'å·²è§£é”æ‚¬æµ®çª—ï¼Œå¯ç›´æ¥æ‹–æ‹½ç§»åŠ¨');
+  });
+  document.querySelectorAll('[data-snap]').forEach(btn => {
+    btn.addEventListener('click', () => snapStatsCorner(btn.dataset.snap));
+  });
+  document.querySelectorAll('#metricChips .metric-chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      const m = chip.dataset.m;
+      uiPrefs.statsMetrics[m] = !(uiPrefs.statsMetrics[m] !== false);
+      applyUIPrefs();
+      saveUIPrefs();
+    });
+  });
+
+  // Stats overlay inline quick action buttons (cycle minimal -> pill -> card)
+  $('btnStatsMode')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const order = ['minimal', 'pill', 'card'];
+    const idx = order.indexOf(uiPrefs.statsStyle);
+    uiPrefs.statsStyle = order[(idx + 1) % order.length];
+    applyUIPrefs();
+    saveUIPrefs();
+  });
+  $('btnStatsCustomize')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closePopovers();
+    syncStreamSelects();
+    openSettingsTab('custom');
+    $('settingsModal').classList.remove('hidden');
+    openHud();
+  });
+  $('btnStatsClose')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setStatsOverlayVisible(false);
+  });
+
+  // Fullscreen titlebar mode, global theme & accent color
+  document.querySelectorAll('#segHudMode button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      uiPrefs.hudMode = btn.dataset.val === 'top-pin' ? 'top-pin' : 'top-auto';
+      applyUIPrefs();
+      saveUIPrefs();
+    });
+  });
+  document.querySelectorAll('#segTheme button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      uiPrefs.theme = btn.dataset.val;
+      applyUIPrefs();
+      saveUIPrefs();
+    });
+  });
+  document.querySelectorAll('#accentDots .accent-dot').forEach(dot => {
+    dot.addEventListener('click', () => {
+      uiPrefs.accent = dot.dataset.accent;
+      applyUIPrefs();
+      saveUIPrefs();
+    });
+  });
+
+  // Capture mode instant apply (Tab 4)
+  $('selCaptureMode').addEventListener('change', () => {
+    state.captureMode = $('selCaptureMode').value;
+    sendCtrl({ t: 'set_stream', cm: state.captureMode });
+    showToast('å·²åˆ‡æ¢ç”»é¢é‡‡é›†æ–¹å¼');
+  });
+
+  // Reset UI preferences
+  $('btnResetUI')?.addEventListener('click', () => {
+    uiPrefs = structuredClone(DEFAULT_UI_PREFS);
+    applyUIPrefs();
+    saveUIPrefs();
+    showToast('å·²æ¢å¤é»˜è®¤å¤–è§‚ä¸æ‚¬æµ®çª—å¸ƒå±€');
+  });
+}
+
+function persistClientConfig(keepTarget = true) {
+  if (!state.fromHub && !state.popout && window.clientSaveConfig) {
+    // Never make a temporary network downgrade the next session's default.
+    const reduced = keepTarget && state.abrActive;
+    return window.clientSaveConfig(
+      state.hostAddr, state.hostMAC, directPeerID(), state.fps,
+      reduced ? state.userTargetBitrateKbps : state.bitrateKbps, state.maxHeight, state.codec,
+      reduced ? state.userTargetProfile : state.profile, state.hookHotkeys, state.hardwareCursor,
+      state.autoConnect, state.autoPreset
+    );
+  }
+}
+
+/* ================= Bootstrap ================= */
+async function init() {
+  applyUIPrefs();
+  bindStageInput();
+  bindVoiceInput();
+  bindUnifiedTitlebar();
+  initDraggableStatsWidget();
+  bindCustomizationUI();
+  detectLocalBrowserDecoder();
+
+  let dragDepth = 0;
+  document.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    if (state.voice || !state.pc || state.viewOnly) return;
+    dragDepth++;
+    $('dropOverlay').classList.remove('hidden');
+  });
+  document.addEventListener('dragover', (e) => { e.preventDefault(); });
+  document.addEventListener('dragleave', (e) => {
+    if (state.voice || !state.pc || state.viewOnly) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) $('dropOverlay').classList.add('hidden');
+  });
+  document.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    $('dropOverlay').classList.add('hidden');
+    if (state.voice || !state.pc) return;
+    if (state.viewOnly) {
+      showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œå·²ç¦æ­¢ä¸Šä¼ æ–‡ä»¶');
+      return;
+    }
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      uploadFiles(e.dataTransfer.files);
+    }
+  });
+
+  $('btnScan').addEventListener('click', scanLAN);
+  $('btnConnect').addEventListener('click', () => connect(false));
+  $('btnWakeHost').addEventListener('click', async () => {
+    if (!state.hostMAC || !window.clientWakeHost) return;
+    try {
+      await window.clientWakeHost(state.hostMAC);
+      showToast(`å·²å‘è¢«æ§ç«¯ç½‘å¡ (${state.hostMAC}) å‘é€å”¤é†’é­”æœ¯åŒ…`);
+    } catch (e) {
+      showToast('å”¤é†’å¤±è´¥ï¼š' + e);
+    }
+  });
+  $('inputHost').addEventListener('input', () => {
+    if (!state.directPeer || normAddr($('inputHost').value) !== state.directPeer.addr) {
+      state.directPeer = null;
+      $('inputPin').value = '';
+      state.hostMAC = '';
+      updateWakeBtn();
+    }
+    renderDirectTarget();
+  });
+  $('inputPin').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !$('btnConnect').disabled) connect(false);
+  });
+  $('inputHost').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !$('btnConnect').disabled) connect(false);
+  });
+
+  document.querySelectorAll('.preset-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.profile = btn.dataset.profile || 'office';
+      state.autoPreset = btn.dataset.auto === 'true';
+      state.fps = Number(btn.dataset.fps);
+      state.bitrateKbps = Number(btn.dataset.br);
+      state.maxHeight = Number(btn.dataset.mh);
+    });
+  });
+
+  $('btnMinimap').addEventListener('click', () => {
+    const open = $('minimapModal').classList.contains('hidden');
+    closePopovers();
+    if (open) {
+      $('minimapModal').classList.remove('hidden');
+      renderMinimap();
+      openHud();
+    }
+  });
+  $('btnGameMode').addEventListener('click', () => {
+    if (state.viewOnly) {
+      showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œè¯·å…ˆå…³é—­ä»…è§‚çœ‹');
+      return;
+    }
+    setGameMode(!state.gameMode);
+  });
+  $('btnViewOnly').addEventListener('click', () => {
+    state.viewOnly = !state.viewOnly;
+    if (state.phase === 'connected') reportSession('connected');
+    if (state.viewOnly) {
+      setGameMode(false);
+      closeQuickText();
+      sendCtrl({ t: 'release_all_keys' });
+    }
+    if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
+    if (window.clientSetHookEnabled) window.clientSetHookEnabled(state.hookHotkeys && !state.viewOnly);
+    updateViewOnlyBtn();
+    updateWindowTitle();
+    showToast(state.viewOnly ? 'å·²å¼€å¯ä»…è§‚çœ‹æ¨¡å¼ï¼ˆé˜²è¯¯è§¦é”®é¼ ï¼‰' : 'å·²æ¢å¤å®Œå…¨æ“æ§');
+  });
+  $('btnPrivacyScreen').addEventListener('click', () => {
+    if (state.viewOnly) {
+      showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œæ— æ³•åˆ‡æ¢è¢«æ§ç«¯éšç§å±');
+      return;
+    }
+    const next = !state.privacyScreen;
+    sendCtrl({ t: 'privacy_screen', priv: next });
+    showToast(next ? 'æ­£åœ¨å¼€å¯è¢«æ§ç«¯éšç§å±...' : 'æ­£åœ¨æ¢å¤è¢«æ§ç«¯å±å¹•æ˜¾ç¤º...');
+  });
+  $('btnQuickText').addEventListener('click', () => {
+    if ($('quickTextBar').classList.contains('hidden')) openQuickText();
+    else closeQuickText();
+  });
+  $('btnSendQuickText').addEventListener('click', sendQuickText);
+  $('quickTextInput').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') { e.preventDefault(); sendQuickText(); }
+    if (e.key === 'Escape') { e.preventDefault(); closeQuickText(); }
+  });
+  $('btnScreenshot').addEventListener('click', () => {
+    closePopovers();
+    captureScreenshotToClipboard();
+  });
+  $('btnStats').addEventListener('click', toggleStatsOverlay);
+  $('btnAudio').addEventListener('click', () => {
+    state.muted = !state.muted;
+    updateAudioBtn();
+    sendCtrl({ t: 'set_stream', aud: !state.muted });
+  });
+  $('btnFullscreen').addEventListener('click', () => {
+    closePopovers();
+    toggleFullscreenUI();
+  });
+  $('btnCancelReconnect')?.addEventListener('click', () => {
+    if (state.fromHub && window.clientCloseWindow) {
+      disconnect(false);
+      window.clientCloseWindow();
+      return;
+    }
+    disconnect(true);
+  });
+  const retryFromOverlay = () => {
+    const pinRow = $('connPinRow');
+    const editingPin = pinRow && !pinRow.classList.contains('hidden');
+    if (editingPin) {
+      const nextPin = $('connPinInput').value.trim();
+      $('inputPin').value = nextPin;
+      state.pin = nextPin;
+      state.pinEditedInOverlay = true;
+    }
+    connect(false, !editingPin);
+  };
+  $('btnConnRetry')?.addEventListener('click', retryFromOverlay);
+  $('connPinInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') retryFromOverlay();
+  });
+  $('btnConnClose')?.addEventListener('click', () => {
+    if (state.fromHub && window.clientCloseWindow) {
+      disconnect(false);
+      window.clientCloseWindow();
+      return;
+    }
+    hideConnOverlay();
+    disconnect(true);
+  });
+  $('btnDisconnect').addEventListener('click', () => {
+    if (state.fromHub && window.clientCloseWindow) {
+      disconnect(false);
+      window.clientCloseWindow();
+      return;
+    }
+    disconnect(true);
+  });
+
+  document.querySelectorAll('.combo-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      closePopovers();
+      if (state.viewOnly || state.controlDisabled || state.hostLocked) {
+        showToast('å½“å‰æ— æ³•å‘é€ç»„åˆé”®ï¼Œè¯·æ£€æŸ¥è¿œç«¯æ“æ§æƒé™å’Œé”å±çŠ¶æ€');
+        return;
+      }
+      if (btn.dataset.combo === 'desktop' && canRecoverInput()) {
+        requestRemoteDesktop();
+        return;
+      }
+      sendCtrl({ t: 'combo', txt: btn.dataset.combo });
+      showToast('å·²å‘é€ç»„åˆé”®åˆ°è¢«æ§ç«¯');
+    });
+  });
+
+  $('btnSettings').addEventListener('click', () => {
+    const open = $('settingsModal').classList.contains('hidden');
+    closePopovers();
+    if (open) {
+      syncStreamSelects();
+      $('settingsModal').classList.remove('hidden');
+      openHud();
+    }
+  });
+  $('btnApplyStream').addEventListener('click', () => {
+    const profile = $('selProfile').value;
+    const bitrateKbps = Number($('selBitrate').value);
+    // Applying only a fit or cursor change must not pin a temporary ABR limit.
+    if (profile !== state.profile || bitrateKbps !== state.bitrateKbps) {
+      setUserStreamTarget(profile, bitrateKbps);
+      resetAbrCooldown(20000);
+    }
+    state.autoPreset = $('selProfile').dataset.auto === 'true';
+    state.profile = profile;
+    state.fps = Number($('selFps').value);
+    state.bitrateKbps = bitrateKbps;
+    state.maxHeight = Number($('selMaxHeight').value);
+    state.fitMode = $('selFitMode').value;
+    state.captureMode = $('selCaptureMode').value;
+    applyViewportStyle();
+    updateProfileBtn();
+    updateDynamicJitterBuffer(state.lastJitterMs || 0, state.lastLossPct || 0, state.rttMs || 0, true);
+    sendCtrl({
+      t: 'set_stream',
+      pr: state.profile,
+      fps: state.fps,
+      br: state.bitrateKbps,
+      mh: state.maxHeight,
+      dm: !state.hardwareCursor,
+      cm: state.captureMode,
+    });
+    persistClientConfig();
+    closePopovers();
+    showToast('ç”»é¢ä¸æµç•…åº¦è®¾ç½®å·²ç”Ÿæ•ˆ');
+  });
+
+  $('btnFiles').addEventListener('click', async () => {
+    if (window.clientOpenDualFiles) {
+      closePopovers();
+      try {
+        await window.clientOpenDualFiles(state.hostAddr, state.pin, state.hostAlias || state.hostAddr);
+        showToast('å·²æ‰“å¼€åŒæ é«˜é€Ÿæ–‡ä»¶ä¼ è¾“çª—å£');
+      } catch (e) {
+        showToast('æ‰“å¼€æ–‡ä»¶ä¼ è¾“çª—å£å¤±è´¥ï¼š' + e);
+      }
+      return;
+    }
+    const open = $('fileDrawer').classList.contains('hidden');
+    closePopovers();
+    if (open) {
+      $('fileDrawer').classList.remove('hidden');
+      loadRemoteFiles('received');
+      openHud();
+    }
+  });
+  $('filePicker').addEventListener('change', (e) => {
+    uploadFiles(e.target.files);
+    e.target.value = '';
+  });
+  $('btnOpenHostDir').addEventListener('click', async () => {
+    if (state.viewOnly) {
+      showToast('å½“å‰ä¸ºä»…è§‚çœ‹æ¨¡å¼ï¼Œå·²ç¦æ­¢åœ¨è¢«æ§ç«¯æ‰“å¼€ç›®å½•');
+      return;
+    }
+    try {
+      const resp = await fetch(`${hostBaseURL()}/api/files/open`, {
+        method: 'POST',
+        headers: { 'X-AirPane-PIN': state.pin },
+      });
+      if (!resp.ok) {
+        showToast('æ‰“å¼€å¤±è´¥ï¼š' + ((await resp.text()) || ('HTTP ' + resp.status)));
+        return;
+      }
+      showToast('å·²åœ¨è¢«æ§ç«¯æ‰“å¼€æ–‡ä»¶æ¥æ”¶ç›®å½•');
+    } catch (e) {
+      showToast('æ‰“å¼€å¤±è´¥ï¼š' + e.message);
+    }
+  });
+  $('btnDirUp').addEventListener('click', () => {
+    if (state.parentDir) loadRemoteFiles(state.parentDir);
+  });
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      loadRemoteFiles(btn.dataset.dir);
+    });
+  });
+
+  try {
+    const boot = await window.clientGetBootstrap();
+    if (boot) {
+      state.managed = !!boot.managed;
+      state.screenshotToken = boot.screenshot_token || '';
+      state.viewerHz = boot.refresh_rate || 0;
+      if (boot.version && $('verPill')) $('verPill').textContent = `v${boot.version}`;
+      if (typeof boot.minimized === 'boolean') window.__onMinimized(boot.minimized);
+      applyWindowState(!!boot.maximized, !!boot.fullscreen);
+    }
+    if (boot && boot.prefs) {
+      const p = boot.prefs;
+      if (['dark', 'light', 'oled', 'bebop'].includes(p.theme)) uiPrefs.theme = p.theme;
+      if (p.accent) uiPrefs.accent = p.accent;
+      if (['minimal', 'pill', 'card'].includes(p.stats_style)) uiPrefs.statsStyle = p.stats_style;
+      if (typeof p.hud_auto_hide === 'boolean') {
+        uiPrefs.hudMode = p.hud_auto_hide ? 'top-auto' : 'top-pin';
+      }
+      if (typeof p.show_stats === 'boolean') {
+        setStatsOverlayVisible(p.show_stats, false);
+      }
+      applyUIPrefs();
+    }
+    if (boot && boot.config) {
+      $('inputHost').value = boot.config.host_addr || '';
+      state.hostMAC = boot.config.host_mac || '';
+      if (boot.config.peer_id) {
+        state.directPeer = { addr: normAddr(boot.config.host_addr), id: boot.config.peer_id };
+      }
+      state.fps = boot.config.fps || 60;
+      state.bitrateKbps = boot.config.bitrate_kbps || 25000;
+      state.maxHeight = boot.config.max_height || 0;
+      state.codec = boot.config.codec || 'auto';
+      state.profile = boot.config.profile || 'office';
+      state.autoPreset = !!boot.config.auto_preset;
+      state.hookHotkeys = boot.config.hook_hotkeys !== false;
+      state.hardwareCursor = boot.config.hardware_cursor !== false;
+      if (boot.prefs && typeof boot.prefs.hardware_cursor === 'boolean') {
+        state.hardwareCursor = boot.prefs.hardware_cursor;
+      }
+      state.autoConnect = !!boot.config.auto_connect;
+      $('chkHookHotkeys').checked = state.hookHotkeys;
+      $('chkHardwareCursor').checked = state.hardwareCursor;
+      $('chkAutoConnect').checked = state.autoConnect;
+      $('selInitCodec').value = state.codec;
+      for (const btn of document.querySelectorAll('.preset-btn')) {
+        const hit = btn.dataset.profile === state.profile && (state.autoPreset
+          ? btn.dataset.auto === 'true'
+          : Number(btn.dataset.fps) === state.fps && Number(btn.dataset.br) === state.bitrateKbps &&
+            Number(btn.dataset.mh) === state.maxHeight);
+        btn.classList.toggle('active', hit);
+      }
+      updateWakeBtn();
+    }
+    if (boot && boot.options) {
+      const o = boot.options;
+      state.bridge = o.Bridge || '';
+      state.standalone = !state.managed && !state.bridge;
+      state.popout = !!o.Popout;
+      state.muted = !!o.Muted;
+      state.fromHub = !!o.AutoConn;
+      state.viewOnly = !!o.ViewOnly;
+      state.wantPrivacyOnConnect = !!o.PrivacyScreen;
+      if (window.clientSetViewOnly) window.clientSetViewOnly(state.viewOnly);
+      if (o.Alias) state.hostAlias = o.Alias;
+      if (o.Profile) state.profile = o.Profile;
+      if (o.DisplayID > 0) state.displayId = o.DisplayID;
+      if (o.AutoConn) {
+        // CRITICAL: Always override host, PIN, MAC & stream defaults so stale standalone client.json never leaks into Hub sessions!
+        state.hostMAC = '';
+        state.directPeer = null;
+        state.codec = 'auto';
+        state.autoPreset = true;
+        // Fallback when the peer cannot provide display metadata in time.
+        state.fps = 60;
+        state.maxHeight = state.profile === 'remote' ? 1080 : 0;
+        state.bitrateKbps = state.profile === 'remote' ? 8000 : state.profile === 'game' ? 40000 : 25000;
+        $('selInitCodec').value = state.codec;
+        $('inputHost').value = o.HostAddr || '';
+        $('inputPin').value = o.PIN || '';
+        await connect(false);
+        return;
+      }
+      if (o.HostAddr) $('inputHost').value = o.HostAddr;
+      if (o.PIN) $('inputPin').value = o.PIN;
+    }
+    if (!state.popout && state.autoConnect && $('inputHost').value) {
+      await connect(false);
+      return;
+    }
+  } catch (_) {}
+
+  scanLAN();
+}
+
+init();
+                               PK                      LICENSE\QÍnã6¾ó)>ä´i±‡zc$Ú"*“.E¯ë£,Q™4DºAŞ¾ÙÙmzÄ™ïwvÒ¢ñ½É1VÆëûâ_§Œ/ıW|ûõÛoøóæ]n'?fô1äÅŸo9.‰±½[.>%|Âäw~ÇëÒ…ì†ãââˆ~ê–WW GtáW·¤Ï¹óÁ‡WtèãõÅyò	)ù­[º0 K)ö¾ËnÀûÛÅ…ÜeÒıì¾äÉá©} ¾®"ƒëfæhö1Â›ÏS¼e,.åÅ÷ÄQÀ‡~¾äác<û‹(|-"±qK®X}¸ÄÁôuk¬ëí<û4|ºwã
+$z\-(Ç/qAróÌúxõ.aÍúÓİºCÖ¯Th~T”èåmŠ—ÏI|bãm	>MnÅ)®Š»>Ó­qãEëc<%J¿3f'‡îÿqk–ûCÌ¾¿×½àúóªQšºyÆÙ=
+s|@÷Ÿ8É§Ü…ì»×¸¬zÿùÌ˜­Z½±Gnd‹½Ñße%*<ñ²}*p”¶Ö‹#7†+{‚Ş€«şª* şÚÑ¶Ğ†Éİ¾‘¢* UÙ*©¶x9X(mÑÈ´¢‚Õ Á•-‘í„)k®,‘´§‚m¤UÄ¹Ñ{n¬,7ØÌ^·\UPZIµ1RmÅN(û© 4Äw¡,Úš7I1~°µ6ä¥ŞŸŒÜÖµn*aZ¼4’¿4â.¥N(.w*¾ã[±¢´­…a´vw‡c-è‰ô¸/­ÔŠb”ZYÃK[Àjc@²¸‘-²1zW0ªSohE*Â)qg¡ªñé"Ú¬ÿ‡Vü D%x#Õ¶%0EüX~fÿ  ÿÿPKÊeXˆ  8  PK                      bootstrap/clock.cjs|XO‹Ç¿Ï§x{Qw[åİ\³)-¬@H$I‰Æ‡Úî×;¥­©šTUÏh2; ŒƒÁƒI	$†ä`ù6Î*ö·õ·{f6¶§¦ê½W¿ú½ß{ÕEoŒÕ¼±Åù¤QÒXP†jüUÏ5–…T-Î”)ªôãvÑ»&Ôõ´Q‹…’uór<­EÁ6?Qš,5v¨Q6H>{ôüÑ‹çãÕÓ¥¼Ù¤Å“®—åJ‚T–w›²“dÅDl' Vo`ûT«7Xk4J¬°ìäE]†IUİ0ÛÌË²¢¶»ê|ş;laú¨¥3Ì¨Kƒz…Ş™Ân²›L¦Sx_9°Ôêsİ¾»dÚnÀMæB§4hdÍœ]rÁí¦†÷Z¶´¨W(­¦æ\ZCœE‰ÎÅR+Õê QRbcù*¬„q-8$ĞXXs!@£Û ³—8ç²¿|ú¤P\^›2€¡ÑöZÂ—/±±µÀ”ÊÔíZéëŸJ‹ºcš²ªêN0[VuÇ…E]jµ¦´ZÃ½{p¢Õºæn²d¢š  Ô¶ÌsjÖ¶©j£´³ñRqYÄ×nt`%¹Uº4ª×’fÎä¶D#k©;DÍ»ò$L¹¨eÚš¹—ÅÜÚ¥™M§E77>
+ø¨ªab®Œ-HñÑlvöqAŠ³ü°>­Oë³âãšËFô-šRâ~ñìçÑyU»5’-°ªLç 3Ö=çè[,Fd#ÑBİôZ£´Ôí§¬Îão¼+ã'”:£U^–.5®¸êM>ÃÇ}£qí0Q+¬”@&“ñŠ¤dÍ\ú1G³ó÷HÿDOD .;lÅ¸`—køâì_qc¹¼
+¬Cb{	ç#lÈòjjĞz†­˜(Ãrvzzzê'ú)u/5vaåèLç¥~æ“ÌâC¡šërk¬ÒHt/‰Æ¥Ò–(ùĞƒD^rkQÓÓúŒ„cß‹ÆÒí.B"©Öô}f±–jMZù¾@Õ[âc¡şÿ4¤™lÕ‚>fv^‡g²vpÒÈïuNÜ’Â•gä”RéEŒªJDòFı.²b-v¬¶¨—+&xK;&¦E>/0’F(“¿t‚_Í-ñ°‰¯ìÃ96×ïY*{!ˆ±jù¡‹Ö?=	B¬:Åé5zJùüBlÓR7ô¼o4&E!	_Ô
+µæ-†o£áAèkÍ-z¨Ñ#ú()¸Dê¨l^\DWV÷8ÌeB¨5¶~rÅKV€Ä=ÆòÒ1ÚûÁãŞ–ÙŞäôNáÅÁ©ÆšËV­¡a˜¹ö"Ï­ƒÃÒ¶×.3\špÉ-gP^±+$ÉÔ%vJ£_¦Q 3èóX¢€’ÉÖ/ª x:¡®€»ù¬İÔ“(%'Ç{tú%Ô 9û¢ßiÄ_c¹­ë: áª­Akf±Ô&~‘€Ê,CÈd£Ìˆ}2ŒiF÷—Ë«Y¤@È*²tçÃÜ¡Ç·øXĞsú¦#©Î÷¦7L6(òIùÜÌ*áF‚üô²ÅKlÃàa&Eaš9¶½ÀÒ×jšÒ5»‰^ÏÓQDæ••?‹¸Éƒ’à€fˆTäQÚ›dï4JCT˜,Úƒ¨R©ÖåÁ8“Í\i¢¦9nÕŞ‘P¿ï£ñQg.öGaæ&Wcô¼ğ-Ø+9	îïû=æÈr}V.^cØ*ğL)SG†Z+MlË#³#!¢¬û	Õùn(fcŞ½ë|îÊËEÅ/°-ÿt
+Q_!°Şª³¼	a&{& ¼¹6àÒ4äFh<yÃmŒ+
+”Ä`ŒY‹‹¥­“z¸Î-;´hQ/¸Dãó½EÖzs¬sb£\…t&ë=²Œ"¯\3„íæ’äfT—úå#‡WY<;œ` ¨&“wëNRîĞr÷	µ¼¶s”¥îe|ò­ç˜C¥ÙïwFõeÌô¬jŞĞpş‰3yÚıûÉò°ÔÎ]ë§æ•®Ï•LˆÍAÊŞ~q·I=ÂgD×ABF€¹|K1]AÅ,«ËQzø™÷ÜéVº6¨3qmj®Ãqeó‚±f†K ßƒ[TA.á#œQÇäPèGããjtsC1rÁæ)É¥tÍ|OzRÆØÆÈø²œœ¡ªl Æ¼Ú£fê`8ˆøqÑ1h?VF·G ww-GİCi7KT] “×ËPÕŠ››4äƒ%Å·_}ıŸÿùö“/ÁÅñÍëßxèáíïş nÆ7¯›NûèÄÜ‚ıêJßQØ±ÖÇ>cÿx³:ì#çš®à'Ü(Ç)ìo1a#©õD ŞH˜qpç{P¡;Å:®	
+ÕuE–Ëpf»´‡ÔğRoÀ÷îeøÓ»€¹â$÷ÉnÑùˆğù~V‡Ÿîl»2áÆÍVD|‡£z~Bir6­²Xd^æY£¶ô®j}‘„bVø`úå >1ÕÂıcf#›q	QÊ|ÍIqû¯/şûÅ›Û¯ÿqûÉ?¿ûãßGTšÒ=lbçáíÓĞĞ¡÷®Ç’ÊÖŒ»ëŠCÙ°ˆá u½“şƒ6Æ›Cp{ğgœ<aÂqÆ; Ëÿ—èIËHñİ§ŸßşõóÛßuûÙ›o?ıÛígoŞşåõÛ?}9‚Å§M¾JEù®½;Ê/–röÜİË07çåèrFƒİøÒ$*F”PwY>“x%Œªd/Ü‡t‹È¤gÍ=ªí‡×¸Éµ/÷á.:8:n'F›š³0ìñ<ìØâ±†ãO!Åw.JZ­„¡×@ w™Ÿúë™ù×!FWì\‘¢¿m2N<ábn1;ÿ:b¡\5¾rGjèvôV‚¤wç“ÿ  ÿÿPKh•Œò|  @  PK                      bootstrap/controls.cjs„UME¾ûWÔ^23yG½/_Z3±8p AÈ¹´gÊvÇãîIwµË;R‚„@Ñ‚Øˆ ‰K6B|H,üâIrâ/ î™ñÇÚËHSO=OuUw`‚!-R
+ºÃCxÌ„çyª ¡$ÏeV(!	J®ò”Ä¯ÂLÈLÍ|€Å¹ğ¶0$äĞ!i¼eÑĞ¡Æ"Ÿi.M¡4p<á˜[-€ËŞÊ1%­d3A#e	RÜÁÀMÕ7KHoêÀ q3†Œïsƒ 4ÌD†ÒÅs9¯½ê‰0F(iXg`eêÄ@ª$i•›°¯¸Îbi"Xt 4’ÕŞ§#LÇ&TZ…äy.İ˜\‘I$Îà=^„Q×»V%8OGa:yOQ;
+m>@‹Øc{ãºMØºP²P–
+KG>Ê„ŒûÖÌ<7X¶3Haƒ;ËĞg+™b¤¹2Äa”\[ˆAXg×™Q’$>¹öd˜#áÊÙ-Ğr[·ÆÅCw,»º7íÖÛVM"#%§ÇêŸ6@Â—ŞcuSzl¦ñ~pr×í¤š	sƒğmI8DÖQTğv)?™Éb‚4RÙQàÎy[×iå¥A™%¾oÙSzaáÊ/¹a»&ûû»(‡4zã¥ÿ¿üú+¯½­jÀN4†ïÜxÿ:s{+‡b0=ëèÁ‡2Xµ³¼,ö&¦”LĞ>ÄäÚÂç0ÔZéÖÚu
+Ã¨[ntÜSÅA’Æö'‚‚“okö»Çh^ sß²ÉŒÄ€X½@Áz <ÔjŸšmkÿÙŞáé®R›ğZA»çiŠÆ€Û{Ì6Doiæzh’M²LÈÂÒvcÔ8™òÜ®[Rÿùï¾†8Ğã~ì×âdÖVÕ¸¾^š&°ÚFÑ†?P·ÆÑeqÕ£‡Ë³üyùè«êáêÛïŸÿñôâü¯;Ñ¿°ğÅ¶^“˜piyîvó?i–û‹ùA@
+v™o°­¾üìÉÅYuú º÷Éó•ğ„´ÅÖºMÉdBê)Ï#F#”¡û;ko¹¿«Î>­›ö÷ïwŸ=ş¥zğëòñoÕéÏÏOZ~q÷é7çË‹{ÕıŸı¹ç³Ş.6p#˜ÏC¿Øk~ş~½tÛµ¯D}yÇÍØúá(Ën§ìLTfsdxÛ½t&Y´NÙíü  ÿÿPKôˆG©‡  j  PK                      bootstrap/format.cjsŒW{oÛºÿ?Ÿ‚ŠPZÊÉÍ-ç²AÛd[×6š^ìÇ½ ¥c›µDª$•Äıİ>ô°o6b‰<ïÇïáÆ 2V‹Üâ‹ƒ\IcÑS®[øW3+EşÖ$¼ÿƒ›å–iøÑ	–ª€q®×µU8íXÈU¤ny1ªÑ9|²0Sš™b•ıhX³s›\	ÙƒĞ@óï¦Ys»ÜÓêA¤øÛç/ŸŞ|ex 7VëFZQAv‚	zÅ°ÒÚÓPGCïO:·¯Şÿıúö+›­-öº÷9ÁfÉO}…SÚÔ·x’”bÆ&x	½¹o¿¹úx}µãjÍó_ ın”Ä)½m„’-Ç§ÏW×·l‚Õ|	ÎUUs+f%`‚knó%^Ì™[¡$’ E¢VäaÉmŠóäP­Rd—Z= k­•NğíÕ„_z¢‹ƒíÁA–¡3T@.*^¢ºä9TƒF•Jg^A_Ş¡JÏÏÏ	2–ÏJ@FikPÉ¥NÄ»%—0È*ôæí{‚*ş]i¤4²K@³F”öXHduc,ÒJY£€8’ğ€„4–—%hÚûƒ‘˜àLIÅìº5G†1†]yÊFGG(û–Œ6““ãóé]ñ4"§ÛôîœüòÜIr9>ÖùMv8ÓË…GÈ“^ ÙÊi©&£)cÌ­Ã Ø6ñN8§ó)›¼¬&'Sò²šœúÿ¿LÉMSÍ@'ÕälºÙœŒF£têÄh°–èé99D“Ä_üÅ1Œ^úë4¾xªğòRç[ŸØ.µ*E¾NX+ä‚ùrÆtÆ”Bk#+uàZ-$óÕH…ÌË¦ ÓŠK/eS–ã.Yñô"”_-dÂWI½ùŒ±Va8pqu·òu!	®EnçÏs¨­I4”ÀZï;ëÛëcí:dÁ}§óşØsOåëŞttäe!äÜ@—îš1æFc”„‡¾D›ï2´#Ş§,È×9cÌ§ŞÙ¹í³ÿyörKçà'$OQ6‰Î®ıŠñ3õG1Ût·|û%¹’s± ¼®?À:Ñg(œÓ¹Ò·®»¨iŠÕ±çv‰ıÓ°ò’³(!¼uÓ6l ÙíÚÄ6æÍÌ¨²±*£ÃğLåÚš»Lp–ám6>ıøh¹œğ¥µµÁCş®bñ%ö‚àüşåcËE—æ®©Ã+Áá§ûD÷º	6ğ…à¬w°`ë)ë‡]²ÏÜK_ÁšÂc­´Mœ¦16õJ`1Æ5Txë|ÛÑ–erréªîĞKûÑğÒ${Ã:‰OS‚…, Y€´¨³üù\Á:Nj"½°ëqˆö‰šRäŒÈé(İvãå³,×HéBH®×1mh.J0HHÄÑ\ƒY¢Z‹{nBCn•^St£üŒ7n,•Z'm®Uå§
+¯ëRäÜWö  ˆËI¸Ô=è-,xÊvºh¦”5Vóz0g@Z½¾á$’W0F‹
+¤eÙ·	?ş9:>ÿcÚ>ĞãéÓˆ¼:İ¾ÈöËÄIÙ+swDK»üü:ê2—}KL±Ú‚/¤2Vä&½Ë2jİö¬ÙlĞÇ}Å¯?~¨”Œ/’[qßŞì¬|ÿîúæöOûğBÓNkkKéÔew4¹çßÍÆÿ)¹©×›Úœ¤/††u2¼o¦.…Mp†Sêâ¿NVìuŒ^àY…–^QEìeŠÓX³oN©S¦å†7Ù”›\UwÅ¦¬í]±qûİ•*šŒ›Ûwtó"Í:é›ZíxÃÎ[¥û$£v=‚b#]ÔÍoìRia‡¨ø¶™ÏASaÂƒ£ó®hşĞeôìäüì—ÑÁFü„\	«¯WñşŠL:5ÔÄ€¼P9ûçíçZsm q8õí•g×	nìüø¯˜<Í¹ååØê¶)Âƒ*:SÅ:í±¥PùeèavÖ*§¼nùqG§;Ï©qQj<kÓõ,y;L÷—ˆ~¨¾Ñš¯Ø»_ÏìA «‚î¤o•W£~ï¥°ë*­pÅ‘ö3uß§p-ëŒ«µÊÁ˜ÖzÓR|£
+×?è™ıÎÛÆ\V>ñ:I	ª¹iÃÑ-Ø$¬+J'í÷‰ĞHÍÑÀÓ°±xów£áhÓ£#÷½gŒÆºÅq—‰£Å•5éÒ^L™c	×{@vÑë:a]ò ¾£õ»§Ã¢ô=‹§}zÎÜò9Ú³Ò £Ãü„¯•´Zöæ…{·ÀP|ñß‰ÃMÚÆîÏE‚è—¼®…\øX0­M¨ÍåEÑr„«í ´¹’Ög4v½›5Iôš`·Ç½:ÃÃÀ¶Ôª[§¤£bŒuœşÁE±‘7Ş@ÀRÒJéVÁ¾†Ü½«¡ÿfIæÆüc8÷zñî§õq`’íS@	¹ÕJîĞìŒ™i\ğ÷JÌí®sK°;XåCl°É®Øˆ9ÚNªmî3İ×¥'ˆËÀRw·Æ˜ƒM‚ÛUfgóyŠ\ã"Ç» H–Ü,ÛÈMâ] š?„ï®0£âJgØSBı€I+ÉïÑ$|‘0‡H×ÄÄùN‚íÅÁ  ÿÿPKr|­B°    PK                      bootstrap/install.cjs´WÍoE¿û¯˜^:^uº¦p³µX¥¤(PRDáTªj²û&xwf;I¬ÈRA T å RÕˆKá„„$iÿ4kBráyß¼ï÷{ÁVÒFñÒàQ¯”BÄt¡àå
+úXÈ
+†LãŒ´ÔLÖè„³NìPƒ1\ìhríæÖõÍ·HÅ”Fªi¬6ó¥pJÙ4Räå®N0zB4İƒUf]MÚ¶­TfM¢•5/gÄ¨5&UC×¹QnNë¾g9=áÌ@ìpƒ}®à”°0p°&]qº#¤6¼Ôƒ]i• õª˜6RAê˜'¬©ÖÕtSP{´&on\¿úáV‚ÑÕôrYËrÚÉõ˜¥áR råª~)ã;$– C‡=„¢vt»†j^„dõ;Q¡ÄrT‘'$ÏÂY?jÈÏs?ñÌò]-ÎHTĞÚíš—ïÀÌ‹+0V	zó^ê™(Ñ2/f,<QR²Gki ¯èPæ¹:=ó…¢°¢Æ…óÕ	.ßŠ¢À0jkƒ3TAĞéˆG^j+U	:²ÑiÂ¿Œæ^îSîüt(ë»æÈw%!œĞyÃ2*gJ6ı·oİÜÊ]ó‰Îf]…­kòjv	$pæœ/ó˜z5<íÎxñCx¤¼«‡gyşŸE	Ş¯àÊQ
+¦s´vQŞš‰2Ôğ=XåŒš-ı(şÂëÿJhJC]85ïè*jh9á.KQÏ‡2¶E**=¡S@L*d&€B¼h"µÉÑ–DVƒB­
+D	Ä)£UÃ×FŞ}Å ©Ğ>lïqØG˜‰¬PI¢ŒAi™pÚšŠ|ÙâÁÒ{5Ÿ«%ÜÀíj=å¢rğ7Ô*ÑÅ‹èÓ9pm´+İzbñ6ÕßÓgÁ[Á÷mÅ«@±õ+œÔøÔ€YÖ6MöaÉCœL[7Ø\´ƒ+˜D-)p#i|€‡¯x/–”•È=PŠW Ï•¶ğ,[£‹0§eë4êIq¬©çÙ@æÿ&W€æ”q¡[(Mßé÷x‹ó[Js× ‹Û8Ù[s¡­ëøµÜ·Jnw¿kI+PÓ>7å$~,wÁ«;„àP«Q
+£d­ãg2ÕïtKÊmºÎI.*8è|ÔÚv( :.u‚ÓuènZ³úÑê+N2sÚY¿!¾8Í¥“IÕ7
+¯I†nãä’p9¢ª³¢¬0¼é|]Ô9@Ë)İ¢Ï&øÆæµ­[˜øYçù¢.yCÛ>+^ÇâÚ¹àK,#y/Ò²àIOÇu§[ELçe»ÖpwïV\	Ú Áy‰‹*\ZáÙ‰‡
+J«4ßƒ¡Q“ª„!£µJIuSl¸–ö¯ó¸6’¦‘kMkC}ÑqçjÎúÿê¾}ÉnäÉVå¬k]?ï7_ª#¹,|fyeİ•â¥*Îx=zròÍ“£/~>~ğå‹Ç÷ŸÿøñÉ£_?8ùşÓ£‡ß}ıËñƒŸ?ıêø»Ïÿşã·O?ùáÙ‹Ïüùì¯ûŸàóm«ñxÉ2cÉX:!]ÜöCê“7Ó´n—6ÓÊ@³ÿ+"$tÁy¨äå¸ÊŒšE|ùö1M›…#ÆÑ‰*Ó´‹•||~‘;Ş¶c[´Ûrvóª;6xEBi’ë#jèá
+Â¨Ù0éÄ¹Ç"b\Ğº¡Cg°Y;@ö˜^ƒxCŞ£8èákóläàÜÈÊÖÃû_@‡.fKB79uR’°HÈY®Ôù¨÷O   ÿÿPKÖ)ƒ^I    PK                      bootstrap/loader.cjsœZm“Û6’şî_ÙÛ2ÉMw}WÍÑ*Û“ÜúœMR7Éî‡¹I
+"›,
+` PE£ûíWİ ø6;YWyJF£_Ÿn0j0cµ(ltõ¬PÒXÖp»Î5üÒ
+q$U	sŠ’0á÷P|-j8M¦kQ—?7Z`Ì`~£ÕVQ¦Z+êÁ<Ö
+¹2iÉ-ÌÍ²Y¡¶[%³âãn¡¤…{›~T­–¼¯(_Ie¬(ÌÌO˜,×ÀËğZ”Ü*¾ƒîiLÊ”›Ù/­ kÖ¢²3+!a¶ÆU+g40ÙU”éÛ¿½şæ«ëá6³Jé-·“ÙµâåhV£ÕrJÒì…-ÖKÅõx®ŸLn4T A`Òj~øz|ÜY£jQÎˆZ«ÚŒf†Áé\ÜÂÍõ‡wµ*6cÊÍ‹GÇK„4–×5”9ZZöQ	ÿüs)´ä[H£,ë§.¹<Nò×(™¸[$š\={ÆÍA¬jea…’Œ$—B§;ĞF(™±’¼NØñc*È]~<]=c¬R:vc·´ù×-Ü1U±ï–¡°H«˜Ø›yr—8RŒ‰*ı›ƒ±°ÕJÙ‡½¥Ğn¤Ôb¶Íƒuÿñ]Íå*ùãLdŒqÏ$A~hû»œöGÆN³L[Ûœï¹°¬ó­8xeÒ³vÅ÷Ü®ÓÛ³b˜R:Ï]Jg9‚Ü¥Å¾œã+'±ÔŠ-¨ÖÎÿzyy™nD]ßĞø<ºyÿ_ŞóM”âÕŞüM”0·º…d¡J!Wó¨µÕ_£tËïß¶UzşêòËÿ8%x4t‰Ø*3¶T­Íó<B÷<°è‹ 5Ç/ZÂé‘+°ÅúæúC¬kÒ‚k8£å£Q­.à”ã¬Œ·v­´°‡«nÂ–ßç¯^~ùê/—¯pPT1	N˜7K£êÖBì($	Ó`[-F*?ˆGKzZ•¨a`Î´e¥êt¹X¾ŠKÖbµÎ‰ùLÈJÅI†#ø¾Ëp¶ç
+‡ƒÍY}`G|çbÕbä"õü9ÊøŞÈ4ß'W'Vp[¬Ù‘ÍşÄZY(Y
+”)¯TÙŸfd{½ı­— M~ŒŞ4öÅW^ÇÑ<%H+ì!:yV‘³$,¹ŞW/¾U^ü÷Œîòp¨Î²ı)hë Ø£SåüÍRiëL.ãòßz³{_şùòò2¹Kœ1ûıS¥ĞPØyZ+9™Ì#©^P¬ÒB×f©­°‘³QQ¡…fÆrÛš<ÏÿrùŠ=ÎÜñ¼1È¶®ûÃñ+&“ùÍ³Ø8¢œ%í‹äÊ%Õ	í‹<ÿóå%{x`8¸Tå†„ÖÜô„4—+ˆöğ@'e,~rÏà‹QòğĞk*É¬úFíA¿ãâä"Ïûw=U<ÍEãñÜñÅì§ÛË_Ş}ñÇ™‹\8¹`ß¶Û%h÷ü}"Xj°Ow¨EVpY@“³k­öì+TKİ\`ûá‡ïYôE/™d—&wÁ$ãu­Š¥áĞÎ¹cu±å÷ó!CIğ&™_úpïøòA¿X·rƒÑ>°˜§%¿ ÷™SŞæÄ‚J#Ü ò§qoØ˜V¤ÒË/ò!‰p"¢>àå(ó<²FV·²àÊaĞĞ|ïù0í’kÍñ¥ßÎMÀĞğÈ$úĞ#ªØòêtöS¼˜ÿógÉâ·ÿöâÿî—é¿¿üóéAÅhëA³ûNÖ¶²dœíBÄa¼² y¦m5°hQ‰‚Sœæ²de«ù²FØÉWB®2"ç=è¨ùØSü’BNCnNA€~½æ{J]b0ÅÊ¶rcBNUƒÃ&-ªÕ038ä6€F£Ùa¶"÷ƒY±†bc~|¿XÕjğTñÚ@¿â£°ôxÕ»±<oe	•P..³—ó3sºôh¨
+÷Ïóh©T\Fi¶uºx.~™^¦‘D@YG©ã€&1ÓyÓVøw^¬îÑ¬Õuªä»5†™n@±¹qÒ…	}6c?¬¡sŒS{i˜]ÃĞ¬ì@²ıZÔ@ƒh(P2İJ|Í
+ÚÇdHìGY‚®B®ÂkÃÚœ·Vi±˜¨d»-
+öæí{21İJ&$ÛrÙòšmU	Ù1¨ä?	¬Œƒ7"%$zÓ¡Xn6&o²V,İ¢  š˜ÌG½MÖŞKzÇëœ+4Uï J¨x[Û(É„ŸúwƒáËKü7P'oD†çyÓZåNsÌ²,œˆöNG[¦4»iP«ê9ñN$Ngá•±\–¼VÆÂ:'"Şˆ|I™¤?/ÑÏeJŒb¦MĞÏ§."HCa!l<,øZ»
+ˆÜãva¾ÖêW1oš¿ù—•øbo',ãÅâN _àÜö{­Ğö€4ƒ/Fé‘0ûhu
+d¢÷j
+dŠÅ„MvtgötjE2ui’f\Æ¡âäqä(¦P²«<Ù4o £ÂŞç¾ ‘ÈÖjƒydsg©~Fì(§…½§ÉgÂæQc” Ü}5d]§KØ3Bqïº±¡ıx xÊû%ıËZ­r_àÇ…½OJ^wµÿ bõƒ§¸JÁYE+ük„\¥¼°bŞ’Óµ26wCY¨GÖÊ^}õQDĞl…¥PŠ©J÷Pê{*ÙzGïY¼¹ş°Èâ‰MÉ’$Éœ‘8Çñv4ñÔÒ€ÆElÛË¤êÄÆVwùxÇEÍ—¢ö‘~w"Ò¶3ÉàTÆÃpT”Iw¸Z­2c¡‰#SnrÃDÃQJÇoIl’Å8åËAÂ8
+¬š\µğÔÈÍ&‚‰şXÎßºlÓÂ$uı¹¦ˆìœ%]¶²¤©®Ëz¾«óG†alÚ€¤²ÙXdşiæ,ˆòÒFÃN¨Ö„Yşq:Íï¶D…ÒOöOÓ¹opc2çEãÄ#²p(çc:pı¨{×uO¢ñÒ‘ôê‘™“8}Üñ\!Ü)^Tq¨w-hİ6dKÎ4jJ_¥çL­c8=õÙŒ½a°¤e¦m@ï„Qº÷Í$ÈcôÈ3öZXĞYÏ'ÑÎ¶`_!LŞ!SÌÕ“J¯]ÇBHÖ¬È†¡ÚÓyÓØ²'rG”>6îQÛç«^O´âQyÊ˜×=1ø¾zãL 8‹ïˆí@†Íœø¯ChÓh¾_,<ınÃÛˆæ”QµÒ!¹2ºË„,ê¶ÍãY’ôÕ u}øY|6¶‘5ôKS÷sl ş„ôê	C.¸,±’@³O¹µ°m,ñœÜb¨‡Ç^ÂJ`Rİ'W''Ÿ'Lí}Å
+ÍÍš5ZYè6EC[k_c¡LY©Èú<d€˜ÿ
+‚©OÚIwÈ®¾pÇt‰¬ú±–BûvÜ[ÍZ@x
