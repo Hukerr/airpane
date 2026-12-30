@@ -125,6 +125,8 @@ type Server struct {
 	cachedEndpPort  int
 	cachedTask      winapi.LoginState
 	cachedTaskAt    time.Time
+	cachedInstall   winapi.AppInstallStatus
+	cachedInstallAt time.Time
 
 	// Latest host clipboard image for LAN HTTP fetch by clients
 	clipImgPNG []byte // guarded by mu, valid only while sharing
@@ -303,6 +305,27 @@ func (s *Server) getElevatedTaskCached(force bool) winapi.LoginState {
 	s.cachedTaskAt = time.Now()
 	s.cacheMu.Unlock()
 	return v
+}
+
+// The three-second hub heartbeat only displays shortcut information in
+// Settings. Opening Settings and either shortcut action force a fresh read.
+// Never use this display-only cache for a launch or permission decision.
+func (s *Server) installStatus(force bool) winapi.AppInstallStatus {
+	s.cacheMu.RLock()
+	st, at := s.cachedInstall, s.cachedInstallAt
+	s.cacheMu.RUnlock()
+	if !force && time.Since(at) < 15*time.Second {
+		return st
+	}
+	start := time.Now()
+	st = winapi.GetAppInstallStatus()
+	s.cacheMu.Lock()
+	if !start.Before(s.cachedInstallAt) {
+		s.cachedInstall, s.cachedInstallAt = st, start
+	}
+	st = s.cachedInstall
+	s.cacheMu.Unlock()
+	return st
 }
 
 func (s *Server) InvalidateTaskCache() {
@@ -1008,7 +1031,7 @@ func (s *Server) Snapshot(forceRefresh bool) DashboardSnapshot {
 		ElevatedTask:      login.Installed,
 		AdminLoginReady:   login.Enabled,
 		RunningAsAdmin:    winapi.IsCurrentProcessElevated(),
-		AppInstall:        winapi.GetAppInstallStatus(),
+		AppInstall:        s.installStatus(forceRefresh),
 		HostMemMB:         winapi.CurrentWorkingSetMB(),
 		Displays:          displays,
 		Sessions:          sessions,

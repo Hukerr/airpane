@@ -350,6 +350,7 @@ function updateModeBadge() {
 }
 
 function applyWindowState(maximized, fullscreen) {
+  invalidateMouseArea();
   state.isMaximized = !!maximized;
   state.isFullscreen = !!fullscreen;
   const root = document.documentElement;
@@ -802,40 +803,40 @@ function sendCtrl(obj) {
   }
 }
 
-function getNormCoords(clientX, clientY, clampOutside = true) {
-  const v = $('remoteVideo');
-  const rect = v.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  if (state.fitMode === 'fill' || state.fitMode === 'none') {
-    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-    return { x: nx, y: ny };
-  }
-  const vw = v.videoWidth || rect.width;
-  const vh = v.videoHeight || rect.height;
-  const elemRatio = rect.width / rect.height;
-  const vidRatio = vw / vh;
+// Mouse moves often outnumber rendered frames. Keep the rendered image
+// bounds until a layout/stream change. Buttons always remeasure, including
+// between a native window resize and delivery of ResizeObserver events.
+let mouseArea = null;
+function invalidateMouseArea() {
+  mouseArea = null;
+}
 
-  let renderW, renderH, offsetX, offsetY;
-  if (elemRatio > vidRatio) {
-    renderH = rect.height;
-    renderW = renderH * vidRatio;
-    offsetX = (rect.width - renderW) / 2;
-    offsetY = 0;
-  } else {
-    renderW = rect.width;
-    renderH = renderW / vidRatio;
-    offsetX = 0;
-    offsetY = (rect.height - renderH) / 2;
+function measureMouseArea() {
+  const v = $('remoteVideo');
+  let { left, top, width, height } = v.getBoundingClientRect();
+  if (width <= 0 || height <= 0) return null;
+  const contain = state.fitMode === 'contain';
+  if (contain && v.videoWidth && v.videoHeight) {
+    const ratio = v.videoWidth / v.videoHeight;
+    if (width / height > ratio) {
+      left += (width - height * ratio) / 2;
+      width = height * ratio;
+    } else {
+      top += (height - width / ratio) / 2;
+      height = width / ratio;
+    }
   }
-  const rx = clientX - rect.left - offsetX;
-  const ry = clientY - rect.top - offsetY;
-  if (!clampOutside && (rx < 0 || rx > renderW || ry < 0 || ry > renderH)) {
-    return null;
-  }
-  const nx = Math.max(0, Math.min(1, rx / Math.max(1, renderW)));
-  const ny = Math.max(0, Math.min(1, ry / Math.max(1, renderH)));
-  return { x: nx, y: ny };
+  return { left, top, width, height, contain };
+}
+
+function getNormCoords(clientX, clientY, clampOutside = true, moving = false) {
+  if (!moving || !mouseArea) mouseArea = measureMouseArea();
+  if (!mouseArea) return null;
+  const { left, top, width, height, contain } = mouseArea;
+  const rx = clientX - left;
+  const ry = clientY - top;
+  if (contain && !clampOutside && (rx < 0 || rx > width || ry < 0 || ry > height)) return null;
+  return { x: Math.max(0, Math.min(1, rx / width)), y: Math.max(0, Math.min(1, ry / height)) };
 }
 
 function applyCursorStyle() {
@@ -850,6 +851,7 @@ function applyCursorStyle() {
 }
 
 function syncNativeSize() {
+  invalidateMouseArea();
   const video = $('remoteVideo');
   // CSS pixels can be 1.25x or 1.5x physical pixels on Windows.
   const native = state.fitMode === 'none' && video.videoWidth && video.videoHeight;
@@ -1719,6 +1721,7 @@ function scheduleReconnect() {
 // Release the old tracks and their JS closures before any reconnect can
 // create another decoder. Never stop a track on a temporary minimize.
 function releasePeer() {
+  invalidateMouseArea();
   state.inputIssue = '';
   renderInputNotice();
   clearTimeout(state.iceWatchdogTimer);
@@ -3004,6 +3007,13 @@ window.__onClipToast = (msg) => showToast(msg);
 function bindStageInput() {
   $('btnShowDesktop').addEventListener('click', requestRemoteDesktop);
   const vp = $('viewport');
+  vp.addEventListener('scroll', invalidateMouseArea, { passive: true });
+  vp.addEventListener('mouseenter', invalidateMouseArea);
+  if (window.ResizeObserver) {
+    const resize = new ResizeObserver(invalidateMouseArea);
+    resize.observe(vp);
+    resize.observe($('remoteVideo'));
+  }
   vp.addEventListener('contextmenu', (e) => e.preventDefault());
 
   vp.addEventListener('mousemove', (e) => {
@@ -3012,7 +3022,7 @@ function bindStageInput() {
       if (e.movementX || e.movementY) queueRelativeMouse(e.movementX, e.movementY);
       return;
     }
-    const p = getNormCoords(e.clientX, e.clientY, true);
+    const p = getNormCoords(e.clientX, e.clientY, true, true);
     if (!p) return;
     queueAbsoluteMouse(p.x, p.y);
   });

@@ -1093,6 +1093,52 @@ function mouseSession() {
   return { ...fixture, packets, fast: model.fastDC };
 }
 
+test('mouse moves share layout until resize, scrolling or a fresh button hit test', () => {
+  const {element,context,model} = mouseSession();
+  const video = element('remoteVideo'), vp = element('viewport');
+  let reads = 0, resize;
+  const bounds = { left: 10, top: 20, width: 1600, height: 1000 };
+  video.getBoundingClientRect = () => { reads++; return bounds; };
+  Object.assign(video, {videoWidth:1920, videoHeight:1080});
+  context.ResizeObserver = context.window.ResizeObserver = class {
+    constructor(callback) { resize = callback; }
+    observe() {}
+  };
+  context.bindStageInput();
+  model.pc = {};
+  model.fitMode = 'contain';
+  const move = (x,y) => context.getNormCoords(x,y,true,true);
+  for(let i=0;i<500;i++) vp.mousemove({clientX:i,clientY:520});
+  assert.equal(reads,1);
+  assert.equal(move(810,520).y,.5);
+  assert.equal(move(810,25).y,0);
+  assert.equal(context.getNormCoords(810,25,false),null); // outside letterbox
+  assert.equal(reads,2);
+  Object.assign(bounds,{width:2000,height:900});
+  resize();
+  assert.equal(move(210,320).x,0);
+  assert.equal(move(1010,320).x,.5);
+  assert.equal(reads,3);
+  bounds.left = 30; // click before the next resize observer notification
+  assert.equal(context.getNormCoords(210,320,false),null);
+  assert.equal(move(1030,320).x,.5);
+  model.fitMode = 'none';
+  context.syncNativeSize();
+  assert.equal(move(130,320).x,.05);
+  bounds.left = -170;
+  vp.scroll();
+  assert.equal(move(130,320).x,.15);
+  model.fitMode = 'fill';
+  context.syncNativeSize();
+  assert.equal(move(1830,470).x,1);
+  assert.equal(move(1830,470).y,.5);
+  bounds.height = 0;
+  resize();
+  assert.equal(move(810,320),null);
+  bounds.height = 900;
+  assert.equal(move(810,470).y,.5);
+});
+
 test('mouse congestion retains only the last position and waits for drain once', () => {
   const { context, timers, fast, packets } = mouseSession();
   context.queueAbsoluteMouse(0, 0);
@@ -1172,6 +1218,31 @@ test('a minimized dashboard hides the PIN and skips refresh until fully visible'
   context.dashboardVisibilityChanged();
   context.dashboardVisibilityChanged();
   assert.deepEqual(work, ['pin:false', 'state', 'setup', 'scan']);
+});
+
+test('an active session keeps discovery but avoids repeated firewall scans after LAN setup', async () => {
+  const { context, model } = networkFixture('private', true);
+  Object.assign(model, { view: 'device', hostSnap: { ...model.hostSnap, name_prompted: true } });
+  const checks = [];
+  const post = context.apiPost;
+  context.apiPost = (...args) => { checks.push(args[0]); return post(...args); };
+  const scans = [];
+  context.runDiscover = (...args) => scans.push(args);
+  await context.checkNetwork();
+  const before = checks.length;
+  model.hostSnap.sessions = [{ id: 'watcher' }];
+  context.refreshDevices();
+  model.hostSnap.sessions = [];
+  model.outgoing = [{ id: 'controller' }];
+  context.refreshDevices();
+  assert.equal(checks.length, before);
+  assert.deepEqual(scans, [[false, true], [false, true]]);
+  await context.checkNetwork(true);
+  assert.equal(checks.length, before + 1);
+  context.closeNetworkDialog();
+  model.outgoing = [];
+  context.refreshDevices();
+  assert.equal(checks.length, before + 2);
 });
 
 test('a late control channel pauses only video while minimized, restores once and releases all tracks on close', async () => {

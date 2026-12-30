@@ -2529,7 +2529,11 @@ function refreshDashboard() {
 
 function refreshDevices() {
   if (shift.frozen || dashboardHidden() || app.view !== 'device' || app.cmOpen) return;
-  offerSetup();
+  // The network prompt is suppressed during control. Avoid enumerating all
+  // Windows firewall rules for an already configured PC on these ticks.
+  // Explicit checks and the host's live LAN authorization remain independent.
+  const busy = app.hostSnap?.sessions?.length || app.outgoing.length;
+  if (!busy || !network.access?.networks?.some(networkReady)) offerSetup();
   runDiscover(false, true);
 }
 

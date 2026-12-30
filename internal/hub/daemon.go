@@ -1588,7 +1588,6 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			"host":            d.srv.Snapshot(force),
 			"devices":         d.devices.List(),
 			"outgoing":        d.listOutgoing(),
-			"prefs":           protocol.LoadUIPrefs(),
 			"current_version": protocol.Version,
 			"startup":         d.takeDashboardLaunch(),
 			"restore":         d.restoreState(),

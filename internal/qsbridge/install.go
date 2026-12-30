@@ -80,6 +80,9 @@ func (b *bundle) verify(root string) error {
 	for _, f := range b.files {
 		want[filepath.Join(root, f.Name)] = f
 	}
+	// Verify every file on every invocation, sharing only scratch space.
+	buffer := make([]byte, 64<<10)
+	h := sha256.New()
 	err := filepath.WalkDir(root, func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -99,8 +102,8 @@ func (b *bundle) verify(root string) error {
 			return err
 		}
 		defer r.Close()
-		h := sha256.New()
-		n, err := io.Copy(h, io.LimitReader(r, int64(spec.UncompressedSize64)+1))
+		h.Reset()
+		n, err := io.CopyBuffer(h, io.LimitReader(r, int64(spec.UncompressedSize64)+1), buffer)
 		if err != nil || uint64(n) != spec.UncompressedSize64 || hex.EncodeToString(h.Sum(nil)) != spec.Comment {
 			return ErrUnavailable
 		}

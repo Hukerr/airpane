@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,8 +261,14 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities) []captureCandidate {
 	if isLowBandwidth {
 		x264CRF = "24"
 	}
-	// Hardened libx264 fallback: dump_extra + high profile + sliced-threads=0 + safe VBV buffer
-	// so software fallback NEVER triggers VBV underflow (QP=51 grey screen) or missing SPS/PPS!
+	// Frame threading queues future frames. An on-demand desktop can go
+	// completely still before that queue fills. Parallelize within one
+	// frame instead, keeping the original CRF, VBV and repeated SPS/PPS.
+	slices := 4
+	if p.Display.Width*p.Display.Height > 1920*1080 && (p.Config.MaxHeight <= 0 || p.Config.MaxHeight > 1080) {
+		slices = 6
+	}
+	slices = min(slices, runtime.GOMAXPROCS(0))
 	x264Args := []string{
 		"-c:v", "libx264",
 		"-preset", "ultrafast",
@@ -276,7 +283,7 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities) []captureCandidate {
 		"-colorspace", "bt709",
 		"-color_primaries", "bt709",
 		"-color_trc", "bt709",
-		"-x264-params", "repeat-headers=1:sliced-threads=0",
+		"-x264-params", fmt.Sprintf("repeat-headers=1:sliced-threads=1:threads=%d", slices),
 		"-bsf:v", "dump_extra",
 	}
 
@@ -569,6 +576,24 @@ func (p *VideoPipeline) buildCandidates(caps Capabilities) []captureCandidate {
 		})
 	}
 
+	// On many-core hosts, a thread per logical CPU costs more than
+	// converting a small BGRA frame. Keep full parallelism for 4K inputs
+	// and never touch GPU-only filter graphs.
+	if p.Display.Width*p.Display.Height <= 1920*1080 && runtime.NumCPU() > 8 {
+		for i, cand := range list {
+			for j, arg := range cand.args {
+				if (arg == "-vf" || arg == "-filter_complex") && j+1 < len(cand.args) &&
+					strings.Contains(cand.args[j+1], "scale=") {
+					option := "-filter_threads"
+					if arg == "-filter_complex" {
+						option = "-filter_complex_threads"
+					}
+					list[i].args = append([]string{option, "8"}, cand.args...)
+					break
+				}
+			}
+		}
+	}
 	return list
 }
 

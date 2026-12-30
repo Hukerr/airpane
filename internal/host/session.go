@@ -191,7 +191,7 @@ func (n *rtpNormalizer) ReplayFrame(pkts []*rtp.Packet, write func(p *rtp.Packet
 	for _, src := range pkts {
 		seq++
 		p = *src
-		// Header extensions may be modified to set playout delay.
+		// The replay callback may modify the header.
 		if len(src.Extensions) != 0 || len(src.CSRC) != 0 {
 			p.Header = src.Header.Clone()
 		}
@@ -228,8 +228,6 @@ type Session struct {
 	audioNorm         *rtpNormalizer
 	videoPacer        *rtpBurstPacer
 	releaseHiResTimer func()
-	playoutDelayExtID uint8
-	playoutDelayExts  []rtp.Extension // pre-built immutable 1-element slice for 0-alloc RTP hot path
 	injector          *winapi.InputInjector
 
 	mu                 sync.Mutex
@@ -621,18 +619,6 @@ func (srv *Server) createSession(remoteAddr string, req protocol.SignalOfferRequ
 	case <-time.After(gatherCap):
 	}
 
-	// Look up negotiated RTP header extension ID for playout-delay (min=0ms, max=0ms)
-	for _, ext := range videoSender.GetParameters().HeaderExtensions {
-		if ext.URI == playoutDelayExtURI && ext.ID > 0 && ext.ID <= 14 {
-			sess.playoutDelayExtID = uint8(ext.ID)
-			var tmpl rtp.Header
-			if tmpl.SetExtension(uint8(ext.ID), zeroPlayoutDelayPayload) == nil {
-				sess.playoutDelayExts = tmpl.Extensions
-			}
-			break
-		}
-	}
-
 	_, mac := discovery.PreferredAddress(network.Nets)
 	localDesc := pc.LocalDescription()
 	resp := protocol.SignalOfferResponse{
@@ -678,19 +664,6 @@ func (s *Session) stopConnectionTimerLocked() {
 }
 
 func (s *Session) writeVideoRTP(pkt *rtp.Packet) {
-	if s.playoutDelayExtID > 0 {
-		pkt.Extension = true
-		if pkt.ExtensionProfile == 0 {
-			pkt.ExtensionProfile = 0xBEDE // RFC 5285 1-byte header extension
-		}
-		// 3 zero bytes = min_playout_delay=0ms, max_playout_delay=0ms -> Chromium 0ms interactive render!
-		// Fast path: FFmpeg raw RTP packets have no prior extensions -> reuse pre-built slice (0 allocs).
-		if len(pkt.Extensions) == 0 && len(s.playoutDelayExts) == 1 {
-			pkt.Extensions = s.playoutDelayExts
-		} else {
-			_ = pkt.SetExtension(s.playoutDelayExtID, zeroPlayoutDelayPayload)
-		}
-	}
 	s.videoPacer.Pace(pkt.Timestamp, len(pkt.Payload)+16)
 	_ = s.videoTrk.WriteRTP(pkt)
 }

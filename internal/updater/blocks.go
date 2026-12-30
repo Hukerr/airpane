@@ -20,7 +20,9 @@ import (
 	"airpane/internal/winapi"
 )
 
-type sourceFunc func(context.Context, string, int) ([]byte, error)
+// A nil destination fetches the independently owned manifest. Blocks have
+// an exact signed length and borrow the assembly buffer until the next read.
+type sourceFunc func(ctx context.Context, name string, block []byte) ([]byte, error)
 type httpFailure int
 
 func (h httpFailure) Error() string { return fmt.Sprintf("HTTP %d", int(h)) }
@@ -37,7 +39,16 @@ func (c channel) source() sourceFunc {
 func (c channel) httpSource(cli *http.Client) sourceFunc {
 	var etag string
 	var manifest []byte // accessed only by the serialized manifest request
-	return func(ctx context.Context, name string, bound int) ([]byte, error) {
+	return func(ctx context.Context, name string, block []byte) ([]byte, error) {
+		bound := maxManifest
+		if block != nil {
+			bound = len(block)
+			if bound == 0 || bound > maxBlock || name == "latest.qsu" {
+				return nil, errIntegrity
+			}
+		} else if name != "latest.qsu" {
+			return nil, errIntegrity
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+name, nil)
 		if err != nil {
 			return nil, err
@@ -65,6 +76,12 @@ func (c channel) httpSource(cli *http.Client) sourceFunc {
 		if res.ContentLength > int64(bound) || res.Header.Get("Content-Range") != "" || enc != "" && !strings.EqualFold(enc, "identity") {
 			return nil, errIntegrity
 		}
+		if block != nil {
+			if res.ContentLength >= 0 && res.ContentLength != int64(bound) {
+				return nil, errIntegrity
+			}
+			return block, readBlock(res.Body, block)
+		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, int64(bound)+1))
 		if err != nil {
 			return nil, err
@@ -84,36 +101,96 @@ func (c channel) httpSource(cli *http.Client) sourceFunc {
 	}
 }
 
-// Same cut points as Auto's frozen gear codec. Index the currently running
-// image once per update. Re-read and authenticate every reused range.
-func localParts(f *os.File) map[string]int64 {
-	found := make(map[string]int64)
-	if f == nil {
-		return found
+// No short blocks, extra bytes or late read errors, including chunked HTTP.
+func readBlock(r io.Reader, dst []byte) error {
+	// io.ReadFull hides an error returned alongside the last requested byte.
+	// Keep it: the reader must actually signal a clean end of the block.
+	var extra [1]byte
+	for stalls := 0; stalls < 100; {
+		p := dst
+		if len(p) == 0 {
+			p = extra[:]
+		}
+		n, err := r.Read(p)
+		if n > len(dst) {
+			return errIntegrity
+		}
+		dst = dst[n:]
+		if err == io.EOF {
+			if len(dst) != 0 {
+				return errIntegrity
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			stalls++
+		} else {
+			stalls = 0
+		}
 	}
+	return io.ErrNoProgress
+}
+
+func cachedBlock(path string, dst []byte) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() != int64(len(dst)) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return readBlock(f, dst) == nil
+}
+
+// Same cut points as Auto's frozen gear codec. Scan each byte at most
+// once, retaining only the final incomplete block across sequential reads.
+// Re-read and authenticate every reused range before writing it.
+func localParts(f io.ReaderAt, buf []byte) map[string]int64 {
+	found := make(map[string]int64)
 	var gear [256]uint32
 	for i := range gear {
 		h := sha256.Sum256([]byte("quietshift/gear/1/" + strconv.Itoa(i)))
 		gear[i] = binary.LittleEndian.Uint32(h[:])
 	}
-	buf := make([]byte, maxBlock)
-	for offset := int64(0); offset < maxImage; {
-		n, err := f.ReadAt(buf, offset)
-		if n == 0 || err != nil && err != io.EOF {
+	var offset int64
+	var roll uint32
+	tail := 0
+	for offset+int64(tail) < maxImage {
+		start := offset + int64(tail)
+		n, err := f.ReadAt(buf[tail:min(maxBlock, maxImage-offset)], start)
+		if err != nil && err != io.EOF {
 			break
 		}
-		if n > minBlock {
-			var roll uint32
-			for i := minBlock - 32; i < n; i++ {
-				roll = roll<<1 + gear[buf[i]]
+		final := err == io.EOF || start+int64(n) == maxImage
+		data := buf[:tail+n]
+		for len(data) > 0 {
+			end := 0
+			for i := max(tail, minBlock-32); i < len(data); i++ {
+				roll = roll<<1 + gear[data[i]]
 				if i+1 >= minBlock && roll&0x3ffff == 0 {
-					n = i + 1
+					end = i + 1
 					break
 				}
 			}
+			if end == 0 {
+				if !final && len(data) < maxBlock {
+					break
+				}
+				end = len(data)
+			}
+			found[sha(data[:end])] = offset
+			offset += int64(end)
+			data, tail, roll = data[end:], 0, 0
 		}
-		found[sha(buf[:n])] = offset
-		offset += int64(n)
+		if n == 0 || err == io.EOF {
+			break
+		}
+		tail = copy(buf, data)
 	}
 	return found
 }
@@ -197,7 +274,8 @@ func assemble(ctx context.Context, src sourceFunc, exe, dir string, img imageSpe
 		return "", err
 	}
 	defer old.Close()
-	found := localParts(old)
+	buf := make([]byte, maxBlock)
+	found := localParts(old, buf)
 	f, err := os.CreateTemp(dir, "candidate-*.tmp")
 	if err != nil {
 		return "", err
@@ -210,7 +288,6 @@ func assemble(ctx context.Context, src sourceFunc, exe, dir string, img imageSpe
 		}
 	}()
 	h := sha256.New()
-	buf := make([]byte, maxBlock)
 	var counts transferCount
 	for _, b := range img.blocks {
 		if err := ctx.Err(); err != nil {
@@ -224,15 +301,13 @@ func assemble(ctx context.Context, src sourceFunc, exe, dir string, img imageSpe
 		}
 		name := b.hash + ".qsb"
 		file := filepath.Join(cache, name)
-		if data == nil {
-			if saved, err := readSmall(file, b.size); err == nil && len(saved) == b.size && sha(saved) == b.hash {
-				data = saved
-			}
+		if data == nil && cachedBlock(file, buf[:b.size]) && sha(buf[:b.size]) == b.hash {
+			data = buf[:b.size]
 		}
 		if data != nil {
 			counts.Reused += int64(len(data))
 		} else {
-			data, err = src(ctx, "blocks/"+name, b.size)
+			data, err = src(ctx, "blocks/"+name, buf[:b.size])
 			if err != nil {
 				return "", err
 			}

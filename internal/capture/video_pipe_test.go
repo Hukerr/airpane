@@ -5,11 +5,16 @@ package capture
 import (
 	"context"
 	"os/exec"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/pion/rtp"
+
+	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
 // This fixture uses only a preconnected local Windows pipe. It never
@@ -109,7 +114,17 @@ func TestLANVideoPipeSynthetic(t *testing.T) {
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	args := []string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60", "-frames:v", "12", "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0"}
+	// Use the actual CPU fallback, including its sliced output and VBV.
+	// Only replace the capture input with generated pictures.
+	selection := NewVideoPipeline(protocol.DisplayInfo{Width: 640, Height: 360, RefreshRate: 60},
+		protocol.StreamConfig{FPS: 60, BitrateKbps: 8000, Profile: "office"}, nil, nil).buildCandidates(Capabilities{HasX264: true})
+	candidate := selection[0].args
+	i := slices.Index(candidate, "-c:v")
+	if i < 0 || candidate[i+1] != "libx264" {
+		t.Fatal("missing software encoder", candidate)
+	}
+	args := []string{"-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60", "-frames:v", "12"}
+	args = append(args, candidate[i:]...)
 	ok, log, legacy := v.runCandidate(ctx, ffmpeg, captureCandidate{label: "synthetic", args: args}, out)
 	if !ok && (strings.Contains(log, "Unknown encoder") || strings.Contains(log, "Unknown input format") || strings.Contains(log, "No such filter")) {
 		t.Skipf("FFmpeg test components missing: %s", log)
@@ -117,4 +132,47 @@ func TestLANVideoPipeSynthetic(t *testing.T) {
 	if !ok || legacy || frames != 12 || packets <= frames {
 		t.Fatalf("started=%t fallback=%t frames=%d packets=%d error=%s", ok, legacy, frames, packets, log)
 	}
+
+	// Closing stdin or supplying more frames would also flush a frame-
+	// threaded encoder, hiding the startup stall on a stationary desktop.
+	t.Run("static-before-EOF", func(t *testing.T) {
+		out, err := openVideoPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer out.reader.Close()
+		defer out.writer.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		defer cancel()
+		args := []string{"-v", "error", "-f", "rawvideo", "-pix_fmt", "nv12",
+			"-video_size", "640x360", "-framerate", "60", "-probesize", "32", "-analyzeduration", "0", "-i", "pipe:0"}
+		args = append(args, candidate[i:]...)
+		cmd := exec.CommandContext(ctx, ffmpeg, append(args, out.args(false)...)...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+		cmd.Stdout = out.writer
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		if err := winapi.StartOrdinary(cmd); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { cancel(); _ = cmd.Wait() }()
+		_ = out.writer.Close()
+		if _, err := input.Write(make([]byte, 640*360*3/2)); err != nil {
+			t.Fatal(err)
+		}
+		complete := false
+		pipe := VideoPipeline{OnPacket: func(pkt *rtp.Packet) {
+			if pkt.Marker {
+				complete = true
+				cancel()
+			}
+		}}
+		pipe.readVideo(ctx, "static", out, false)
+		if !complete {
+			t.Fatal("one raw frame did not yield a complete RTP frame while stdin was still open")
+		}
+	})
 }

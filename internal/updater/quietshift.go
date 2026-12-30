@@ -121,7 +121,7 @@ func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe stri
 	if err := ctx.Err(); err != nil {
 		return "manifest", "", err
 	}
-	raw, err := src(ctx, "latest.qsu", maxManifest)
+	raw, err := src(ctx, "latest.qsu", nil)
 	if err != nil {
 		return "manifest", "", err
 	}

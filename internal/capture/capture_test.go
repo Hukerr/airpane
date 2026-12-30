@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -546,6 +547,42 @@ func TestLANVideoHybridLimits(t *testing.T) {
 	cfg.CaptureMode = "gdigrab"
 	if got := first(); !strings.Contains(got, "gdigrab") || strings.Contains(got, "hwmap") {
 		t.Fatal(got)
+	}
+}
+
+func TestLANVideoSoftwareLatency(t *testing.T) {
+	for _, tc := range []struct{ width, height, limit, threads int }{
+		{1920, 1080, 0, 4}, {3840, 2160, 0, 6}, {3840, 2160, 1080, 4},
+	} {
+		for _, hardware := range []bool{false, true} {
+			d := protocol.DisplayInfo{Width: tc.width, Height: tc.height, RefreshRate: 60, AdapterName: "NVIDIA GeForce"}
+			cfg := protocol.StreamConfig{FPS: 60, BitrateKbps: 8000, MaxHeight: tc.limit, Profile: "remote"}
+			caps := Capabilities{HasDDAGrab: true, HasNVENC: hardware, HasX264: true, HasScaleD3D11: true}
+			soft := 0
+			for _, cand := range NewVideoPipeline(d, cfg, nil, nil).buildCandidates(caps) {
+				args := strings.Join(cand.args, " ")
+				converted := strings.Contains(args, "hwdownload") || strings.Contains(args, "gdigrab")
+				if strings.Contains(args, "-filter_threads 8") || strings.Contains(args, "-filter_complex_threads 8") {
+					if !converted || tc.width > 1920 {
+						t.Fatalf("restricted GPU or large conversion %s", args)
+					}
+				} else if converted && tc.width <= 1920 && runtime.NumCPU() > 8 {
+					t.Fatalf("missing small conversion limit %s", args)
+				}
+				if !strings.Contains(args, "libx264") {
+					continue
+				}
+				soft++
+				for _, flag := range []string{"-tune zerolatency", "-bf 0", "-crf 24 -maxrate 8000k -bufsize 3000k", fmt.Sprintf("repeat-headers=1:sliced-threads=1:threads=%d", min(tc.threads, runtime.GOMAXPROCS(0))), "-bsf:v dump_extra"} {
+					if !strings.Contains(args, flag) {
+						t.Fatalf("missing %q in %s", flag, args)
+					}
+				}
+			}
+			if soft != 2 {
+				t.Fatalf("need DXGI and GDI, got %d", soft)
+			}
+		}
 	}
 }
 

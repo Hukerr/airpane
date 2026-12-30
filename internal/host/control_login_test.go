@@ -66,6 +66,25 @@ func TestControlLoginCached(t *testing.T) {
 	}
 }
 
+func TestControlLoginShortcutStatusCache(t *testing.T) {
+	stale := winapi.AppInstallStatus{CurrentExePath: "cached-only"}
+	s := &Server{cachedInstall: stale, cachedInstallAt: time.Now()}
+	if n := testing.AllocsPerRun(1000, func() {
+		if s.installStatus(false) != stale {
+			t.Fatal("heartbeat discarded a fresh display-only snapshot")
+		}
+	}); n != 0 {
+		t.Fatalf("unexpected shortcut allocations: %v", n)
+	}
+	if s.installStatus(true) == stale {
+		t.Fatal("explicit refresh must bypass the cache")
+	}
+	s.cachedInstall, s.cachedInstallAt = stale, time.Now().Add(-16*time.Second)
+	if s.installStatus(false) == stale {
+		t.Fatal("did not expire shortcut snapshot")
+	}
+}
+
 func TestControlLoginChoice(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "host.json")
 	store := LoadConfigStore(path)

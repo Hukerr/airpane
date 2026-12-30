@@ -19,12 +19,17 @@ func (m *Manager) AcceptanceFeed(ctx context.Context, root string, log func(stri
 		return
 	}
 	exe, _ := os.Executable()
-	src := func(ctx context.Context, name string, bound int) ([]byte, error) {
-		b, err := readSmall(filepath.Join(root, "feed", name), bound)
-		if name == "latest.qsu" {
-			log("request", time.Now().UnixMilli())
+	src := func(ctx context.Context, name string, block []byte) ([]byte, error) {
+		path := filepath.Join(root, "feed", name)
+		if block != nil {
+			if !cachedBlock(path, block) {
+				return nil, errIntegrity
+			}
+			return block, nil
 		}
-		if name == "latest.qsu" && err != nil {
+		b, err := readSmall(path, maxManifest)
+		log("request", time.Now().UnixMilli())
+		if err != nil {
 			log("offline", true)
 		}
 		return b, err

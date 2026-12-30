@@ -286,7 +286,7 @@ func testNotModified(t *testing.T, c channel, raw []byte) {
 		return &http.Response{Header: h, StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}, nil
 	})})
 	for range 2 {
-		got, err := feed(t.Context(), "latest.qsu", maxManifest)
+		got, err := feed(t.Context(), "latest.qsu", nil)
 		if err != nil || !bytes.Equal(raw, got) {
 			t.Fatal(err)
 		}

@@ -89,9 +89,13 @@ func TestRTPMediaRetransmission(t *testing.T) {
 	}
 	defer chain.Close()
 	info := &interceptor.StreamInfo{SSRC: 21, PayloadType: 96, MimeType: "video/H264", ClockRate: 90000, RTCPFeedback: []interceptor.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}}}
+	info.RTPHeaderExtensions = []interceptor.RTPHeaderExtension{{URI: playoutDelayExtURI, ID: 9}}
 	sent := make(chan byte, 2)
 	writer := chain.BindLocalStream(info, interceptor.RTPWriterFunc(func(h *rtp.Header, data []byte, _ interceptor.Attributes) (int, error) {
 		if h.SequenceNumber == 42 && len(data) > 0 {
+			if !h.Extension || h.ExtensionProfile != rtp.ExtensionProfileOneByte || !bytes.Equal(h.GetExtension(9), []byte{0, 0, 0}) {
+				t.Error("missing negotiated playout delay for original packet or retransmission")
+			}
 			sent <- data[0]
 		}
 		return len(data), nil
@@ -101,6 +105,9 @@ func TestRTPMediaRetransmission(t *testing.T) {
 	payload := []byte{17, 18, 19}
 	if _, err := writer.Write(h, payload, nil); err != nil {
 		t.Fatal(err)
+	}
+	if h.Extension || h.Extensions != nil || h.ExtensionProfile != 0 {
+		t.Fatal("playout delay leaked into caller")
 	}
 	payload[0] = 0
 	request, err := (&rtcp.TransportLayerNack{MediaSSRC: info.SSRC, Nacks: []rtcp.NackPair{{PacketID: 42}}}).Marshal()
@@ -121,6 +128,33 @@ func TestRTPMediaRetransmission(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Fatal("no retransmission after NACK")
+		}
+	}
+}
+
+func TestRTPMediaPlayoutScope(t *testing.T) {
+	for _, tc := range []struct {
+		mime string
+		id   int
+		want bool
+	}{
+		{"video/H265", 14, true}, {"video/H264", 0, false}, {"video/H264", 15, false}, {"audio/opus", 3, false},
+	} {
+		stream := &interceptor.StreamInfo{MimeType: tc.mime, RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{URI: playoutDelayExtURI, ID: tc.id}}}
+		h := rtp.Header{Version: 2}
+		if err := h.SetExtension(2, []byte{13}); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		writer := (&playoutDelay{}).BindLocalStream(stream, interceptor.RTPWriterFunc(func(hh *rtp.Header, p []byte, _ interceptor.Attributes) (int, error) {
+			calls++
+			if !bytes.Equal(hh.GetExtension(2), []byte{13}) || bytes.Equal(hh.GetExtension(uint8(tc.id)), []byte{0, 0, 0}) != tc.want {
+				t.Errorf("wrong extensions for %+v: %v", tc, hh.Extensions)
+			}
+			return len(p), nil
+		}))
+		if _, err := writer.Write(&h, nil, nil); err != nil || calls != 1 || len(h.Extensions) != 1 {
+			t.Fatal("changed input extensions", tc, err)
 		}
 	}
 }
