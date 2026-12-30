@@ -1,0 +1,84 @@
+// Compiled only in a temporary source tree. The production HTTPS transport
+// is replaced here with a file reader. The signing, staging and exchange code
+// is shared with the installed client.
+package updater
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"time"
+
+	"airpane/internal/qsbridge"
+)
+
+func (m *Manager) AcceptanceFeed(ctx context.Context, root string, log func(string, any)) {
+	c, err := trustedChannel()
+	if err != nil || !autoEnabled() {
+		log("fatal", "trust")
+		return
+	}
+	exe, _ := os.Executable()
+	src := func(ctx context.Context, name string, bound int) ([]byte, error) {
+		b, err := readSmall(filepath.Join(root, "feed", name), bound)
+		if name == "latest.qsu" {
+			log("request", time.Now().UnixMilli())
+		}
+		if name == "latest.qsu" && err != nil {
+			log("offline", true)
+		}
+		return b, err
+	}
+	// Only the OS link signal and feed transport are replaced. The installed
+	// scheduler reads its interval from native --sdk-plan, as in production.
+	links := &linkQueue{changes: make(chan bool, 2), ready: make(chan struct{})}
+	links.set(true)
+	go func() {
+		var active string
+		_ = qsbridge.WatchSDK(ctx, links.changes, func(ctx context.Context) error {
+			start := time.Now().UnixMilli()
+			log("sdk-start", start)
+			s, err := m.refreshSDK(ctx)
+			if err == nil {
+				active = s.Active
+			}
+			log("sdk", map[string]any{"active": active, "failed": err != nil, "start": start, "end": time.Now().UnixMilli()})
+			return err
+		})
+		if ctx.Err() == nil {
+			log("fatal", "SDK clock stopped")
+		}
+	}()
+	go m.run(ctx, c, src, exe)
+	tick := time.NewTicker(80 * time.Millisecond)
+	defer tick.Stop()
+	var prev string
+	var revision uint64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		signal := filepath.Join(root, "connectivity")
+		if data, err := os.ReadFile(signal); err == nil && len(data) > 0 {
+			os.Remove(signal)
+			for _, event := range data {
+				links.set(event == '1')
+			}
+			log("link", string(data))
+		}
+		if state := m.Checks(); state.Revision > revision {
+			revision = state.Revision
+			log("schedule", state)
+		}
+		p, _ := m.Status()
+		if p.Stage+p.Error != prev {
+			log("progress", p)
+			prev = p.Stage + p.Error
+		}
+		if err := os.Remove(filepath.Join(root, "check")); err == nil {
+			_ = m.Request()
+		}
+	}
+}

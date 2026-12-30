@@ -5,6 +5,7 @@ package updater
 import (
 	"context"
 	"crypto/sha256"
+	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -28,6 +29,14 @@ func (c channel) source() sourceFunc {
 	tr := winapi.NewInternetTransport()
 	tr.DisableCompression = true
 	cli := &http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return c.httpSource(cli)
+}
+
+// A conditional response saves bandwidth. Never treat a 304 as a trust
+// decision: the cached bytes still go through both verifiers and staging.
+func (c channel) httpSource(cli *http.Client) sourceFunc {
+	var etag string
+	var manifest []byte // accessed only by the serialized manifest request
 	return func(ctx context.Context, name string, bound int) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+name, nil)
 		if err != nil {
@@ -37,12 +46,18 @@ func (c channel) source() sourceFunc {
 		req.Header.Set("User-Agent", "AirPane-QuietShift/1")
 		if name == "latest.qsu" {
 			req.Header.Set("Cache-Control", "no-cache")
+			if etag != "" {
+				req.Header.Set("If-None-Match", etag)
+			}
 		}
 		res, err := cli.Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer res.Body.Close()
+		if name == "latest.qsu" && res.StatusCode == http.StatusNotModified && etag != "" && len(manifest) > 0 && len(manifest) <= bound {
+			return manifest, nil
+		}
 		if res.StatusCode != http.StatusOK {
 			return nil, httpFailure(res.StatusCode)
 		}
@@ -56,6 +71,14 @@ func (c channel) source() sourceFunc {
 		}
 		if len(data) > bound || res.ContentLength >= 0 && res.ContentLength != int64(len(data)) {
 			return nil, errIntegrity
+		}
+		if name == "latest.qsu" {
+			etag, manifest = "", nil
+			if tag := res.Header.Get("ETag"); tag != "" && len(tag) <= 1024 {
+				if _, err := c.decode(data); err == nil {
+					etag, manifest = tag, data
+				}
+			}
 		}
 		return data, nil
 	}
@@ -274,6 +297,21 @@ func validateImage(path string, img imageSpec) error {
 	}
 	if sum != img.hash {
 		return errIntegrity
+	}
+	// Keep the original MZ/size/digest check and validate the actual
+	// executable architecture, not just the signed manifest's OS fields.
+	digest, err := hex.DecodeString(sum)
+	if err != nil || verifyPEAndHash(path, img.hash, digest) != nil {
+		return errIntegrity
+	}
+	exe, err := pe.Open(path)
+	if err != nil {
+		return errIdentity
+	}
+	defer exe.Close()
+	if _, ok := exe.OptionalHeader.(*pe.OptionalHeader64); !ok || exe.Machine != pe.IMAGE_FILE_MACHINE_AMD64 ||
+		exe.Characteristics&pe.IMAGE_FILE_DLL != 0 || exe.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 {
+		return errIdentity
 	}
 	product, v := winapi.AppVersion(path)
 	if product != "AirPane" || v != versionName(img.serial) {

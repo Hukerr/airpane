@@ -9,9 +9,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"time"
 
 	"airpane/internal/protocol"
+	"airpane/internal/qsbridge"
 	"airpane/internal/winapi"
 )
 
@@ -22,8 +22,6 @@ var releaseBuild string
 func autoEnabled() bool {
 	return releaseBuild == protocol.Version && releaseNumber(protocol.Version) > 0
 }
-
-const interval = 15 * time.Minute
 
 type Upgrade struct {
 	exe, dir, candidate string
@@ -37,7 +35,7 @@ func (m *Manager) Request() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.ready != nil || m.progress.Stage == "checking" || m.progress.Stage == "downloading" || m.progress.Stage == "verifying" {
+	if m.ready != nil || m.checks.Checking || m.progress.Stage == "checking" || m.progress.Stage == "downloading" || m.progress.Stage == "verifying" {
 		return nil
 	}
 	select {
@@ -47,6 +45,7 @@ func (m *Manager) Request() error {
 	m.progress = ProgressState{Stage: "checking", Message: "正在核对签名清单"}
 	return nil
 }
+func (m *Manager) Staged() <-chan struct{} { return m.staged }
 func (m *Manager) Ready() *Upgrade {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -64,13 +63,15 @@ func classifyFailure(err error) (string, int, string) {
 	var nw net.Error
 	switch {
 	case errors.As(err, &status):
-		return "HTTP", int(status), fmt.Sprintf("更新源暂不可用（HTTP %d），稍后自动重试", int(status))
+		return "HTTP", int(status), fmt.Sprintf("更新源暂不可用（HTTP %d）", int(status))
+	case errors.Is(err, qsbridge.ErrConflict):
+		return "SDK_CONFLICT", 0, "应用清单的两次核对结果不一致，已保留当前版本"
 	case errors.Is(err, errSignature):
 		return "SIGNATURE", 0, "更新签名无效，已保留当前版本"
 	case errors.Is(err, errIdentity):
 		return "IDENTITY", 0, "应用、版本或平台不匹配，已保留当前版本"
 	case errors.Is(err, errIntegrity):
-		return "INTEGRITY", 0, "更新文件校验失败，将重新检查"
+		return "INTEGRITY", 0, "更新文件校验失败，已保留当前版本"
 	case errors.Is(err, errRejected):
 		return "REJECTED", 0, "此版本未通过试运行，已隔离，等待更高版本"
 	case errors.Is(err, errHealth):
@@ -80,7 +81,7 @@ func classifyFailure(err error) (string, int, string) {
 	case errors.Is(err, os.ErrPermission):
 		return "ACCESS", 0, "没有更新权限，请从可写目录正常启动 AirPane"
 	case errors.As(err, &nw) || errors.Is(err, context.DeadlineExceeded):
-		return "NETWORK", 0, "暂时无法访问更新源，稍后自动重试"
+		return "NETWORK", 0, "暂时无法访问更新源"
 	default:
 		return "DISK", 0, "无法准备更新，请检查磁盘空间和目录权限"
 	}
@@ -100,39 +101,26 @@ func (m *Manager) Run(ctx context.Context) {
 		m.problem("configuration", err, "")
 		return
 	}
+	go m.watchSDK(ctx)
 	m.run(ctx, c, c.source(), exe)
 }
 
 func (m *Manager) run(ctx context.Context, c channel, src sourceFunc, exe string) {
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	backoff := time.Minute
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-m.wake:
-		case <-timer.C:
-		}
-		m.setProgress(ProgressState{Stage: "checking", Message: "正在核对签名清单"})
+	m.schedule(ctx, nativeClock(), func() bool {
 		stage, target, err := m.stage(ctx, c, src, exe)
-		if ctx.Err() != nil {
-			return
-		}
-		delay := interval
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			m.problem(stage, err, target)
-			if !errors.Is(err, errRejected) {
-				delay = backoff
-				backoff = min(interval, backoff*2)
-			}
-		} else {
-			backoff = time.Minute
 		}
-		timer.Reset(delay)
-	}
+		return err == nil
+	})
 }
+
 func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe string) (string, string, error) {
+	m.stageMu.Lock()
+	defer m.stageMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "manifest", "", err
+	}
 	raw, err := src(ctx, "latest.qsu", maxManifest)
 	if err != nil {
 		return "manifest", "", err
@@ -140,6 +128,9 @@ func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe stri
 	img, err := c.decode(raw)
 	if err != nil {
 		return "manifest", "", err
+	}
+	if err := m.inspect(ctx, raw, img); err != nil {
+		return "offer", "", err
 	}
 	current := releaseNumber(protocol.Version)
 	target := versionName(img.serial)
@@ -188,6 +179,10 @@ func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe stri
 	m.mu.Lock()
 	m.ready = u
 	m.progress = waiting(img)
+	select {
+	case m.staged <- struct{}{}:
+	default:
+	}
 	m.mu.Unlock()
 	if deferReady != nil {
 		os.Remove(deferReady.candidate)

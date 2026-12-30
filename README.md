@@ -24,9 +24,17 @@ PIN 显示 30 秒后自动隐藏，修改前仍可重复使用。请只告诉信
 
 ## 升级与旧版清理
 
-在「软件设置 → 关于」点击「检查更新」，选择更新。AirPane 会自行替换程序、重启并打开主窗口。远程连接和文件传输会中断，请先保存工作。登录 Windows 时仍按原来的托盘设置启动。
+从 **v1.5.0** 起，AirPane 使用 [QuietShift Auto v1.0.0-rc.6](docs/quietshift.md)。从 v1.4.3 或更早版本升级时，请先结束远控和文件传输，再点「软件设置 → 关于 → 检查更新」，或从 [GitHub 正式发布页](https://github.com/Hukerr/airpane/releases/latest) 下载安装。第一次升级仍由旧版处理，会重启 AirPane。
 
-- 手动打开新版或应用内更新重启时，AirPane 会核对程序标识和版本。检查范围限于当前程序目录、桌面、下载目录、当前用户的 AirPane 和 SaveMM 常用安装目录，以及从旧进程、自启项和 AirPane 图标定位的程序。不会递归搜索子目录。
+在「软件设置 → 关于 → 自动检查更新」中，可选择 **1、5、15、30 分钟**或 **1、6、24 小时**，也可关闭自动检测。新用户默认为 15 分钟，已有选择会保留。保存后立即重排，无需重启。关闭后仍可手动检查，已开始的下载和排队中的升级会继续。
+
+更新通过签名和文件校验后，会等远控、传输和编辑结束再切换。新版本恢复原页面和已保存设备选择。启动检查失败会自动恢复旧版并隔离问题版本。托盘启动的实例继续留在托盘。
+
+QuietShift SDK 独立检查兼容的正式版。启动时联网就检查一次，之后默认每小时检查，离线时暂停，重新联网后补查一次。开发者在[项目配置](docs/quietshift.md#开发者维护指南)中调整 SDK 周期。用户无需安装 Node.js 或登录 GitHub。
+
+**手动打开其他版本时的清理规则**
+
+- 手动打开新版或从旧版更新器重启时，AirPane 会核对程序标识和版本。检查范围限于当前程序目录、桌面、下载目录、当前用户的 AirPane 和 SaveMM 常用安装目录，以及从旧进程、自启项和 AirPane 图标定位的程序。不会递归搜索子目录。
 - 如果检测到旧版后台进程或自启项，点「是」会退出旧版并迁移自启，可能触发 Windows 管理员确认。远控和传输会中断，无法正常退出的旧进程会被强制关闭。点「否」保留旧进程和自启项，手动打开的新版会退出，已完成的应用内更新会保留。
 - 新版启动后，会将确认闲置的旧版 AirPane 和早期 SaveMM 程序移入回收站，并更新原有 AirPane 图标。保留设置、配对记录和接收的文件。同版和更高版本、无法确认身份或仍被占用的文件会跳过。
 - 若界面显示「发现受限」，可在「本机与授权」查看端口提示。旧版退出后，AirPane 每 2 秒重试被占用的 TCP 监听和 UDP 发现端口，无需重启。
@@ -63,7 +71,7 @@ PIN 显示 30 秒后自动隐藏，修改前仍可重复使用。请只告诉信
 - 若 Windows 识别出的网络身份、名称、网卡、类别或子网发生变化，原授权不适用于新网络。AirPane 会停止向新网络响应发现，并断开失去授权的会话。即使新旧 Wi-Fi 使用相同的地址段，也要确认新的网络。
 - 点过「暂不允许」或取消授权后，仍可主动连接其他电脑。在「这台电脑」旁点击「允许连接」，或打开「软件设置 → 常规 → 检查网络」可重试。已就绪仍无法发现时，检查访客 Wi-Fi、无线客户端隔离、管理员策略和端口占用。当前地址和端口见「软件设置 → 关于」。
 - 旧的虚拟组网连接码、个人中继和公网地址无法用于连接。升级后若设备只保存了旧路径，请在同一局域网重新发现或使用新配对码添加。无需设置路由器端口映射。
-- 桌面与文件连接无需互联网。手动检查更新、打开发版页或下载安装桌面组件时会访问 GitHub 或 Gyan。需要全程离线时可预先准备好程序和 FFmpeg。
+- 远控和文件传输可离线使用。联网时，正式版会自动访问 GitHub 上的 AirPane 签名清单和 QuietShift SDK 通道。断网不影响已安装版本的使用。下载 FFmpeg 会访问 Gyan。
 
 **旧版本兼容性**　v1.1.0、v1.2.0 和 v1.2.1-beta 曾将用户确认的公用网络切换为专用。修复版保留当前类别，不会自动改回公用。如果其他局域网服务从那时起无法访问，请在 Windows 设置中核对当前网络类别，再由管理员检查该服务的防火墙入站规则是否适用于此类别、网卡、子网和端口。无需关闭防火墙。
 
@@ -127,16 +135,16 @@ AirPane 的桌面采集在用户登录后运行。Windows 锁屏时，远控窗�
 
 ## 本地构建与验证
 
-使用 Windows x64、Go 1.26.11 和 PowerShell。运行前端测试需要安装 Node.js，构建程序无需 C 编译器或前端打包工具。
+使用 Windows x64、Go 1.26.11 和 PowerShell。运行前端测试需要 Node.js。构建脚本会核对并打包 Node.js 24.22.3 x64 和许可，本机没有匹配文件时会从 nodejs.org 下载并核对 SHA-256。无需 C 编译器或前端打包工具。
 
 ```powershell
-node --test tests/connections.test.cjs
+node --test tests/connections.test.cjs tests/quietshift/publish.test.cjs
 go vet -unsafeptr=false ./...
-go test ./...
 .\build.ps1
+go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub
 ```
 
-部分集成测试依赖 Windows 桌面、音频设备或本机编码器，可能短暂显示隐私屏。自动构建运行的测试子集见 [Windows 工作流](.github/workflows/ci.yml)。
+完整的 `go test ./...` 还包含会监听端口、调用桌面设备或短暂显示隐私屏的集成测试。日常检查可使用上面的离线测试。另见 [真实升级及回退验收](docs/quietshift.md#真实升级验收) 和 [Windows 发布工作流](.github/workflows/ci.yml)。
 
 构建结果为 `dist\AirPane.exe` 和带版本号的同一程序。支持 `--tray`、`--headless`、`--session` 和 `--files` 等启动参数。
 
@@ -147,4 +155,4 @@ go test ./...
 - `internal/hub`、`internal/client` 与 `internal/filesui` 分别对应工作台、远控和文件窗口。
 - `internal/ui` 提供共享主题及前端地址校验。
 
-AirPane 采用 [MIT License](LICENSE)。界面主题中的部分配色与材质来自 WinDeck，版权与 MIT 许可声明保留在 [theme.css](internal/ui/theme.css)。
+AirPane 采用 [MIT License](LICENSE)。界面主题中的部分配色与材质来自 WinDeck，版权与 MIT 许可声明保留在 [theme.css](internal/ui/theme.css)。 随程序交付的 [QuietShift](tools/quietshift-auto/LICENSE) 和 [Node.js](tools/quietshift-auto/runtime-node.LICENSE) 许可与运行时一同安装。

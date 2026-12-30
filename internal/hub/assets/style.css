@@ -219,6 +219,11 @@ input:disabled + .slider { opacity: .45; }
 .accent-dot { width: 20px; height: 20px; background: var(--c); border-radius: 50%; }
 .accent-dot.active { box-shadow: 0 0 0 2px var(--bg-solid), 0 0 0 4px var(--c); }
 .alert-bar { padding: 14px; border-radius: 14px; margin-bottom: 16px; background: var(--bg-panel); color: var(--status-warn); }
+#checkInterval { flex: none; min-width: 148px; max-width: 48%; padding: 7px 9px; border: 1px solid var(--line-border-strong); border-radius: 9px; color: var(--text-ink); background: var(--bg-solid); font: inherit; cursor: pointer; }
+#checkInterval:focus-visible { outline: 2px solid var(--accent-main); outline-offset: 2px; }
+#checkInterval:disabled { opacity: .65; cursor: wait; }
+#checkIntervalHint { font-variant-numeric: tabular-nums; }
+#checkIntervalHint.warn { color: var(--status-warn); }
 .upd-extra { padding: 16px; }
 .upd-notes { white-space: pre-line; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; user-select: text; }
 .upd-prog-bar { background: var(--bg-track); border-radius: 6px; margin: 10px 0; }

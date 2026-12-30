@@ -162,6 +162,11 @@ type requestLANKey struct{}
 
 func (s *Server) withNetworkPolicy(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.updateGate.TryRLock() {
+			http.Error(w, "AirPane 正在更新，请稍后重试", http.StatusServiceUnavailable)
+			return
+		}
+		defer s.updateGate.RUnlock()
 		remote := net.ParseIP(remoteIPKey(r.RemoteAddr))
 		var local net.IP
 		if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {

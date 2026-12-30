@@ -63,12 +63,170 @@ function hub() {
   return { ...fixture, calls, dev };
 }
 
-test('updating requires confirmation before any download or restart', async () => {
+test('QuietShift uses all official presets and displays a custom interval without rewriting it', async () => {
+  const { context, element, calls } = hub();
+  const select = element('checkInterval');
+  const initial = { revision:1, choice:'default', default:'15m', enabled:true, online:true,
+    next_check_at:Date.now()+900000 };
+  context.renderCheckInterval(initial);
+  assert.equal(select.value,'default');
+  assert.equal(element('checkDefault').textContent,'默认（15 分钟）');
+  assert.match(element('checkIntervalHint').textContent,/预计下次检查/);
+  context.renderCheckInterval({...initial,revision:2,choice:'7200s'});
+  assert.equal(select.value,'7200s');
+  assert.equal(element('checkSaved').textContent,'2 小时（已保存）');
+  assert.equal(element('checkSaved').hidden,false);
+  assert.equal(calls.length,0);
+  const html = fs.readFileSync(path.join(__dirname,'../internal/hub/assets/index.html'),'utf8');
+  const options = html.split('<select id="checkInterval"')[1].split('</select>')[0];
+  const choices = [...options.matchAll(/value="([^"]+)"/g)].map(m => m[1]);
+  const policy = require('../tools/quietshift-auto/bootstrap/policy.cjs');
+  assert.deepEqual(choices,['default',...policy.PRESETS]);
+  assert.equal(policy.duration(require('../quietshift.auto.json').checkInterval),900000);
+  let revision=2;
+  context.apiPost = async (path, req) => {
+    assert.equal(path,'/api/hub/update/interval');
+    assert.equal(req.choice,choices[revision-2]);
+    return {ok:true,checks:{...initial,choice:req.choice,enabled:req.choice!=='off',revision:++revision}};
+  };
+  for(const choice of choices) {
+    select.value=choice;
+    await select.change();
+    assert.equal(select.value,choice);
+    assert.equal(element('checkSaved').hidden,true);
+  }
+  context.renderCheckInterval(initial);
+  assert.equal(select.value,'off');
+  assert.match(element('checkIntervalHint').textContent,/手动检查/);
+  assert.match(element('checkIntervalHint').textContent,/已开始的更新/);
+  assert.doesNotMatch(html, /sdkState|sdkInterval|SDK 检查/i);
+  assert.doesNotMatch(element('checkIntervalHint').textContent, /QuietShift|SDK/);
+});
+
+test('QuietShift blocks handoff while saving, retains the acknowledged setting on error and permits manual checks', async () => {
+  const {context, element, model} = hub();
+  const select=element('checkInterval');
+  const gate=vm.runInContext('shift',context);
+  gate.lastInput=0;
+  gate.waiting=true;
+  model.hostSnap={sessions:[]};
+  const saved={revision:4,choice:'off',default:'15m',enabled:false};
+  context.renderCheckInterval(saved);
+  let answer;
+  context.apiPost=()=>new Promise(resolve=>{answer=resolve});
+  select.value='1m';
+  const writing=select.change();
+  assert.equal(select.value,'off');
+  assert.equal(select.disabled,true);
+  assert.equal(context.dashboardSnapshot(),null);
+  context.renderCheckInterval({...saved,revision:5});
+  answer({ok:false,error:'只读'});
+  await writing;
+  assert.equal(select.disabled,false);
+  assert.equal(select.value,'off');
+  assert.equal(element('toast').textContent,'只读');
+  let calls=0;
+  context.apiPost=async path=>{
+    assert.equal(path,'/api/hub/update/check');
+    calls++;
+    return {ok:true,progress:{stage:'checking'}};
+  };
+  await element('btnCheckUpdate').click();
+  assert.equal(calls,1);
+  assert.equal(select.value,'off');
+  context.renderCheckInterval({...saved,revision:6,invalid:true});
+  assert.equal(select.value,'');
+  assert.match(element('checkIntervalHint').textContent,/暂停/);
+  context.renderCheckInterval({...saved,revision:7,enabled:true,choice:'5m',online:false});
+  assert.equal(select.value,'5m');
+  assert.match(element('checkIntervalHint').textContent,/离线/);
+});
+
+test('QuietShift never takes an editor, credentials or active work through handoff', async () => {
+  const { context, element, model, dev, calls } = hub();
+  context.document.body = {};
+  model.savedDevices = [dev];
+  model.hostSnap = { pin: '144923', sessions: [] };
+  element('tpPinInput').value = model.hostSnap.pin;
+  element('viewDevice').scrollTop = 78;
+  const gate = vm.runInContext('shift', context);
+  gate.waiting = true;
+  assert.equal(context.dashboardSnapshot(), null);
+  gate.lastInput -= 35000;
+  for (const [obj, prop, value] of [
+    [gate, 'composing', true], [gate, 'requests', 1], [model, 'editBusy', true],
+    [model, 'cmOpen', true], [model, 'outgoing', [{}]], [model.hostSnap, 'sessions', [{}]],
+    [model, 'loginPending', true], [element('nameDialog'), 'open', true],
+    [element('networkDialog'), 'open', true], [element('deviceSearch'), 'value', 'desk'],
+    [element('inlinePinInput'), 'value', '12'], [element('tpPinInput'), 'value', 'new'],
+  ]) {
+    const prev = obj[prop];
+    obj[prop] = value;
+    assert.equal(context.dashboardSnapshot(), null, prop);
+    obj[prop] = prev;
+  }
+  context.document.querySelector = () => element('editModal');
+  assert.equal(context.dashboardSnapshot(), null);
+  context.document.querySelector = () => null;
+  await context.handoffWhenIdle();
+  assert.equal(context.document.body.inert, true);
+  assert.deepEqual(structuredClone(calls.at(-1)), { route: '/api/hub/update/idle',
+    request: { tray: false, view: 'device', tab: 'general', selected: dev.id, scroll: 78 } });
+  await context.handoffWhenIdle();
+  assert.equal(calls.length, 1);
+});
+
+test('a PIN draft survives background refresh and unrelated settings until saved or cancelled', async () => {
+  const { context, element, model, calls } = hub();
+  const field = element('tpPinInput');
+  model.hostSnap = { pin: '345678', sessions: [] };
+  context.renderHostViews();
+  field.value = 'editing';
+  field.input();
+  const gate = vm.runInContext('shift', context);
+  gate.waiting = true;
+  gate.lastInput = 0;
+  context.renderHostViews();
+  await context.saveHostConfig();
+  assert.equal(calls.at(-1).request.pin, '');
+  assert.equal(field.value, 'editing');
+  assert.equal(context.dashboardSnapshot(), null);
+  field.keydown({key:'Escape', isComposing:false});
+  assert.equal(field.value, model.hostSnap.pin);
+  assert.ok(context.dashboardSnapshot());
+});
+
+test('dashboard restores once, pulses through probation, unlocks on commit or a refused switch', async () => {
+  const { context, element, model, dev } = hub();
+  context.document.body = {};
+  context.refreshDevices = () => {};
+  model.hostSnap = {};
+  model.savedDevices = [dev];
+  let testing = true;
+  context.apiPost = async () => ({ok:true, testing});
+  await context.restoreDashboard({ trial: true, restore: { view:'settings', tab:'security', selected:dev.id, scroll:32 } });
+  assert.equal(model.settingsTab, 'security');
+  assert.equal(model.selectedId, dev.id);
+  assert.equal(element('viewSettings').scrollTop, 32);
+  assert.equal(context.document.body.inert, true);
+  await context.restoreDashboard({trial:true});
+  testing = false;
+  await context.restoreDashboard({trial:false});
+  assert.equal(context.document.body.inert, false);
+  context.apiPost = async () => ({ok:false});
+  const gate = vm.runInContext('shift', context);
+  gate.waiting = true;
+  gate.lastInput -= 32000;
+  await context.handoffWhenIdle();
+  assert.equal(gate.frozen, false);
+});
+
+test('manual retry asks for confirmation without forcing a switch', async () => {
   const { context, calls, element } = hub();
   let prompt = '';
   context.window.confirm = message => { prompt = message; return false; };
   await element('btnApplyUpdate').click();
-  assert.match(prompt, /旧版程序/);
+  assert.match(prompt, /签名更新/);
   assert.match(prompt, /文件传输/);
   assert.equal(calls.length, 0);
   context.window.confirm = () => true;

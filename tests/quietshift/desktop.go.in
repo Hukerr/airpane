@@ -1,0 +1,211 @@
+// Copied ONLY to the isolated acceptance build. Exercise the real scheduler,
+// admission barriers, embedded dashboard and Windows EXE handoff without any
+// LAN listeners, user configuration, tray actions, or screen capture.
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+	"unsafe"
+
+	"airpane/internal/host"
+	"airpane/internal/protocol"
+	"airpane/internal/updater"
+	"airpane/internal/winapi"
+	"github.com/jchv/go-webview2/pkg/edge"
+	"golang.org/x/sys/windows"
+)
+
+func Acceptance() {
+	root := os.Getenv("AIRPANE_ACCEPTANCE")
+	exe, _ := os.Executable()
+	if root == "" || filepath.Join(root, "client", "AirPane.exe") != exe || os.Getenv("LOCALAPPDATA") != filepath.Join(root, "local") {
+		os.Exit(73)
+	}
+	log := func(kind string, value any) {
+		record, _ := json.Marshal(map[string]any{"event": kind, "version": protocol.Version, "pid": os.Getpid(), "value": value})
+		f, err := os.OpenFile(filepath.Join(root, "events.ndjson"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			panic(err)
+		}
+		_, _ = f.Write(append(record, '\n'))
+		f.Close()
+	}
+	defer func() {
+		if problem := recover(); problem != nil {
+			log("fatal", fmt.Sprint(problem))
+			os.Exit(75)
+		}
+	}()
+	time.AfterFunc(200*time.Second, func() { log("fatal", "overall timeout"); os.Exit(74) })
+	t, err := updater.Incoming()
+	if err != nil {
+		panic(err)
+	}
+	log("start", t)
+	if t != nil && protocol.Version == "4.7.3" && !t.Rollback {
+		os.Exit(27)
+	}
+	life := &Lifecycle{Incoming: t}
+	manager := updater.NewManager()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	d := &daemonController{hubPID: os.Getpid(), srv: &host.Server{}, upd: manager, quitCh: make(chan struct{}), filesProcs: make(map[string]*filesWindowEntry)}
+	d.updateGate.life = life
+	d.hubToken = "fixture"
+	mux := http.NewServeMux()
+	d.registerAPI(mux)
+	api := d.wrapIPC(mux)
+	trial := t != nil && !t.Rollback
+	if trial {
+		if !d.srv.BeginUpdate() {
+			panic("startup gate")
+		}
+		d.updateGate.testing.Store(true)
+		go func() {
+			if e := d.confirmTrial(t, func() bool { return true }); e != nil {
+				log("fatal", e.Error())
+				os.Exit(88)
+			}
+			d.srv.EndUpdate()
+			d.updateGate.testing.Store(false)
+			log("committed", t.Dashboard)
+		}()
+	} else if t == nil {
+		if updater.RecoverInterrupted(false, func() {}) {
+			return
+		}
+		go manager.AcceptanceFeed(ctx, root, log)
+	}
+
+	u := windows.NewLazySystemDLL("user32.dll")
+	class, _ := windows.UTF16PtrFromString("STATIC")
+	hwnd, _, e := u.NewProc("CreateWindowExW").Call(0, uintptr(unsafe.Pointer(class)), 0, 0x00cf0000, 0, 0, 990, 570, 0, 0, 0, 0)
+	if hwnd == 0 {
+		panic(e)
+	}
+	view := edge.NewChromium()
+	view.DataPath = filepath.Join(root, fmt.Sprintf("wv-%d", os.Getpid()))
+	if !view.Embed(hwnd) {
+		panic("no WebView2")
+	}
+	view.Resize()
+	log("window", hwnd)
+	asset := func(name string) string {
+		b, e := hubAssets.ReadFile("assets/" + name)
+		if e != nil {
+			panic(e)
+		}
+		return string(b)
+	}
+	view.MessageCallback = func(input string) {
+		var q struct {
+			ID    int
+			Route string
+			Body  json.RawMessage
+		}
+		if json.Unmarshal([]byte(input), &q) != nil {
+			return
+		}
+		var data any = map[string]any{"ok": true}
+		switch q.Route {
+		case "/api/hub/state":
+			p, _ := manager.Status()
+			data = map[string]any{"current_version": protocol.Version, "restore": d.restoreState(), "trial": d.updateGate.testing.Load(),
+				"host":           map[string]any{"name_prompted": true, "hostname": "lab", "pin": "123456"},
+				"devices":        []any{map[string]string{"id": "desk", "addr": "192.168.1.7:9477", "hostname": "Desk"}, map[string]string{"id": "lab", "addr": "192.168.1.9:9477", "hostname": "Lab"}},
+				"update_waiting": manager.Ready() != nil, "update_status": map[string]any{"progress": p, "checks": manager.Checks()}}
+		case "/api/hub/update/interval", "/api/hub/update/check", "/api/hub/update/status":
+			method := "POST"
+			if q.Route == "/api/hub/update/status" {
+				method = "GET"
+			}
+			req := httptest.NewRequest(method, q.Route, bytes.NewReader(q.Body))
+			req.Header.Set("X-AirPane-Hub-Token", d.hubToken)
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, req)
+			if rec.Code != 200 {
+				panic(rec.Code)
+			}
+			data = json.RawMessage(rec.Body.Bytes())
+		case "/api/hub/update/idle", "/api/hub/update/ready":
+			req := httptest.NewRequest("POST", q.Route, bytes.NewReader(q.Body))
+			rec := httptest.NewRecorder()
+			if q.Route == "/api/hub/update/idle" {
+				if _, err := os.Stat(filepath.Join(root, "busy")); err == nil {
+					d.filesProcs["work"] = &filesWindowEntry{}
+				} else {
+					delete(d.filesProcs, "work")
+				}
+				d.idleDashboard(rec, req)
+				log("switch", json.RawMessage(rec.Body.Bytes()))
+			} else {
+				d.readyPulse(rec, req)
+			}
+			data = json.RawMessage(rec.Body.Bytes())
+		case "event":
+			log("ui", q.Body)
+		case "control":
+			_, wait := os.Stat(filepath.Join(root, "draft"))
+			command := filepath.Join(root, "interval")
+			choice, err := os.ReadFile(command)
+			if err == nil {
+				os.Remove(command)
+			}
+			data = map[string]any{"draft": wait == nil, "initial": t == nil, "interval": string(choice)}
+		case "done":
+			log("finished", q.Body)
+			u.NewProc("PostQuitMessage").Call(0)
+		}
+		b, _ := json.Marshal(data)
+		view.Eval(fmt.Sprintf("window.acceptAnswer(%d,%s)", q.ID, b))
+		select {
+		case <-d.quitCh:
+			u.NewProc("PostQuitMessage").Call(0)
+		default:
+		}
+	}
+	page := strings.Replace(asset("index.html"), "<head>", `<head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">`, 1)
+	page = strings.Replace(page, `<link rel="stylesheet" href="style.css" />`, "<style>"+asset("style.css")+"</style>", 1)
+	page = strings.Replace(page, `<link rel="stylesheet" href="theme.css" />`, "<style>"+asset("accept-theme.css")+"</style>", 1)
+	page = strings.Replace(page, `<script src="lan.js"></script>`, "<script>"+asset("accept-lan.js")+"</script>", 1)
+	js := strings.TrimSuffix(strings.TrimSpace(asset("app.js")), "boot();")
+	page = strings.Replace(page, `<script src="app.js"></script>`, "<script>"+js+"\n"+asset("accept.js")+"</script>", 1)
+	view.NavigateToString(page)
+	defer runtime.KeepAlive(view)
+	var msg [10]uintptr
+	get, translate, dispatch := u.NewProc("GetMessageW"), u.NewProc("TranslateMessage"), u.NewProc("DispatchMessageW")
+	for {
+
+		r, _, _ := get.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0)
+		if r == 0 {
+			break
+		}
+		translate.Call(uintptr(unsafe.Pointer(&msg[0])))
+		dispatch.Call(uintptr(unsafe.Pointer(&msg[0])))
+	}
+	stop()
+	u.NewProc("DestroyWindow").Call(hwnd)
+	if life.Next != nil {
+		// Simulate a power interruption after the swap and before any acknowledgement.
+		if _, err := os.Stat(filepath.Join(root, "interrupt")); err == nil {
+			log("interrupted", true)
+			return
+		}
+		product, version := winapi.AppVersion(exe)
+		log("mapped-version", product+" "+version)
+		if err := life.Next.Supervise(); err != nil {
+			panic(err)
+		}
+		log("supervised", true)
+	}
+}

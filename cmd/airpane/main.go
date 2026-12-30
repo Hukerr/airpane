@@ -88,7 +88,15 @@ func main() {
 	applyFirewallTCP := flag.String("apply-firewall-tcp", "", "内部参数：提权配置本机 TCP 防火墙放行端口")
 	applyFirewallUDP := flag.String("apply-firewall-udp", "", "内部参数：提权配置本机 UDP 防火墙放行端口")
 
-	flag.Parse()
+	trial, incomingErr := updater.Incoming()
+	if incomingErr != nil {
+		return
+	}
+	if trial != nil {
+		*tray = trial.Dashboard.Tray
+	} else {
+		flag.Parse()
+	}
 	if *controlMode != "" || *controlOwner != 0 {
 		n := 2
 		if *allowNetwork != "" {
@@ -240,8 +248,12 @@ func main() {
 	// installation intact for rollback. Release builds keep upgrade cleanup.
 	preview := strings.Contains(protocol.Version, "-")
 	var finishUpgrade func()
+	var guard *winapi.SingleInstanceGuard
 	if *configPath == "" {
-		if !preview && !*controlSwitch && *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
+		if trial == nil && updater.SwitchBusy() {
+			return
+		}
+		if trial == nil && !preview && !*controlSwitch && *adminRestart == 0 && !*headless && (!*tray || *waitPID > 0) {
 			upgradeGuard, first, err := winapi.AcquireSingleInstance(`Local\AirPaneUpgradePrompt`)
 			if err == nil && !first {
 				return
@@ -258,7 +270,6 @@ func main() {
 				cleanup.Finish()
 			}
 		}
-		var guard *winapi.SingleInstanceGuard
 		acquired := false
 		maxAttempts := 1
 		if *waitPID > 0 || finishUpgrade != nil {
@@ -277,6 +288,9 @@ func main() {
 			}
 		}
 		if !acquired {
+			if trial != nil {
+				return
+			}
 			// Another AirPane daemon is already running! Focus or reopen its Hub window immediately.
 			if !*tray && !*headless {
 				winapi.AllowAnyForegroundWindow()
@@ -300,6 +314,11 @@ func main() {
 		updatePID = *waitPID
 	}
 	launch := hub.DashboardStart(*tray, *controlSwitch, updatePID)
+	if trial == nil && *configPath == "" && *port == 0 && !*headless && *adminRestart == 0 && !*controlSwitch {
+		if updater.RecoverInterrupted(*tray, guard.Release) {
+			return
+		}
+	}
 	// Child windows and independent test instances never touch updater files.
 	if !*controlSwitch && *adminRestart == 0 && *configPath == "" {
 		updater.CleanupOldBinary()
@@ -360,7 +379,14 @@ func main() {
 	if *configPath != "" {
 		relaunchArgs = append(relaunchArgs, "--config", *configPath)
 	}
-	if err := hub.RunDaemonWithReady(srv, launch, relaunchArgs, finishUpgrade); err != nil {
+	life := &hub.Lifecycle{Incoming: trial}
+	if err := hub.RunLifecycle(srv, launch, relaunchArgs, finishUpgrade, life); err != nil {
 		log.Fatalf("AirPane 启动失败: %v", err)
+	}
+	if life.Next != nil {
+		guard.Release()
+		if err := life.Next.Supervise(); err != nil {
+			log.Printf("AirPane 自动恢复失败: %v", err)
+		}
 	}
 }

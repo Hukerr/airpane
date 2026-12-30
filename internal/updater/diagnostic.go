@@ -3,8 +3,6 @@
 package updater
 
 import (
-	"airpane/internal/protocol"
-	"airpane/internal/winapi"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,9 +11,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"airpane/internal/protocol"
+	"airpane/internal/winapi"
 )
 
-// RC3 local-only diagnostics. Never log errors, paths, URLs, device state,
+// Local-only diagnostics. Never log errors, paths, URLs, device state,
 // arbitrary process output, clipboard data or the handoff payload.
 type diagnostic struct {
 	At      time.Time `json:"at"`

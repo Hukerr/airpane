@@ -45,10 +45,10 @@ type channel struct {
 }
 
 func trustedChannel() (channel, error) {
-	var c struct{ Format, ID, Kind, Mode, Target, Repository, URL, PublicKey string }
+	var c struct{ Format, ID, Kind, Mode, Target, Repository, URL, PublicKey, SDK string }
 	if json.Unmarshal([]byte(airpane.QuietShiftConfig), &c) != nil ||
 		c.Format != "quietshift/auto/1" || c.ID != application || c.Kind != "tauri" || c.Mode != "standard" ||
-		c.Target != "win32-x64" || c.Repository != "Hukerr/airpane" ||
+		c.SDK != "compatible" || c.Target != "win32-x64" || c.Repository != "Hukerr/airpane" ||
 		c.URL != "https://raw.githubusercontent.com/"+c.Repository+"/quietshift-updates/latest.qsu" {
 		return channel{}, errIdentity
 	}

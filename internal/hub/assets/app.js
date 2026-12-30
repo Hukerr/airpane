@@ -6,6 +6,7 @@ const app = {
   settingsTab: 'general', // 'general' | 'security' | 'about'
   discoverGen: 0,
   discoverPromise: null,
+  pinEditing: false,
   probeInFlight: new Map(),
   pinDeviceId: '',
   selectionExplicit: false,
@@ -28,6 +29,8 @@ const app = {
   editBusy: false,
   currentVersion: '',
   updateActive: false,
+  checks: null,
+  savingInterval: false,
   loginPending: false,
   adminPending: false,
   updatePollFails: 0,
@@ -69,12 +72,17 @@ async function apiGet(path) {
 }
 
 async function apiPost(path, body) {
-  const r = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}),
-  });
-  return r.json();
+  shift.requests++;
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    return await r.json();
+  } finally {
+    shift.requests--;
+  }
 }
 
 // Appearance & Preferences (persisted in %APPDATA%\AirPane\ui_prefs.json across restarts & all windows!)
@@ -1398,7 +1406,7 @@ function renderHostViews() {
     $('tpPortAlertText').textContent = issues.join('') + '请退出旧版远控程序，端口释放后 AirPane 会自动恢复。';
   }
 
-  if (document.activeElement !== $('tpPinInput')) {
+  if (!app.pinEditing && document.activeElement !== $('tpPinInput')) {
     $('tpPinInput').value = h.pin || '';
   }
   $('tpRecvDir').textContent = h.receive_dir || '';
@@ -1436,9 +1444,10 @@ function renderHostViews() {
     : '图标将指向当前程序，移动程序后请重新创建。';
 }
 
-async function saveHostConfig(extraMsg) {
+async function saveHostConfig(extraMsg, pin = '') {
+  // Only an explicit PIN save may commit the draft, never another switch.
   const res = await apiPost('/api/hub/host/config', {
-    pin: $('tpPinInput').value.trim(),
+    pin,
     allow_control: $('swAllowControl').checked,
     allow_preview: $('swAllowPreview').checked,
     paired_only: $('swPairedOnly').checked,
@@ -1447,7 +1456,12 @@ async function saveHostConfig(extraMsg) {
     prevent_sleep: $('swPreventSleep').checked,
     receive_dir: app.hostSnap ? app.hostSnap.receive_dir : '',
   });
+  if (!res.ok) {
+    showToast(res.error || '设置未保存');
+    return;
+  }
   if (res.host) app.hostSnap = res.host;
+  if (pin && $('tpPinInput').value.trim() === pin && res.host?.pin === pin) app.pinEditing = false;
   renderHostViews();
   if (extraMsg) showToast(extraMsg);
 }
@@ -1465,6 +1479,75 @@ async function readSystemClipboardText() {
     } catch (_) {}
   }
   return '';
+}
+
+// The daemon handles open session and transfer windows. A dashboard can
+// volunteer a handoff only after all local edits have actually finished.
+const shift = { lastInput: Date.now(), composing: false, requests: 0, frozen: false,
+  waiting: false, trial: false, restored: false };
+
+function dashboardSnapshot(now = Date.now()) {
+  if (!shift.waiting || !app.hostSnap || shift.trial || shift.frozen || shift.requests ||
+      app.savingInterval || shift.composing || now - shift.lastInput < 30000 || app.scanning || app.discoverPromise ||
+      app.pinHideTimer || app.cmOpen || app.cmBusy || app.editBusy || app.encoderBusy ||
+      app.loginPending || app.adminPending || app.pendingAction || app.launchingKeys.size ||
+      app.hostSnap.sessions?.length || app.outgoing.length || network.checking || network.busy ||
+      naming.busy || $('networkDialog').open || $('nameDialog').open ||
+      document.querySelector?.('.modal-backdrop:not(.hidden), [contenteditable=true]:focus') ||
+      $('deviceSearch').value || $('inlinePinInput').value ||
+      app.pinEditing || $('tpPinInput').value !== (app.hostSnap.pin || '') || document.activeElement === $('tpPinInput')) return null;
+  const panel = $(app.view === 'device' ? 'viewDevice' : 'viewSettings');
+  return { tray: false, view: app.view, tab: app.settingsTab,
+    selected: app.savedDevices.some(d => d.id === app.selectedId) ? app.selectedId : '',
+    scroll: Math.max(0, Math.round(panel.scrollTop || 0)) };
+}
+
+function setSwitching(on) {
+  shift.frozen = on;
+  document.body.inert = on;
+  if (on) {
+    showToast('已保存当前页面，正在切换版本…');
+    clearTimeout(app.toastTimer);
+  } else {
+    $('toast').classList.add('hidden');
+  }
+}
+
+async function handoffWhenIdle() {
+  const snapshot = dashboardSnapshot();
+  if (!snapshot) return;
+  setSwitching(true);
+  let switching = false;
+  try {
+    switching = (await apiPost('/api/hub/update/idle', snapshot)).ok;
+  } catch (_) {
+    // The old daemon closes its IPC endpoint during handoff.
+  } finally {
+    if (!switching) setSwitching(false);
+  }
+}
+
+async function restoreDashboard(data) {
+  const state = data.restore;
+  if (state && !shift.restored) {
+    if (state.selected && app.savedDevices.some(d => d.id === state.selected)) {
+      app.selectedId = state.selected;
+      app.selectionExplicit = true;
+    }
+    app.settingsTab = state.tab;
+    switchView(state.view, state.tab);
+    $(state.view === 'device' ? 'viewDevice' : 'viewSettings').scrollTop = state.scroll;
+    shift.restored = true;
+  }
+  if (!data.trial && !state && !shift.trial) return;
+  if (data.trial) shift.trial = true;
+  if (data.trial && !shift.frozen) setSwitching(true);
+  const res = await apiPost('/api/hub/update/ready', {});
+  if (res.ok && !res.testing && shift.frozen) {
+    setSwitching(false);
+    if (!dashboardHidden()) refreshDevices();
+  }
+  shift.trial = !!res.testing;
 }
 
 // Auto-Updater UI
@@ -1490,14 +1573,14 @@ function renderUpdateUI(info, prog) {
     if (u.has_update) {
       title.textContent = `发现新版本 v${u.latest_version}`;
       const mb = u.asset_size ? ` (${(u.asset_size / (1024 * 1024)).toFixed(1)} MB)` : '';
-      summary.textContent = `当前 v${u.current_version} → 最新 v${u.latest_version}${mb}，支持 SHA-256 校验后自动重启更新`;
+      summary.textContent = `当前 v${u.current_version} → v${u.latest_version}${mb}。验签后等待空闲时切换。`;
       btnApply.classList.remove('hidden');
       sbBadge?.classList.remove('hidden');
       $('tabAboutDot')?.classList.remove('hidden');
       if (verBtn) {
         verBtn.textContent = `v${u.latest_version} 可更新`;
         verBtn.classList.add('has-update');
-        verBtn.title = `发现新版本 v${u.latest_version}，点击前往立即更新`;
+        verBtn.title = '查看自动更新进度';
       }
       if (u.release_notes) {
         notesBox.textContent = u.release_notes.trim();
@@ -1508,7 +1591,7 @@ function renderUpdateUI(info, prog) {
       }
     } else {
       title.textContent = `已是最新版本 v${u.current_version}`;
-      summary.textContent = '后续有新版本发布时，点检查更新即可原地自动升级';
+      summary.textContent = '更新通过验签后，将在远控、传输和编辑结束后切换。';
       btnApply.classList.add('hidden');
       sbBadge?.classList.add('hidden');
       $('tabAboutDot')?.classList.add('hidden');
@@ -1525,7 +1608,7 @@ function renderUpdateUI(info, prog) {
     const active = ['checking', 'downloading', 'verifying', 'applying', 'restarting'].includes(prog.stage);
     app.updateActive = active;
     const wrap = $('updProgWrap');
-    if (active || prog.stage === 'error') {
+    if (active || prog.stage === 'error' || prog.stage === 'waiting') {
       wrap.classList.remove('hidden');
       showExtra = true;
       $('updProgFill').style.width = `${prog.percent || 0}%`;
@@ -1535,10 +1618,84 @@ function renderUpdateUI(info, prog) {
     } else {
       wrap.classList.add('hidden');
     }
-    $('btnApplyUpdate').disabled = active;
+    btnApply.classList.toggle('hidden', !u?.has_update || active || prog.stage === 'waiting');
+    btnApply.disabled = active;
     $('btnCheckUpdate').disabled = active;
   }
   extra.classList.toggle('hidden', !showExtra);
+}
+
+// Only show acknowledged preferences. A delayed status response must not undo
+// a newer save, and rendering a dashboard snapshot never starts a timer.
+const checkChoices = ['default', '1m', '5m', '15m', '30m', '1h', '6h', '24h', 'off'];
+
+function checkDuration(value) {
+  const match = /^([1-9]\d{0,5})([smh])$/.exec(value);
+  if (!match) return '关闭';
+  const seconds = Number(match[1]) * ({ s: 1, m: 60, h: 3600 })[match[2]];
+  if (seconds % 3600 === 0) return seconds / 3600 + ' 小时';
+  if (seconds % 60 === 0) return seconds / 60 + ' 分钟';
+  return seconds + ' 秒';
+}
+
+function renderCheckInterval(state) {
+  if (!state?.revision || state.revision < (app.checks?.revision || 0)) return;
+  app.checks = state;
+  if (app.savingInterval) return;
+  const field = $('checkInterval');
+  const hint = $('checkIntervalHint');
+  const saved = $('checkSaved');
+  const value = state.invalid ? '' : state.choice;
+  const custom = value && !checkChoices.includes(value);
+  $('checkIntervalRow').classList.remove('hidden');
+  $('checkDefault').textContent = '默认（' + checkDuration(state.default || '15m') + '）';
+  saved.hidden = !custom;
+  if (custom) {
+    saved.value = value;
+    saved.textContent = checkDuration(value) + '（已保存）';
+  }
+  field.value = value;
+  field.disabled = false;
+  hint.classList.toggle('warn', state.invalid);
+  if (state.invalid) {
+    hint.textContent = '无法读取设置，自动检查已暂停。请重新选择间隔。';
+  } else if (!state.enabled) {
+    hint.textContent = '可随时手动检查，已开始的更新会继续进行。';
+  } else if (state.checking) {
+    hint.textContent = '正在检查，完成后会按所选间隔安排下次检查。';
+  } else if (!state.online) {
+    hint.textContent = '当前离线，联网后自动补查。';
+  } else if (state.next_check_at) {
+    const when = new Date(state.next_check_at);
+    const prefix = state.failures ? '上次检查未成功，预计重试时间 ' : '预计下次检查 ';
+    hint.textContent = prefix + when.toLocaleString('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+    });
+  } else {
+    hint.textContent = '正在安排下次检查…';
+  }
+}
+
+async function saveCheckInterval() {
+  const field = $('checkInterval');
+  const choice = field.value;
+  if (app.savingInterval || !app.checks || shift.trial || shift.frozen ||
+      !checkChoices.includes(choice)) return;
+  app.savingInterval = true;
+  field.value = app.checks.invalid ? '' : app.checks.choice;
+  field.disabled = true;
+  $('checkIntervalHint').textContent = '正在保存…';
+  try {
+    const result = await apiPost('/api/hub/update/interval', { choice });
+    if (result.checks) renderCheckInterval(result.checks);
+    if (!result.ok || !result.checks?.revision) throw new Error(result.error || '未能保存检查间隔');
+    showToast(choice === 'off' ? '已关闭 AirPane 自动检查' : '检查间隔已生效');
+  } catch (error) {
+    showToast(error.message || '保存失败，请重试');
+  } finally {
+    app.savingInterval = false;
+    renderCheckInterval(app.checks);
+  }
 }
 
 function beginUpdateStatusPoll() {
@@ -1550,11 +1707,12 @@ function beginUpdateStatusPoll() {
       app.updatePollFails = 0;
       if (st.current_version) app.currentVersion = st.current_version;
       renderUpdateUI(st.info, st.progress);
+      renderCheckInterval(st.checks);
       const stage = st.progress && st.progress.stage;
       if (stage === 'restarting') {
         clearInterval(app.updatePollTimer);
         showToast('更新完成，正在自动重启 AirPane...');
-      } else if (stage === 'error' || stage === 'idle') {
+      } else if (stage === 'error' || stage === 'idle' || stage === 'waiting') {
         clearInterval(app.updatePollTimer);
       }
     } catch (_) {
@@ -1566,7 +1724,7 @@ function beginUpdateStatusPoll() {
         $('btnCheckUpdate').disabled = false;
       }
     }
-  }, 250);
+  }, 750);
 }
 
 async function syncUpdateStatusOnBoot() {
@@ -1577,6 +1735,7 @@ async function syncUpdateStatusOnBoot() {
       if (!st.info) $('updStatusTitle').textContent = `AirPane v${st.current_version}`;
     }
     renderUpdateUI(st.info, st.progress);
+    renderCheckInterval(st.checks);
     const stage = st.progress && st.progress.stage;
     if (['checking', 'downloading', 'verifying', 'applying'].includes(stage)) {
       beginUpdateStatusPoll();
@@ -1594,11 +1753,8 @@ async function checkForUpdates(silent = false) {
       return;
     }
     renderUpdateUI(res.info, res.progress);
-    if (!silent) {
-      showToast(res.info && res.info.has_update
-        ? `发现新版本 v${res.info.latest_version}`
-        : '当前已是最新版本');
-    }
+    if (app.updateActive) beginUpdateStatusPoll();
+    if (!silent) showToast(res.progress?.message || '已开始检查签名更新');
   } catch (e) {
     if (!silent) showToast('检查更新失败：' + e.message);
   } finally {
@@ -1608,7 +1764,7 @@ async function checkForUpdates(silent = false) {
 
 async function startAutoUpdate() {
   if (app.loginPending || app.adminPending || app.updateActive) return;
-  if (!window.confirm('更新会中断远控和文件传输。AirPane 将清理可识别的旧版程序，保留设置和配对记录，随后自动重启并打开主窗口。现在更新吗？')) return;
+  if (!window.confirm('将重新检查并下载签名更新。远控、文件传输和编辑期间不会切换。继续吗？')) return;
   app.updateActive = true;
   $('btnApplyUpdate').disabled = $('btnCheckUpdate').disabled = true;
   try {
@@ -1660,6 +1816,13 @@ async function refreshState(force = false) {
     renderSidebarDevices();
     renderHostViews();
     if (app.view === 'device') renderDeviceStage();
+    shift.waiting = !!data.update_waiting;
+    if (data.update_status) {
+      renderUpdateUI(data.update_status.info, data.update_status.progress);
+      renderCheckInterval(data.update_status.checks);
+    }
+    if (data.trial || data.restore || shift.trial) await restoreDashboard(data);
+    if (shift.waiting) await handoffWhenIdle();
   } catch (_) {}
 }
 
@@ -2229,14 +2392,23 @@ function bindEvents() {
   $('btnCmFiles')?.addEventListener('click', () => handleConnectSubmit('files'));
 
   // This PC Host Controls
+  $('tpPinInput').addEventListener('input', () => {
+    app.pinEditing = $('tpPinInput').value !== (app.hostSnap?.pin || '');
+  });
+  $('tpPinInput').addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    app.pinEditing = false;
+    $('tpPinInput').value = app.hostSnap?.pin || '';
+  });
   $('btnTpSavePin').addEventListener('click', () => {
     const v = $('tpPinInput').value.trim();
     if (!v) {
       showToast('连接 PIN 码不能为空，已保留原 PIN 码');
+      app.pinEditing = false;
       if (app.hostSnap) $('tpPinInput').value = app.hostSnap.pin || '';
       return;
     }
-    saveHostConfig('PIN 码已更新');
+    saveHostConfig('PIN 码已更新', v);
   });
   $('btnTpOpenRecv').addEventListener('click', () => apiPost('/api/hub/host/open-recv', {}));
   for (const id of ['btnTpFirewall', 'localState', 'btnLocalAdmin']) {
@@ -2319,6 +2491,7 @@ function bindEvents() {
     showToast('默认模式已更新');
   }));
 
+  $('checkInterval').addEventListener('change', saveCheckInterval);
   $('btnCheckUpdate').addEventListener('click', () => checkForUpdates(false));
   $('btnApplyUpdate').addEventListener('click', startAutoUpdate);
   $('btnOpenReleases').addEventListener('click', () => {
@@ -2350,12 +2523,12 @@ function dashboardHidden() {
 }
 
 function refreshDashboard() {
-  if (dashboardHidden()) return;
+  if ((dashboardHidden() || shift.frozen) && !shift.trial) return;
   refreshState(false);
 }
 
 function refreshDevices() {
-  if (dashboardHidden() || app.view !== 'device' || app.cmOpen) return;
+  if (shift.frozen || dashboardHidden() || app.view !== 'device' || app.cmOpen) return;
   offerSetup();
   runDiscover(false, true);
 }
@@ -2384,6 +2557,12 @@ async function boot() {
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => e.preventDefault());
 
+  const active = () => { shift.lastInput = Date.now(); };
+  for (const type of ['keydown', 'input', 'pointerdown', 'pointermove', 'wheel', 'paste']) {
+    document.addEventListener(type, active, { passive: true, capture: true });
+  }
+  document.addEventListener('compositionstart', () => { shift.composing = true; active(); });
+  document.addEventListener('compositionend', () => { shift.composing = false; active(); });
   await loadPrefs();
   bindEvents();
   window.__onMinimized = minimized => {
@@ -2395,10 +2574,9 @@ async function boot() {
   }
   wasDashboardHidden = !!dashboardHidden();
   document.addEventListener('visibilitychange', dashboardVisibilityChanged);
-  if (!dashboardHidden()) {
-    await Promise.all([refreshState(false).then(offerSetup), runDiscover(), syncUpdateStatusOnBoot()]);
-  } else {
-    await syncUpdateStatusOnBoot();
+  await refreshState(false);
+  if (!dashboardHidden() && !shift.trial && !shift.frozen) {
+    await Promise.all([offerSetup(), runDiscover(), syncUpdateStatusOnBoot()]);
   }
   setInterval(refreshDashboard, 3000);
   setInterval(refreshDevices, 12000);

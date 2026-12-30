@@ -32,7 +32,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $tagVer = $env:GITHUB_REF_NAME.TrimStart('v')
           $proto = Get-Content -Raw internal/protocol/protocol.go
           if ($proto -notmatch 'Version\s*=\s*"([^"]+)"') { throw "protocol.Version not found" }
           $codeVer = $Matches[1]
@@ -50,7 +50,7 @@ jobs:
             node --check "internal/$app/assets/app.js"
             if ($LASTEXITCODE -ne 0) { throw "$app syntax check failed" }
           }
-          node --test tests/connections.test.cjs
+          node --test tests/connections.test.cjs tests/quietshift/publish.test.cjs
 
       - name: Vet, Compile All Tests & Run Deterministic Unit Tests
         env:
@@ -74,6 +74,8 @@ jobs:
         shell: pwsh
         run: |
           .\build.ps1
+          go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub
+          if ($LASTEXITCODE -ne 0) { throw "QuietShift release archive or safety checks failed" }
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $notes = "releases/$env:GITHUB_REF_NAME.md"
             if (Test-Path -LiteralPath $notes) {
@@ -135,16 +137,17 @@ jobs:
             }
             if ($tag.Contains("-")) { $options += "--prerelease" }
             gh release create $tag --repo $repo @options @files
+            if ($LASTEXITCODE -ne 0) { throw "Release creation failed" }
           } elseif ($httpStatus -eq 200) {
             # Preserve published SHA-256 digests when retrying an interrupted upload.
             $missing = @($files | Where-Object { $release.assets.name -notcontains [IO.Path]::GetFileName($_) })
             if ($missing.Count -gt 0) {
               gh release upload $tag --repo $repo @missing
+              if ($LASTEXITCODE -ne 0) { throw "Release upload failed" }
             }
           } else {
             throw "Could not check release $tag (HTTP $httpStatus)"
           }
-          if ($LASTEXITCODE -ne 0) { throw "Release upload failed" }
           $meta = Invoke-RestMethod -Uri $uri -Headers $headers
           if (!$meta.draft -and !$meta.prerelease -and $tag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
             $a = (Get-Item -LiteralPath 'dist/AirPane.exe').VersionInfo

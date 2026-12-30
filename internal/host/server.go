@@ -102,11 +102,12 @@ type Server struct {
 	clipSync   sessionClipboard
 	privacy    *winapi.PrivacyScreen
 
-	loginGate sync.RWMutex // serialize interactive permission changes with incoming handshakes
-	mu        sync.RWMutex
-	sessions  map[string]*Session
-	onChange  func()
-	stopping  atomic.Bool
+	updateGate sync.RWMutex
+	loginGate  sync.RWMutex // serialize interactive permission changes with incoming handshakes
+	mu         sync.RWMutex
+	sessions   map[string]*Session
+	onChange   func()
+	stopping   atomic.Bool
 
 	// PIN attempt limits per IPv4 address or IPv6 /64.
 	pinRateMu sync.Mutex

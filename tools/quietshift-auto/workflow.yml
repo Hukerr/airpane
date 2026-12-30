@@ -1,0 +1,26 @@
+name: QuietShift
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    if: github.event.release.draft == false && github.event.release.prerelease == false
+    runs-on: __RUNNER__
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # If needed, run your trusted production build here, before signing.
+      - name: Sign and deliver
+        env:
+          QUIETSHIFT_SIGNING_KEY: ${{ secrets.QUIETSHIFT_SIGNING_KEY }}
+        run: node quietshift-auto github

@@ -12,13 +12,17 @@ import (
 // in %APPDATA%\AirPane\ui_prefs.json so preferences persist across restarts even though each
 // ephemeral WebView2 window serves from a random localhost port (127.0.0.1:0).
 type UIPrefs struct {
-	Theme          string `json:"theme"`                     // "dark" | "light" | "oled" | "bebop"
-	Accent         string `json:"accent"`                    // "blue" | "indigo" | "purple" | "teal" | "green" | "orange" | "pink"
-	DefaultProfile string `json:"default_profile"`           // "office" | "game"
+	Theme          string `json:"theme"`           // "dark" | "light" | "oled" | "bebop"
+	Accent         string `json:"accent"`          // "blue" | "indigo" | "purple" | "teal" | "green" | "orange" | "pink"
+	DefaultProfile string `json:"default_profile"` // "office" | "game"
 	HudAutoHide    *bool  `json:"hud_auto_hide,omitempty"`
 	ShowStats      *bool  `json:"show_stats,omitempty"`
 	StatsStyle     string `json:"stats_style,omitempty"` // "minimal" | "pill" | "card"
 	HardwareCursor *bool  `json:"hardware_cursor,omitempty"`
+	// Optional imported settings. After migration QuietShift owns the preference.
+	AutoCheckUpdates *bool  `json:"auto_check_updates,omitempty"`
+	CheckSeconds     *int64 `json:"update_check_interval_seconds,omitempty"`
+	CheckHours       *int64 `json:"update_check_interval_hours,omitempty"`
 }
 
 var uiPrefsMu sync.Mutex

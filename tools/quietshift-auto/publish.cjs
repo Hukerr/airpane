@@ -6,6 +6,8 @@ const crypto = require('node:crypto');
 const {claim} = require('./sdk/quietshift/engine/owner.cjs');
 const {init, project} = require('./sdk/project.cjs');
 const {save,fresh,exists} = require('./sdk/support.cjs');
+const install=require('./bootstrap/install.cjs');
+const {duration}=require('./bootstrap/policy.cjs');
 const {CONFIG,RELEASE,wire,data,sha,must,sdk,serial,repoName,address,target,settings,verified,directory} = require('./common.cjs');
 
 function publicPart(key) {
@@ -33,12 +35,15 @@ function loadKey(root, config, file) {
     '签名密钥与安装包公钥不匹配。');
   return key;
 }
-function setup(root, source, {kind,entry,files,id,key}={}) {
+function setup(root, source, {kind,entry,files,id,key,sdk:setting,sdkInterval,interval,checksUI}={}) {
   root = fs.realpathSync.native(root);
   const repo = source?.startsWith('https://') ? null : repoName(source);
   const url = repo ? address(repo) : source;
   must(wire.sourceKind(url)==='https' && new URL(url).href === url && !url.includes('?') &&
     url.endsWith('/'+RELEASE),'请指定 owner/repo 或完整的 HTTPS 更新地址。');
+  install.checked({sdkInterval},setting);
+  if (interval!==undefined) duration(interval);
+  must(checksUI===undefined || typeof checksUI==='boolean','checksUI 需要布尔值。');
   const configFile = fresh(path.join(root,CONFIG));
   let workflow;
   if (repo) {
@@ -67,6 +72,10 @@ function setup(root, source, {kind,entry,files,id,key}={}) {
   }
   const config = {format:'quietshift/auto/1',id:doc.id,kind:doc.kind,mode:doc.mode,target:platform,
     repository:repo,url,publicKey:publicPart(privateFile(root,file))};
+  if (setting!==undefined) config.sdk=install.checked(config,setting);
+  if(sdkInterval!==undefined) config.sdkInterval=sdkInterval;
+  if(interval!==undefined) config.checkInterval=interval;
+  if(checksUI) config.checksUI=true;
   save(configFile,config);
   if (repo) save(workflow,data(path.join(__dirname,'workflow.yml')).toString().replace('__RUNNER__',runner));
   return {id:doc.id,target:platform,url,keyFile:file,workflow:repo ? '.github/workflows/quietshift.yml' : null};
@@ -142,11 +151,10 @@ function bundle(root,tag,output,key) {
     fs.renameSync(path.join(tmp,'blocks'),path.join(tmp,'base.qsapp.blocks'));
     fs.writeFileSync(path.join(tmp,'base.qsapp'),build.record.body);
     save(path.join(tmp,CONFIG),build.config);
-    for (const f of ['common.cjs','start.cjs','sdk','LICENSE',
-      'diagnostics/index.cjs','diagnostics/issue.cjs','diagnostics/reason.cjs',
-      'diagnostics/journal.cjs','diagnostics/prompt.cjs','diagnostics/prompt.ps1']) {
-      fs.cpSync(path.join(__dirname,f),path.join(tmp,f),{recursive:true});
-    }
+    install.checked(build.config,build.config.sdk);
+    if(build.config.checkInterval!==undefined) duration(build.config.checkInterval);
+    must(build.config.checksUI===undefined || typeof build.config.checksUI==='boolean','checksUI 需要布尔值。');
+    install.copy(tmp);
     fs.renameSync(tmp,dest);
     return {tag:build.record.tag,output:dest,entry:'start.cjs',sha256:build.record.hash};
   } finally {fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5});}

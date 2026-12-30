@@ -80,6 +80,7 @@ type ProbeResult struct {
 }
 
 type daemonController struct {
+	updateGate updateGate
 	srv        *host.Server
 	local      *peer.Identity
 	devices    *DeviceStore
@@ -256,6 +257,8 @@ func classifyDialError(addr string, err error) (code, hint string) {
 }
 
 func (d *daemonController) triggerQuit() {
+	d.updateGate.exit.Lock()
+	defer d.updateGate.exit.Unlock()
 	d.quitOnce.Do(func() { close(d.quitCh) })
 }
 
@@ -263,7 +266,11 @@ func (d *daemonController) openOrFocusHub() {
 	// Serialize Hub open/focus so tray double-clicks or concurrent wakes NEVER spawn 2 Hub windows on wv2-hub!
 	d.hubLaunchMu.Lock()
 	defer d.hubLaunchMu.Unlock()
-
+	select {
+	case <-d.quitCh:
+		return
+	default:
+	}
 	d.hubMu.Lock()
 	existingPID := d.hubPID
 	d.hubMu.Unlock()
@@ -1282,6 +1289,16 @@ func RunDaemonEx(srv *host.Server, startInTray bool, relaunchArgs []string) erro
 
 // RunDaemonWithReady hands off updater cleanup once the host and IPC are ready.
 func RunDaemonWithReady(srv *host.Server, launch DashboardLaunch, relaunchArgs []string, onReady func()) error {
+	return RunLifecycle(srv, launch, relaunchArgs, onReady, &Lifecycle{})
+}
+
+func RunLifecycle(srv *host.Server, launch DashboardLaunch, relaunchArgs []string, onReady func(), life *Lifecycle) error {
+	trial := life.Incoming
+	testing := trial != nil && !trial.Rollback
+	if testing && !srv.BeginUpdate() {
+		return errors.New("host is busy")
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1322,6 +1339,8 @@ func RunDaemonWithReady(srv *host.Server, launch DashboardLaunch, relaunchArgs [
 		sessCmds:     make(map[string]*exec.Cmd),
 		filesProcs:   make(map[string]*filesWindowEntry),
 	}
+	ctrl.updateGate.life = life
+	ctrl.updateGate.testing.Store(testing)
 	defer ctrl.gracefulCloseAllChildren()
 
 	// Loopback-only Hub IPC HTTP server (protected by per-run random X-AirPane-Hub-Token)
@@ -1336,7 +1355,8 @@ func RunDaemonWithReady(srv *host.Server, launch DashboardLaunch, relaunchArgs [
 	hubMux := http.NewServeMux()
 	ctrl.registerAPI(hubMux)
 	ipcSrv := &http.Server{Handler: ctrl.wrapIPC(hubMux), ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = ipcSrv.Serve(ln) }()
+	ipcDone := make(chan struct{})
+	go func() { defer close(ipcDone); _ = ipcSrv.Serve(ln) }()
 	defer ipcSrv.Close()
 
 	// Periodically reap orphaned WebView2 temp directories during 24/7 uptime
@@ -1399,6 +1419,33 @@ func RunDaemonWithReady(srv *host.Server, launch DashboardLaunch, relaunchArgs [
 	if launch != LaunchTray {
 		ctrl.openOrFocusHub()
 	}
+	if testing {
+		servicesAlive := func() bool {
+			select {
+			case <-ipcDone:
+				return false
+			default:
+				return tray.Ready()
+			}
+		}
+		if !servicesAlive() {
+			return errors.New("tray or IPC unavailable")
+		}
+		if err := ctrl.confirmTrial(trial, servicesAlive); err != nil {
+			return err
+		}
+		srv.EndUpdate()
+		ctrl.updateGate.testing.Store(false)
+	}
+	select {
+	case <-ipcDone:
+		return errors.New("hub IPC stopped")
+	default:
+	}
+	if !ctrl.customConfig {
+		go ctrl.watchStaged()
+		go upd.Run(ctx)
+	}
 
 	<-ctrl.quitCh
 	return nil
@@ -1429,6 +1476,17 @@ func (d *daemonController) wrapIPC(next http.Handler) http.Handler {
 		default:
 			if r.Method != http.MethodPost {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+		}
+		if r.URL.Path != "/api/hub/update/idle" {
+			if !d.updateGate.TryRLock() {
+				http.Error(w, "正在切换到新版", http.StatusServiceUnavailable)
+				return
+			}
+			defer d.updateGate.RUnlock()
+			if d.updateGate.testing.Load() && r.Method != http.MethodGet && r.URL.Path != "/api/hub/update/ready" {
+				writeJSON(w, map[string]any{"ok": false, "error": "新版正在自检，稍后可用"})
 				return
 			}
 		}
@@ -1489,6 +1547,8 @@ func (d *daemonController) verifyDiscoveredHost(ctx context.Context, h protocol.
 
 func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	d.registerPairing(mux)
+	mux.HandleFunc("/api/hub/update/idle", d.idleDashboard)
+	mux.HandleFunc("/api/hub/update/ready", d.readyPulse)
 	mux.HandleFunc("/api/hub/wake", func(w http.ResponseWriter, r *http.Request) {
 		go d.openOrFocusHub()
 		writeJSON(w, map[string]any{"ok": true})
@@ -1523,6 +1583,7 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/hub/state", func(w http.ResponseWriter, r *http.Request) {
 		force := r.URL.Query().Get("refresh") == "1"
+		prog, info := d.upd.Status()
 		resp := map[string]any{
 			"host":            d.srv.Snapshot(force),
 			"devices":         d.devices.List(),
@@ -1530,6 +1591,10 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 			"prefs":           protocol.LoadUIPrefs(),
 			"current_version": protocol.Version,
 			"startup":         d.takeDashboardLaunch(),
+			"restore":         d.restoreState(),
+			"trial":           d.updateGate.testing.Load(),
+			"update_waiting":  d.upd.Ready() != nil,
+			"update_status":   map[string]any{"progress": prog, "info": info, "checks": d.upd.Checks()},
 		}
 		writeJSON(w, resp)
 	})
@@ -2176,6 +2241,10 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	// Both controls request the same signed feed. A manual check cannot force
 	// activation or bypass a busy session or a quarantined version.
 	requestUpdate := func(w http.ResponseWriter, r *http.Request) {
+		if d.customConfig {
+			writeJSON(w, map[string]any{"ok": false, "error": "指定端口或配置文件的实例不执行应用升级"})
+			return
+		}
 		err := d.upd.Request()
 		prog, info := d.upd.Status()
 		if err != nil {
@@ -2185,10 +2254,11 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		writeJSON(w, map[string]any{"ok": true, "info": info, "progress": prog})
 	}
 	mux.HandleFunc("/api/hub/update/check", requestUpdate)
+	mux.HandleFunc("/api/hub/update/interval", d.saveCheckInterval)
 
 	mux.HandleFunc("/api/hub/update/status", func(w http.ResponseWriter, r *http.Request) {
 		prog, info := d.upd.Status()
-		writeJSON(w, map[string]any{"ok": true, "progress": prog, "info": info, "current_version": protocol.Version})
+		writeJSON(w, map[string]any{"ok": true, "progress": prog, "info": info, "current_version": protocol.Version, "checks": d.upd.Checks()})
 	})
 
 	mux.HandleFunc("/api/hub/update/apply", requestUpdate)

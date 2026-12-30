@@ -1,0 +1,5 @@
+{
+  "format": "quietshift/sdk-trust/1",
+  "source": "https://raw.githubusercontent.com/Hukerr/QuietShift/quietshift-sdk/auto-v1.qsu",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAPudB7GYBNbWSfRM9aC+U0ViXNAbUEOaIFt6Gb7QaWWc=\n-----END PUBLIC KEY-----\n"
+}

@@ -51,7 +51,7 @@ type UpdateInfo struct {
 
 // ProgressState tracks live download / verification / apply status for the Hub UI.
 type ProgressState struct {
-	Stage           string  `json:"stage"` // "idle" | "checking" | "downloading" | "verifying" | "applying" | "restarting" | "error"
+	Stage           string  `json:"stage"` // "idle" | "checking" | "downloading" | "verifying" | "waiting" | "applying" | "restarting" | "error"
 	Percent         int     `json:"percent"`
 	DownloadedBytes int64   `json:"downloaded_bytes"`
 	TotalBytes      int64   `json:"total_bytes"`
@@ -93,7 +93,12 @@ type Manager struct {
 	apiBlockedUntil time.Time
 	progress        ProgressState
 	wake            chan struct{}
+	setInterval     chan intervalRequest
+	checks          CheckState
+	staged          chan struct{}
 	ready           *Upgrade
+	stageMu         sync.Mutex
+	sdkCycle        sync.Mutex
 }
 
 func NewManager() *Manager {
@@ -105,6 +110,8 @@ func NewManager() *Manager {
 		webBase:      GitHubWebBase,
 		metaCli:      &http.Client{Timeout: 12 * time.Second, Transport: netTr},
 		wake:         make(chan struct{}, 1),
+		setInterval:  make(chan intervalRequest),
+		staged:       make(chan struct{}, 1),
 		progress: ProgressState{
 			Stage:   "idle",
 			Message: "就绪",

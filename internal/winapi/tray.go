@@ -128,12 +128,12 @@ func HideWindow(hwnd uintptr) {
 }
 
 var (
-	closeSubMu      sync.Mutex
-	closeSubOnce    sync.Once
-	closeSubCB      uintptr
-	closeSubOrig    uintptr
-	closeSubAllow   *atomic.Bool
-	closeSubOnHide  func()
+	closeSubMu     sync.Mutex
+	closeSubOnce   sync.Once
+	closeSubCB     uintptr
+	closeSubOrig   uintptr
+	closeSubAllow  *atomic.Bool
+	closeSubOnHide func()
 )
 
 // InstallCloseToTray subclasses hwnd so clicking the window X button hides it to the tray
@@ -189,10 +189,10 @@ type SystemTray struct {
 }
 
 var (
-	activeTrayMu   sync.RWMutex
-	activeTray     *SystemTray
+	activeTrayMu    sync.RWMutex
+	activeTray      *SystemTray
 	trayWndProcOnce sync.Once
-	trayWndProcCB  uintptr
+	trayWndProcCB   uintptr
 )
 
 func StartSystemTray(cbs TrayCallbacks) *SystemTray {
@@ -282,6 +282,19 @@ func StartSystemTray(cbs TrayCallbacks) *SystemTray {
 
 	<-ready
 	return t
+}
+
+// Ready is false if the tray failed to create its window or its message loop stopped.
+func (t *SystemTray) Ready() bool {
+	if t == nil || t.hwnd.Load() == 0 {
+		return false
+	}
+	select {
+	case <-t.done:
+		return false
+	default:
+		return true
+	}
 }
 
 // UpdateTooltip dynamically updates the tray icon hover text (e.g. after DHCP assigns LAN IP).
