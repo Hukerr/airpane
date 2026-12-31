@@ -1585,15 +1585,17 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 		force := r.URL.Query().Get("refresh") == "1"
 		prog, info := d.upd.Status()
 		resp := map[string]any{
-			"host":            d.srv.Snapshot(force),
-			"devices":         d.devices.List(),
-			"outgoing":        d.listOutgoing(),
-			"current_version": protocol.Version,
-			"startup":         d.takeDashboardLaunch(),
-			"restore":         d.restoreState(),
-			"trial":           d.updateGate.testing.Load(),
-			"update_waiting":  d.upd.Ready() != nil,
-			"update_status":   map[string]any{"progress": prog, "info": info, "checks": d.upd.Checks()},
+			"host":              d.srv.Snapshot(force),
+			"devices":           d.devices.List(),
+			"outgoing":          d.listOutgoing(),
+			"current_version":   protocol.Version,
+			"startup":           d.takeDashboardLaunch(),
+			"restore":           d.restoreState(),
+			"trial":             d.updateGate.testing.Load(),
+			"update_waiting":    d.upd.Ready() != nil,
+			"standby_pending":   d.upd.StandbyPending(),
+			"standby_automatic": d.upd.StandbyAutomatic(),
+			"update_status":     map[string]any{"progress": prog, "info": info, "checks": d.upd.Checks()},
 		}
 		writeJSON(w, resp)
 	})
@@ -2023,6 +2025,37 @@ func (d *daemonController) registerAPI(mux *http.ServeMux) {
 	})
 
 	// Local Host Management endpoints
+	mux.HandleFunc("/api/hub/host/standby-update", func(w http.ResponseWriter, r *http.Request) {
+		var p struct{ Confirm bool }
+		if r.Method != http.MethodPost || json.NewDecoder(http.MaxBytesReader(w, r.Body, 128)).Decode(&p) != nil || !p.Confirm || !d.upd.StandbyPending() || d.customConfig {
+			http.Error(w, "请在本机确认待机服务更新", http.StatusBadRequest)
+			return
+		}
+		if !d.adminMu.TryLock() {
+			http.Error(w, "正在等待本机授权", http.StatusConflict)
+			return
+		}
+		defer d.adminMu.Unlock()
+		if !d.launchMu.TryLock() {
+			http.Error(w, "正在启动会话", http.StatusConflict)
+			return
+		}
+		defer d.launchMu.Unlock()
+		if d.hasOutgoingWork() || !d.srv.BeginUpdate() {
+			writeJSON(w, map[string]any{"ok": false, "error": "请在连接和传输结束后重试"})
+			return
+		}
+		defer d.srv.EndUpdate()
+		if err := d.upd.UpdateStandby(true); err != nil {
+			msg := "待机服务尚未更新，可稍后重试"
+			if errors.Is(err, updater.ErrStandbyLocation) {
+				msg = err.Error()
+			}
+			writeJSON(w, map[string]any{"ok": false, "error": msg})
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("/api/hub/host/standby", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Enable *bool }
 		if json.NewDecoder(r.Body).Decode(&req) != nil || req.Enable == nil {

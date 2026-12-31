@@ -110,31 +110,55 @@ type imageSpec struct {
 	blocks []part
 }
 
-func (c channel) decode(raw []byte) (imageSpec, error) {
-	var empty imageSpec
+func (c channel) signedBody(raw []byte) (int64, []byte, error) {
 	if len(raw) <= ed25519.SignatureSize || len(raw) > maxManifest || len(c.key) != ed25519.PublicKeySize ||
 		!ed25519.Verify(c.key, raw[64:], raw[:64]) {
-		return empty, errSignature
+		return 0, nil, errSignature
 	}
 	payload, ok := bytes.CutPrefix(raw[64:], []byte("quietshift/1\n"+application+"\n"))
 	if !ok {
-		return empty, errIdentity
+		return 0, nil, errIdentity
 	}
 	header, body, ok := bytes.Cut(payload, []byte{'\n'})
 	n, err := strconv.ParseInt(string(header), 10, 64)
 	if !ok || err != nil || n <= 0 || n >= 1<<53 || strconv.FormatInt(n, 10) != string(header) || len(body) > maxManifest-256 || !utf8.Valid(body) {
-		return empty, errIdentity
+		return 0, nil, errIdentity
 	}
-	var doc struct {
-		Format, Framework, Entry, OS, Arch string
-		Version, Origin                    int64
-		Entries                            [][]json.RawMessage
-	}
+	return n, body, nil
+}
+
+type nativeImage struct {
+	Format, Framework, Entry, OS, Arch string
+	Version, Origin                    int64
+	Entries                            [][]json.RawMessage
+}
+
+func (d nativeImage) valid(n int64, count int) bool {
+	return d.Version == n && d.Origin == n && d.Format == "quietshift/native/1" &&
+		d.Framework == "tauri" && d.Entry == TargetAsset && d.OS == "win32" && d.Arch == "x64" && len(d.Entries) == count
+}
+
+func strictJSON(body []byte, dst any) bool {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if !json.Valid(body) || dec.Decode(&doc) != nil || doc.Version != n || doc.Origin != n ||
-		doc.Format != "quietshift/native/1" || doc.Framework != "tauri" || doc.Entry != TargetAsset ||
-		doc.OS != "win32" || doc.Arch != "x64" || len(doc.Entries) != 1 || len(doc.Entries[0]) != 2 {
+	return json.Valid(body) && dec.Decode(dst) == nil
+}
+
+func (c channel) decode(raw []byte) (imageSpec, error) {
+	n, body, err := c.signedBody(raw)
+	if err != nil {
+		return imageSpec{}, err
+	}
+	var doc nativeImage
+	if !strictJSON(body, &doc) || !doc.valid(n, 1) {
+		return imageSpec{}, errIdentity
+	}
+	return parseEntry(doc.Entries[0], TargetAsset, n, 1<<20)
+}
+
+func parseEntry(row []json.RawMessage, expected string, n, minimum int64) (imageSpec, error) {
+	var empty imageSpec
+	if len(row) != 2 {
 		return empty, errIdentity
 	}
 	var name string
@@ -143,8 +167,8 @@ func (c channel) decode(raw []byte) (imageSpec, error) {
 		SHA256 string
 		Blocks [][]json.RawMessage
 	}
-	if json.Unmarshal(doc.Entries[0][0], &name) != nil || name != TargetAsset ||
-		json.Unmarshal(doc.Entries[0][1], &file) != nil || file.Size < 1<<20 || file.Size > maxImage ||
+	if json.Unmarshal(row[0], &name) != nil || name != expected ||
+		!strictJSON(row[1], &file) || file.Size < minimum || file.Size > maxImage ||
 		!validDigest(file.SHA256) || len(file.Blocks) == 0 || len(file.Blocks) > 16384 {
 		return empty, errIdentity
 	}

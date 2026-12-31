@@ -17,10 +17,11 @@ try {
     $dest = Join-Path $temp 'qs-bridge'
     & $node tools/quietshift-auto bridge $dest
     if ($LASTEXITCODE -ne 0) { throw 'QuietShift bridge failed' }
+    Copy-Item 'tools\component-check.cjs' (Join-Path $dest 'component-check.cjs')
     $runtime = New-Item -ItemType Directory -Path (Join-Path $dest 'runtime')
     Copy-Item -LiteralPath $node -Destination (Join-Path $runtime.FullName 'node.exe')
     Copy-Item $license (Join-Path $runtime.FullName 'LICENSE')
-    & $node tools/quietshift-auto doctor --installed $dest --expect bridge
+    & $node tools/quietshift-auto doctor --installed $dest --expect bridge --host internal/qsbridge/sdk.go --host internal/qsbridge/bridge.go --host internal/updater/sdk.go --host internal/updater/quietshift.go --host internal/hub/assets/app.js
     if ($LASTEXITCODE -ne 0) { throw 'QuietShift installation differs from the project or bootstrap' }
     go run ./tools/packbridge $dest dist/qs-bridge.zip
     if ($LASTEXITCODE -ne 0) { throw 'QuietShift packaging failed' }

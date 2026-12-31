@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -27,7 +26,7 @@ type standbyService struct{}
 func (standbyService) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending}
 	running := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptSessionChange}
-	SetPreventSystemSleep(true)
+	SetPreventSystemSleep(!interactiveUserPresent())
 	defer SetPreventSystemSleep(false)
 	changes <- running
 	for request := range requests {
@@ -76,14 +75,18 @@ func RequestStandby(enable bool) error {
 }
 
 func ConfigureStandby(mode string) error {
-	if mode != "install" && mode != "remove" {
+	if !IsCurrentProcessElevated() || (mode != "install" && mode != "remove") {
 		return errors.New("无效的待机服务选项")
 	}
-	root, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	guard, first, err := AcquireSingleInstance(`Global\AirPaneStandbyChange`)
+	if err != nil || !first {
+		return errStandby
+	}
+	defer guard.Release()
+	root, err := serviceRoot()
 	if err != nil {
 		return err
 	}
-	target := filepath.Join(root, "AirPane", "AirPaneStandby.exe")
 	manager, err := mgr.Connect()
 	if err != nil {
 		return err
@@ -95,27 +98,28 @@ func ConfigureStandby(mode string) error {
 	}
 	if service != nil {
 		defer service.Close()
-		if mode == "install" {
-			return nil
-		}
-		state, err := service.Query()
+		cfg, err := service.Config()
 		if err != nil {
 			return err
 		}
-		if state.State != svc.Stopped {
-			if _, err = service.Control(svc.Stop); err != nil {
+		target, err := standbyPath(root, cfg)
+		if err != nil {
+			return err
+		}
+		if mode == "install" {
+			exe, err := os.Executable()
+			if err != nil {
 				return err
 			}
-			deadline := time.Now().Add(6 * time.Second)
-			for state.State != svc.Stopped {
-				if time.Now().After(deadline) {
-					return errors.New("待机服务停止超时")
-				}
-				time.Sleep(100 * time.Millisecond)
-				if state, err = service.Query(); err != nil {
-					return err
-				}
+			a, e1 := standbyDigest(exe)
+			b, e2 := standbyDigest(target)
+			if e1 != nil || e2 != nil || a != b {
+				return errors.New("旧版待机服务需要更新，请使用“更新待机服务”")
 			}
+			return nil
+		}
+		if err = stopStandby(service); err != nil {
+			return err
 		}
 		if err := service.Delete(); err != nil {
 			return err
@@ -133,7 +137,17 @@ func ConfigureStandby(mode string) error {
 	if err != nil {
 		return err
 	}
-	if err := copyFileAtomic(exe, target); err != nil {
+	digest, err := standbyDigest(exe)
+	if err != nil {
+		return err
+	}
+	in, err := os.Open(exe)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	target, err := prepareStandby(root, in, digest)
+	if err != nil {
 		return err
 	}
 	service, err = manager.CreateService(standbyName, target, mgr.Config{
@@ -141,7 +155,6 @@ func ConfigureStandby(mode string) error {
 		DisplayName: "AirPane 登录前保持唤醒", Description: "开机后等待 Windows 登录期间保持电脑唤醒。",
 	}, "--standby-service")
 	if err != nil {
-		_ = os.Remove(target)
 		return err
 	}
 	return service.Close()

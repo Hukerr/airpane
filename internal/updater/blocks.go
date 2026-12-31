@@ -43,10 +43,10 @@ func (c channel) httpSource(cli *http.Client) sourceFunc {
 		bound := maxManifest
 		if block != nil {
 			bound = len(block)
-			if bound == 0 || bound > maxBlock || name == "latest.qsu" {
+			if bound == 0 || bound > maxBlock || name == "latest.qsu" || name == componentFile {
 				return nil, errIntegrity
 			}
-		} else if name != "latest.qsu" {
+		} else if name != "latest.qsu" && name != componentFile {
 			return nil, errIntegrity
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+name, nil)
@@ -55,9 +55,9 @@ func (c channel) httpSource(cli *http.Client) sourceFunc {
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("User-Agent", "AirPane-QuietShift/1")
-		if name == "latest.qsu" {
+		if name == "latest.qsu" || name == componentFile {
 			req.Header.Set("Cache-Control", "no-cache")
-			if etag != "" {
+			if name == "latest.qsu" && etag != "" {
 				req.Header.Set("If-None-Match", etag)
 			}
 		}

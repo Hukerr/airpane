@@ -99,6 +99,10 @@ type Manager struct {
 	ready           *Upgrade
 	stageMu         sync.Mutex
 	sdkCycle        sync.Mutex
+	maintenance     bool // set once before the app scheduler starts
+	standbyChecked  bool // serialized by stageMu
+	standbyPending  bool // protected by mu
+	standbyAuto     bool // pending normal UAC through a protected program
 }
 
 func NewManager() *Manager {

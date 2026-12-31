@@ -2,7 +2,7 @@
 
 package qsbridge
 
-// Adapted from QuietShift Auto v1.0.0-rc.6 auto/native/quietshift.go.
+// Adapted from QuietShift Auto v1.0.0 auto/native/quietshift.go.
 import (
 	"bytes"
 	"context"
@@ -44,6 +44,10 @@ func (o *output) Write(p []byte) (int, error) {
 }
 
 func invoke(ctx context.Context, args []string, manifest []byte, out any) error {
+	return invokeScript(ctx, "start.cjs", args, manifest, out)
+}
+
+func invokeScript(ctx context.Context, script string, args []string, manifest []byte, out any) error {
 	select {
 	case serial <- struct{}{}:
 		defer func() { <-serial }()
@@ -56,7 +60,7 @@ func invoke(ctx context.Context, args []string, manifest []byte, out any) error 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, filepath.Join(dir, "runtime", "node.exe"), append([]string{filepath.Join(dir, "start.cjs")}, args...)...)
+	cmd := exec.CommandContext(ctx, filepath.Join(dir, "runtime", "node.exe"), append([]string{filepath.Join(dir, script)}, args...)...)
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	cmd.Env = []string{}

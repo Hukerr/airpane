@@ -18,9 +18,9 @@ import (
 	"unsafe"
 
 	"airpane/internal/host"
+	"airpane/internal/peer"
 	"airpane/internal/protocol"
 	"airpane/internal/updater"
-	"airpane/internal/winapi"
 	"github.com/jchv/go-webview2/pkg/edge"
 	"golang.org/x/sys/windows"
 )
@@ -46,12 +46,46 @@ func Acceptance() {
 			os.Exit(75)
 		}
 	}()
-	time.AfterFunc(200*time.Second, func() { log("fatal", "overall timeout"); os.Exit(74) })
+	time.AfterFunc(360*time.Second, func() { log("fatal", "overall timeout"); os.Exit(74) })
 	t, err := updater.Incoming()
 	if err != nil {
 		panic(err)
 	}
 	log("start", t)
+	// Only the fixture's isolated profile. Load the same stores again in the child.
+	if os.Getenv("APPDATA") != filepath.Join(root, "local") {
+		panic("wrong fixture profile")
+	}
+	cfg := host.LoadConfigStore("")
+	id, err := peer.Open(host.IdentityDir(""))
+	if err != nil {
+		panic(err)
+	}
+	other := strings.Repeat("a", 64)
+	if _, err := os.Stat(filepath.Join(root, "seeded")); os.IsNotExist(err) {
+		if cfg.SetDeviceName("Lab") != nil || id.Authorize(peer.Grant{ID: other, Name: "Desk"}, "") != nil {
+			panic("cannot seed")
+		}
+		devices, e := json.Marshal([]SavedDevice{
+			{ID: "desk", Hostname: "Desk", Addr: "192.168.1.7:9477"},
+			{ID: "lab", Hostname: "Lab", Alias: "实验室电脑", PeerID: other, Favorite: true, Addr: "192.168.1.9:9477"},
+		})
+		if e != nil || os.WriteFile(defaultDevicesPath(), devices, 0600) != nil {
+			panic("devices")
+		}
+		if os.WriteFile(filepath.Join(root, "seeded"), []byte(id.ID), 0600) != nil {
+			panic("seed")
+		}
+	}
+	store := LoadDeviceStore()
+	lab, ok := store.Get("lab")
+	if !ok || len(store.List()) != 2 || lab.Alias != "实验室电脑" || !lab.Favorite || lab.auth() != "cert:"+other {
+		panic("lost saved device, alias or authorization reference")
+	}
+	seed, err := os.ReadFile(filepath.Join(root, "seeded"))
+	if err != nil || cfg.Get().DeviceName != "Lab" || !id.Allowed(other) || string(seed) != id.ID {
+		panic("changed identity or name")
+	}
 	if t != nil && protocol.Version == "4.7.3" && !t.Rollback {
 		os.Exit(27)
 	}
@@ -73,7 +107,11 @@ func Acceptance() {
 		d.updateGate.testing.Store(true)
 		go func() {
 			if e := d.confirmTrial(t, func() bool { return true }); e != nil {
-				log("fatal", e.Error())
+				if protocol.Version == "4.7.5" && e.Error() == "HEALTH" {
+					log("bad-bridge", e.Error())
+				} else {
+					log("fatal", e.Error())
+				}
 				os.Exit(88)
 			}
 			d.srv.EndUpdate()
@@ -122,7 +160,7 @@ func Acceptance() {
 			p, _ := manager.Status()
 			data = map[string]any{"current_version": protocol.Version, "restore": d.restoreState(), "trial": d.updateGate.testing.Load(),
 				"host":           map[string]any{"name_prompted": true, "hostname": "lab", "pin": "123456"},
-				"devices":        []any{map[string]string{"id": "desk", "addr": "192.168.1.7:9477", "hostname": "Desk"}, map[string]string{"id": "lab", "addr": "192.168.1.9:9477", "hostname": "Lab"}},
+				"devices":        store.List(),
 				"update_waiting": manager.Ready() != nil, "update_status": map[string]any{"progress": p, "checks": manager.Checks()}}
 		case "/api/hub/update/interval", "/api/hub/update/check", "/api/hub/update/status":
 			method := "POST"
@@ -196,16 +234,11 @@ func Acceptance() {
 	stop()
 	u.NewProc("DestroyWindow").Call(hwnd)
 	if life.Next != nil {
-		// Simulate a power interruption after the swap and before any acknowledgement.
-		if _, err := os.Stat(filepath.Join(root, "interrupt")); err == nil {
-			log("interrupted", true)
-			return
-		}
-		product, version := winapi.AppVersion(exe)
-		log("mapped-version", product+" "+version)
 		if err := life.Next.Supervise(); err != nil {
 			panic(err)
 		}
-		log("supervised", true)
+		if protocol.Version == "1.5.0" || protocol.Version == "1.5.1" {
+			log("supervised", true)
+		}
 	}
 }

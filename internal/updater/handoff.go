@@ -4,6 +4,7 @@ package updater
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,9 +39,10 @@ func (s DashboardState) Valid() bool {
 }
 
 type Trial struct {
-	Dashboard DashboardState
-	Version   string
-	Rollback  bool
+	Dashboard  DashboardState
+	Version    string
+	Rollback   bool
+	Components *componentReceipt `json:",omitempty"`
 }
 
 const trialArg = "--quietshift-handoff"
@@ -70,7 +72,9 @@ func (t *Trial) Confirm(healthy func() bool) error {
 	if t == nil || t.Rollback {
 		return nil
 	}
-	if !healthy() {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if !t.Components.healthy(ctx) || !healthy() {
 		return errHealth
 	}
 	if _, err := fmt.Fprintln(os.Stdout, "ready", protocol.Version); err != nil {
@@ -101,6 +105,7 @@ type Activation struct {
 	mark  transaction
 	state DashboardState
 	lock  *winapi.SingleInstanceGuard
+	in    io.WriteCloser
 }
 
 const shiftMutex = `Local\AirPaneQuietShiftInstall`
@@ -130,10 +135,12 @@ func (m *Manager) Activate(s DashboardState) (*Activation, error) {
 		return nil, errBusy
 	}
 	a := &Activation{u: u, state: s, lock: guard}
-	if err = a.swap(); err != nil {
+	if err = a.prepare(); err != nil {
 		guard.Release()
 		m.sdkCycle.Unlock()
-		m.discard(u, err)
+		if !errors.Is(err, errBusy) {
+			m.discard(u, err)
+		}
 		m.stageMu.Unlock()
 		return nil, err
 	}
@@ -143,10 +150,13 @@ func (m *Manager) Activate(s DashboardState) (*Activation, error) {
 	return a, nil
 }
 
-func (a *Activation) swap() error {
+func (a *Activation) prepare() error {
 	u := a.u
 	if !localFile(u.exe) || !localFile(u.candidate) || winapi.CheckUpdateLocation(u.exe) != nil {
 		return os.ErrPermission
+	}
+	if !canReplace(u.exe) {
+		return errBusy
 	}
 	c, err := trustedChannel()
 	if err != nil {
@@ -159,6 +169,16 @@ func (a *Activation) swap() error {
 	img, err := c.decode(raw)
 	if err != nil || img.hash != u.img.hash || sha(raw) != sha(u.raw) || img.serial <= releaseNumber(protocol.Version) {
 		return errIntegrity
+	}
+	if u.set == nil {
+		return errIdentity
+	}
+	group, err := readSmall(filepath.Join(u.dir, "highest.components.qsu"), maxManifest)
+	if err != nil || sha(group) != sha(u.set.raw) {
+		return errIntegrity
+	}
+	if _, err = c.decodeSet(group, img); err != nil {
+		return err
 	}
 	if err = validateImage(u.candidate, img); err != nil {
 		return err
@@ -174,25 +194,22 @@ func (a *Activation) swap() error {
 	if product != "AirPane" || v != protocol.Version {
 		return errIdentity
 	}
+	if err = backupImage(u.exe, u.previous(), oldHash); err != nil {
+		return err
+	}
 	a.mark = transaction{protocol.Version, versionName(img.serial), oldHash, img.hash}
 	marker, _ := json.Marshal(a.mark)
 	if err = commitFile(u.journal(), marker); err != nil {
 		return err
 	}
-	// Windows permits renaming the mapped EXE, but won't overwrite it in
-	// place. Everything stays on the same volume, including the rollback slot.
-	if err = os.Rename(u.exe, u.previous()); err != nil {
-		os.Remove(u.journal())
-		return errBusy
+	if err = os.Rename(u.candidate, u.pending()); err == nil {
+		err = a.arm(false)
 	}
-	if err = os.Rename(u.candidate, u.exe); err != nil {
-		if recoverErr := restoreSlot(u, a.mark); recoverErr != nil {
-			return recoverErr
-		}
+	if err != nil {
 		os.Remove(u.journal())
-		return errBusy
+		os.Remove(u.pending())
 	}
-	return nil
+	return err
 }
 
 func restoreSlot(u *Upgrade, t transaction) error {
@@ -203,26 +220,18 @@ func restoreSlot(u *Upgrade, t transaction) error {
 	if product, v := winapi.AppVersion(u.previous()); product != "AirPane" || v != t.From {
 		return errIdentity
 	}
-	if sum, e := fileHash(u.exe); !os.IsNotExist(e) && (e != nil || sum != t.NewHash) {
+	if sum, e := fileHash(u.exe); e != nil || sum != t.NewHash {
 		return errIntegrity
 	}
-	for i := 0; i < 40; i++ {
-		if err = os.Rename(u.previous(), u.exe); err == nil {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
+	// The backup may itself be the supervisor. Restore from an independent
+	// copy so interruption never consumes our last known-good slot.
+	if err := backupImage(u.previous(), u.pending(), t.OldHash); err != nil {
+		return err
 	}
-	return err
+	return replaceReleased(u.pending(), u.exe)
 }
 
-// Supervise runs in the original process after all old handles, including
-// the daemon singleton, are released. The child is a normal AirPane instance.
-func (a *Activation) Supervise() error {
-	defer a.lock.Release()
-	// On Windows GetFileVersionInfo may resolve this process's still-mapped
-	// image under the old path after a rename. We already checked the new
-	// PE resource on its distinct staging path. Verify the *same bytes* at
-	// the final path and require the child to report the expected version.
+func (a *Activation) trial() error {
 	if sum, err := fileHash(a.u.exe); err == nil && sum == a.mark.NewHash {
 		if err := a.observe(); err == nil {
 			recordDiagnostic("activation", a.mark.To, "OK", 0, "installed")
@@ -259,7 +268,7 @@ func launchTrial(exe string, t Trial) (*exec.Cmd, io.WriteCloser, io.ReadCloser,
 }
 
 func (a *Activation) observe() error {
-	cmd, in, out, err := launchTrial(a.u.exe, Trial{Dashboard: a.state, Version: a.mark.To})
+	cmd, in, out, err := launchTrial(a.u.exe, Trial{Dashboard: a.state, Version: a.mark.To, Components: a.u.set.receipt()})
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,70 @@
+{
+  "format": "quietshift/components/1",
+  "launch": "app",
+  "components": [
+    {
+      "id": "airpane",
+      "role": "app",
+      "version": "release",
+      "files": [
+        "AirPane.exe"
+      ],
+      "requires": {
+        "bridge": "v1.5.2",
+        "host": "v1.5.2"
+      }
+    },
+    {
+      "id": "bridge",
+      "role": "resource",
+      "version": "release",
+      "files": [
+        "qs-bridge.zip"
+      ],
+      "requires": {
+        "sdk": "v1.0.0",
+        "node": "v24.22.3"
+      }
+    },
+    {
+      "id": "sdk",
+      "role": "sdk",
+      "version": "v1.0.0",
+      "files": [
+        "package.json",
+        "start.cjs",
+        "bootstrap/trust.json"
+      ],
+      "requires": {
+        "node": "v24.22.3"
+      }
+    },
+    {
+      "id": "node",
+      "role": "runtime",
+      "version": "v24.22.3",
+      "files": [
+        "runtime/node.exe",
+        "runtime/LICENSE"
+      ]
+    },
+    {
+      "id": "host",
+      "role": "admin",
+      "scope": "machine",
+      "version": "release",
+      "files": [
+        "protected/AirPane.exe"
+      ]
+    },
+    {
+      "id": "standby",
+      "role": "service",
+      "scope": "machine",
+      "version": "release",
+      "files": [
+        "protected/AirPaneStandby.exe"
+      ]
+    }
+  ]
+}

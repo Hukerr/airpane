@@ -111,23 +111,62 @@ function next(old, build) {
   return 'unchanged';
 }
 
+// Existing projects stay on latest.qsu. Opt-in projects advance only the
+// component pointer. Old clients can still receive a final compatible bridge.
+function plan(root) {
+  const groups=require('./components/manifest.cjs');
+  return exists(path.join(root,groups.SPEC)) ? {...groups,name:groups.FILE} : {name:RELEASE,prepare,next};
+}
+
+// Check both signatures and monotonic histories before changing either pointer.
+function decisions(mode,build,read) {
+  const groups=require('./components/manifest.cjs');
+  const grouped=mode.name===groups.FILE;
+  const priorGroup=read(groups.FILE);
+  const priorSingle=read(RELEASE);
+  // A missing build input must not silently put a modern host on the old
+  // single-file channel. An out-of-order job may still be safely ignored.
+  if(!grouped && priorGroup) {
+    if(groups.decode(priorGroup,build.config).version>build.record.version) return {status:'older',list:[]};
+    must(false,'已启用多组件发布，请恢复 quietshift.components.json。');
+  }
+  if(grouped && priorSingle && verified(priorSingle,build.config).version>build.record.version)
+    return {status:'older',list:[]};
+  const active=mode.next(grouped?priorGroup:priorSingle,build);
+  const list=[{name:mode.name,status:active,raw:build.raw}];
+  if(build.legacy) list.push({name:RELEASE,status:next(priorSingle,build.legacy),raw:build.legacy.raw});
+  const status=list.some(p=>p.status==='older')?'older':
+    list.some(p=>p.status==='published')?'published':'unchanged';
+  return {status,list};
+}
+
 async function release(root,tag,output,key) {
   const feed = directory(path.resolve(output));
   const unlock = await claim(feed);
   let tmp;
   try {
     tmp = fs.mkdtempSync(path.join(feed,'.build-'));
-    const build = prepare(root,tag,tmp,key);
-    const latest = path.join(feed,RELEASE);
-    const status = next(exists(latest) ? data(latest,16777216) : null,build);
+    const mode=plan(root);
+    const build = mode.prepare(root,tag,tmp,key);
+    const {status,list}=decisions(mode,build,name=>{
+      const file=path.join(feed,name);
+      return exists(file)?data(file,16777216):null;
+    });
     if (status !== 'older') {
       const codec = require(sdk(build.config.kind)+'/blocks.cjs');
-      const doc = JSON.parse(build.record.body);
+      const doc = build.record.image??JSON.parse(build.record.body);
       codec.copy(doc,[path.join(tmp,'blocks')],path.join(feed,'blocks'));
-      verified(build.raw,build.config,path.join(feed,'blocks'));
-      if (status === 'published') {
+      if(build.record.image) codec.copy(mode.decode(build.raw,build.config).image,[path.join(feed,'blocks')]);
+      else verified(build.raw,build.config,path.join(feed,'blocks'));
+      if(build.legacy) {
+        codec.copy(build.legacy.image,[path.join(tmp,'blocks')],path.join(feed,'blocks'));
+        verified(build.legacy.raw,build.config,path.join(feed,'blocks'));
+      }
+      // A static host cannot rename two files atomically. Expose the complete
+      // target before the migration offer. Retrying the same release is safe.
+      for(const item of list) if(item.status==='published') {
         for (let i=0; ; i++) {
-          try { await wire.commit(latest,build.raw); break; }
+          try { await wire.commit(path.join(feed,item.name),item.raw); break; }
           catch (e) {
             if (process.platform!=='win32' || i===6 || !['EPERM','EBUSY','EACCES'].includes(e.code)) throw e;
             await require('node:timers/promises').setTimeout(15*2**i);
@@ -135,7 +174,7 @@ async function release(root,tag,output,key) {
         }
       }
     }
-    return {status,tag:build.record.tag,sha256:build.record.hash};
+    return {status,tag:build.record.tag,sha256:build.record.hash,legacySha256:build.legacy?.record.hash};
   } finally {
     try { if (tmp) fs.rmSync(tmp,{recursive:true,force:true,maxRetries:4}); }
     finally { await unlock(); }
@@ -146,17 +185,25 @@ function bundle(root,tag,output,key) {
   const dest = fresh(output);
   const tmp = fs.mkdtempSync(path.join(path.dirname(dest),'.auto-'));
   try {
-    const build = prepare(root,tag,tmp,key);
-    fs.renameSync(path.join(tmp,RELEASE),path.join(tmp,'base.qsu'));
-    fs.renameSync(path.join(tmp,'blocks'),path.join(tmp,'base.qsapp.blocks'));
-    fs.writeFileSync(path.join(tmp,'base.qsapp'),build.record.body);
+    const build = plan(root).prepare(root,tag,tmp,key,true);
+    const grouped=Boolean(build.record.image);
+    if(grouped) fs.writeFileSync(path.join(tmp,'component-base.qsu'),build.raw,{flag:'wx',flush:true});
+    else {
+      fs.renameSync(path.join(tmp,RELEASE),path.join(tmp,'base.qsu'));
+      fs.writeFileSync(path.join(tmp,'base.qsapp'),build.record.body);
+    }
+    fs.renameSync(path.join(tmp,'blocks'),path.join(tmp,grouped?'component-base.blocks':'base.qsapp.blocks'));
     save(path.join(tmp,CONFIG),build.config);
     install.checked(build.config,build.config.sdk);
     if(build.config.checkInterval!==undefined) duration(build.config.checkInterval);
     must(build.config.checksUI===undefined || typeof build.config.checksUI==='boolean','checksUI 需要布尔值。');
     install.copy(tmp);
+    if(grouped) {
+      install.copyComponents(tmp);
+      require('./components/slots.cjs').seedMachine(tmp,build.record);
+    }
     fs.renameSync(tmp,dest);
     return {tag:build.record.tag,output:dest,entry:'start.cjs',sha256:build.record.hash};
   } finally {fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5});}
 }
-module.exports = {setup,prepare,next,bundle,release,loadKey,defaultKey};
+module.exports = {setup,prepare,next,plan,decisions,bundle,release,loadKey,defaultKey};

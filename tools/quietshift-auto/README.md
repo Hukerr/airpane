@@ -27,13 +27,19 @@
 
 应用应提供可序列化的草稿、选区等状态，在写数据库、支付或处理独占操作时报告忙碌，并在恢复失败时拒绝接管。已提交的数据、数据库迁移和长任务归业务程序管理。只把运行时依赖放在安装端，勿把私钥交给客户端。
 
+## 可选　应用与原生组件一起更新
+
+从 RC7 起支持 Windows 和 Linux 的原生组件集合。已有 `tauri` 项目增加 `quietshift.components.json` 后，`bundle` 会生成 `component-base.qsu`，`release` 和 `github` 会发布 `components.qsu`。安装后执行 `node quietshift-auto doctor --installed ../my-app --expect components` 核对产物。没有组件清单的原有项目继续使用单宿主方式。
+
+机器文件只由安装器预置的授权程序或受信服务写入，普通 GUI 保持标准用户权限。旧客户端需要先确认能否委派启动，必要时通过一次签名迁移安装引入新入口。不要把下载缓存里的程序直接交给 UAC。请先读[设计与权限要求](components/DESIGN.md)和[完整接入示例](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/components.md)。
+
 ## 可选　设置应用检查间隔
 
 RC5 起，新项目给 `init` 加 `--interval 15m --checks-ui`。前者设置默认间隔，后者允许活动窗口读写用户偏好。设置页面由应用自己提供。老项目替换工具目录，保留原密钥与配置，用 `node quietshift-auto checks 5m` 指定应用默认值。需要窗口接口时在 `quietshift.auto.json` 中加 `"checksUI": true`。随可信安装包分发一次新启动器。
 
 用户在**安装目录**运行 `node start.cjs checks 1m` 即可立即改成 1 分钟。也可选 `30s`、`6h`、`off` 或 `default`。标准 Auto 运行中会读取修改，无需重启。关闭应用检查后仍能手动检查，已启用的 SDK 仍按自己的计划检查。
 
-[完整示例与恢复策略](https://github.com/Hukerr/QuietShift/blob/main/docs/checks.md) · [Rust / Go 接口](https://github.com/Hukerr/QuietShift/blob/main/auto/native/README.md)
+[完整示例与恢复策略](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/checks.md) · [Rust / Go 接口](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/README.md)
 
 ## 可选　让 QuietShift 独立更新
 
@@ -44,11 +50,11 @@ node quietshift-auto sdk compatible
 node quietshift-auto sdk status
 ```
 
-策略可换成 `patch`、精确版本（如 `1.0.2`）或 `off`，默认关闭。启用后，RC6 标准启动器在启动时检查一次，以后默认每小时检查。检测到断网时暂停，恢复后补查。连续的联网通知会合并。检查失败保留可用版本并写入本地日志，后台不弹窗。
+策略可换成 `patch`、精确版本（如 `1.0.2`）或 `off`，默认关闭。启用后，1.0.0 标准启动器在启动时检查一次，以后默认每小时检查。检测到断网时暂停，恢复后补查。连续的联网通知会合并。检查失败保留可用版本并写入本地日志，后台不弹窗。
 
 SDK 检查频率只由开发者设置。新项目可以在 `init` 命令上追加 `--sdk compatible --sdk-interval 30m`。已有项目在打包前执行 `node quietshift-auto sdk interval 30m`，用 `node quietshift-auto sdk interval default` 恢复一小时。`quietshift.auto.json` 中的 `sdkInterval` 可以省略，支持 1 秒至 168 小时的正整数时长，例如 `30s`、`30m`、`2h`。修改间隔不会开启 SDK 更新。`--checks-ui` 和用户的 `checks` 设置只影响应用。旧安装请通过可信安装渠道更新一次引导器。
 
-SDK 从独立的 GitHub 端点下载，使用内置的 QuietShift 官方公钥验签。这意味着允许运行官方签署的代码。空闲时接手更新检查，完整宿主在下次启动加载。启动或接管验证失败会尝试回退。跨主版本、引导器和 Node 仍需安装包更新。[详细范围](https://github.com/Hukerr/QuietShift/blob/main/docs/sdk-updates.md) · [Rust / Go 原生更新器](https://github.com/Hukerr/QuietShift/blob/main/auto/native/README.md)
+SDK 从独立的 GitHub 端点下载，使用内置的 QuietShift 官方公钥验签。这意味着允许运行官方签署的代码。空闲时接手更新检查，完整宿主在下次启动加载。启动或接管验证失败会尝试回退。跨主版本、引导器和 Node 仍需安装包更新。[详细范围](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/sdk-updates.md) · [Rust / Go 原生更新器](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/README.md)
 
 ## 2　配置一次签名
 

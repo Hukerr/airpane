@@ -221,6 +221,18 @@ func ensureHostDirectory(dir, policy string) error {
 	if err := windows.CreateDirectory(p, &sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return err
 	}
+	return checkDirectoryPolicy(dir, policy)
+}
+
+func checkDirectoryPolicy(dir, policy string) error {
+	want, err := windows.SecurityDescriptorFromString(policy)
+	if err != nil {
+		return err
+	}
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
 	attr, err := windows.GetFileAttributes(p)
 	if err != nil {
 		return err

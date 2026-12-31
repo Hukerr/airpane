@@ -1,5 +1,5 @@
 'use strict';
-// Windows. Supply a clean copy of github.com/Hukerr/QuietShift v1.0.0-rc.6.
+// Windows. Supply a clean copy of github.com/Hukerr/QuietShift v1.0.0.
 // Never run the developer's build, access a real account or change a repository.
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const assert = require('node:assert/strict'), crypto = require('node:crypto');
@@ -12,7 +12,16 @@ for (const k of ['QUIETSHIFT_SIGNING_KEY','GH_TOKEN','GITHUB_TOKEN','GIT_INDEX_F
 delete process.env.QUIETSHIFT_SIGNING_KEY;
 const run = (cwd,file,...args) => execFileSync(file,args,{cwd,env,windowsHide:true,encoding:'utf8',timeout:150000}).trim();
 assert.equal(process.platform,'win32');
-assert.equal(run(quiet,'git','rev-parse','HEAD'),'42f4256f4888c010766d363f4434f0eb3e46a445');
+assert.equal(run(quiet,'git','rev-parse','HEAD'),'61f3905d5c3d5ed1277aeb6b1a4177b7600259a9');
+const migrationSources={
+  '1.5.0':'3301ec58dd73790be5a0a1b6eb2f00b732c60bfa',
+  '1.5.1':'72f034e114c245959947df86988223ff88dcb41d'
+};
+const migration=process.argv[3];
+const migrating=migration!==undefined;
+const previousVersion=migration==='--migrate'?'1.5.1':migration?.split('=')[1];
+assert.ok(!migrating || (/^--migrate(?:=1\.5\.[01])?$/.test(migration) && Object.hasOwn(migrationSources,previousVersion)));
+const legacyCommit=migrationSources[previousVersion];
 assert.equal(run(quiet,'git','status','--porcelain','--','auto'),'');
 const pack = require(path.join(quiet,'auto/maintainer/pack.cjs'));
 const tmp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'AirPane-QS-test-'));
@@ -32,9 +41,26 @@ let child;
 function prepare() {
   for (const folder of [source,client,local]) fs.mkdirSync(folder);
   write(trace,'');
-  for (const name of ['cmd','internal','tools','winres','go.mod','go.sum','bridge_dev.go','bridge_release.go','quietshift.go','quietshift.auto.json','quietshift.project.json']) {
+  for (const name of ['cmd','internal','tools','winres','go.mod','go.sum','bridge_dev.go','bridge_release.go','quietshift.go','quietshift.auto.json','quietshift.project.json','quietshift.components.json']) {
     fs.cpSync(path.join(repo,name),path.join(source,name),{recursive:true,filter:file=>!file.endsWith('_test.go')});
   }
+  if(migrating) {
+    // Build the previous updater and bootstrap from the original tagged sources.
+    const prior=path.join(tmp,'prior');
+    fs.mkdirSync(prior);
+    run(repo,'git','archive','-o',path.join(tmp,'v151.tar'),legacyCommit);
+    run(prior,'tar','-xf','../v151.tar');
+    adapt(prior);
+  }
+  adapt(source);
+  git('init','-q');
+  git('init','-q','--bare',origin);
+  git('remote','add','origin',origin);
+  const winres = path.join(run(source,'go','env','GOMODCACHE'),'github.com','tc-hib','go-winres@v0.3.3');
+  if (!fs.existsSync(winres)) run(source,'go','mod','download','github.com/tc-hib/go-winres@v0.3.3');
+  run(winres,'go','build','-mod=readonly','-o',path.join(tmp,'winres.exe'),'.');
+}
+function adapt(source) {
   const file = n=>path.join(source,n);
   const config = file('quietshift.auto.json');
   save(config,{...json(config),publicKey:spki(developer)});
@@ -46,25 +72,44 @@ function prepare() {
   const entry = file('cmd/airpane/main.go');
   const original = read(entry);
   assert.equal(original.split('func main() {').length,2);
-  write(entry, original.replace('func main() {','func main() { hub.Acceptance() }\nfunc unusedOriginalMain() {'));
+  const supervisor=file('internal/updater/supervisor.go');
+  let start='hub.Acceptance()';
+  if(fs.existsSync(supervisor)) {
+    start=`if ok,err:=updater.RunSupervisor();ok {
+      root:=os.Getenv("AIRPANE_ACCEPTANCE")
+      if root=="" {os.Exit(1)}
+      event:="supervised"
+      if err!=nil { event="fatal" } else if _,e:=os.Stat(filepath.Join(root,"interrupt"));e==nil{event="interrupted"}
+      f,_:=os.OpenFile(filepath.Join(root,"events.ndjson"),os.O_APPEND|os.O_WRONLY,0600)
+      fmt.Fprintf(f,"{\\\"event\\\":%q,\\\"value\\\":%q,\\\"pid\\\":%d}\\n",event,fmt.Sprint(err),os.Getpid())
+      f.Close()
+      return
+    }; hub.Acceptance()`;
+    const code=read(supervisor);
+    assert.ok(code.includes('return a.trial()'));
+    // Simulate sudden loss of the temporary supervisor after the atomic
+    // replacement, before launching or confirming the new image.
+    write(supervisor,code.replace('return a.trial()',`if _,e:=os.Stat(filepath.Join(os.Getenv("AIRPANE_ACCEPTANCE"),"interrupt"));e==nil{return nil};return a.trial()`));
+  }
+  write(entry, original.replace('func main() {','func main() { '+start+' }\nfunc unusedOriginalMain() {'));
   for (const [from,to] of [
     ['desktop.go.in','internal/hub/acceptance.go'],['feed.go.in','internal/updater/acceptance.go'],
     ['driver.js','internal/hub/assets/accept.js']
-  ]) fs.copyFileSync(path.join(__dirname,from),file(to));
+  ]) {
+    // The pre-1.5.1 sourceFunc accepted a byte limit instead of a block
+    // buffer. Use that release's file transport without touching its updater.
+    const fixture=from==='feed.go.in' && source===path.join(tmp,'prior')
+      ? file('tests/quietshift/feed.go.in') : path.join(__dirname,from);
+    fs.copyFileSync(fixture,file(to));
+  }
   for (const name of ['lan.js','theme.css']) fs.copyFileSync(file('internal/ui/'+name),file('internal/hub/assets/accept-'+name));
   // Never contend with the user's singleton or any updater in a separate test.
   const handoff = file('internal/updater/handoff.go');
   write(handoff,read(handoff).replace('AirPaneQuietShiftInstall','Test-'+path.basename(tmp)));
   fs.mkdirSync(file('dist'));
   run(source,'pwsh','-NoProfile','-File','tools/build-bridge.ps1');
-  git('init','-q');
-  git('init','-q','--bare',origin);
-  git('remote','add','origin',origin);
-  const winres = path.join(run(source,'go','env','GOMODCACHE'),'github.com','tc-hib','go-winres@v0.3.3');
-  if (!fs.existsSync(winres)) run(source,'go','mod','download','github.com/tc-hib/go-winres@v0.3.3');
-  run(winres,'go','build','-mod=readonly','-o',path.join(tmp,'winres.exe'),'.');
 }
-function build(version) {
+function build(version,source=path.join(tmp,'src')) {
   const proto=path.join(source,'internal/protocol/protocol.go');
   write(proto,read(proto).replace(/(Version\s*=\s*)"[^"]+"/,'$1"'+version+'"'));
   fs.copyFileSync(proto,path.join(tmp,version+'.go'));
@@ -101,7 +146,8 @@ function publish(version,bin) {
     const variables={...env,GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:repo,GITHUB_EVENT_NAME:type,
       GITHUB_SHA:git('rev-parse','HEAD'),GITHUB_REF_NAME:tag,GITHUB_REF:ref,GITHUB_EVENT_PATH:event,
       QUIETSHIFT_SIGNING_KEY:developer.privateKey.export({type:'pkcs8',format:'pem'})};
-    return execFileSync(process.execPath,['tools/publish-quietshift.cjs',meta],
+    const publisher=version===previousVersion?path.join(tmp,'prior','tools','publish-quietshift.cjs'):'tools/publish-quietshift.cjs';
+    return execFileSync(process.execPath,[publisher,meta],
       {cwd:source,env:variables,encoding:'utf8',timeout:90000,windowsHide:true});
   }
   assert.match(deliver('push'),/status: 'published'/);
@@ -110,6 +156,18 @@ function publish(version,bin) {
   const next=path.join(tmp,'next-'+version);
   git('clone','-q','--single-branch','-b','quietshift-updates',origin,next);
   fs.renameSync(next,feed);
+  const file=path.join(feed,'components.qsu');
+  if(version===previousVersion) {
+    assert.equal(fs.existsSync(file),false);
+  } else {
+    const cfg=json(path.join(source,'quietshift.auto.json'));
+    const row=require(path.join(source,'tools/quietshift-auto/components/manifest.cjs')).decode(fs.readFileSync(file),cfg);
+    assert.equal(row.tag,tag);
+    assert.equal(row.components.length,6);
+    assert.ok(row.system.files.length===2 && row.system.files.every(f=>f.sha256===hash(bin)));
+    assert.equal(row.image.entries.length,9);
+    console.log('Verified 6 components, 9 files and protected signature',row.tag,row.hash);
+  }
 }
 function sendSDK(version,mode='good') {
   const dir=path.join(tmp,'sdk');
@@ -169,11 +227,11 @@ async function checkSDK(v,mode,expected,failed=false,reconnect=false) {
   const info=JSON.parse(execFileSync(path.join(dir,'runtime','node.exe'),['start.cjs','sdk'],{
     cwd:dir,encoding:'utf8',windowsHide:true,timeout:10000,env:{...env,LOCALAPPDATA:local,APPDATA:local}
   }));
-  assert.equal(info.current,expected);
+  assert.equal(info.current||info.bundled,expected);
   assert.equal(info.policy,'compatible');
   if(mode==='badProbe') assert.equal(info.blocked,v);
   if(v==='1.2.1') assert.equal(info.previous,'1.1.0');
-  console.log('SDK',v,mode,'active',info.current,'blocked',info.blocked,'PID',seen.pid);
+  console.log('SDK',v,mode,'active',info.current||info.bundled,'blocked',info.blocked,'PID',seen.pid);
   return seen.value;
 }
 const mark=f=>write(path.join(tmp,f),'1');
@@ -195,9 +253,64 @@ async function selectInterval(choice) {
   return snapshot.value;
 }
 
+function userHashes(){
+  return ['host.json','host.json.identity/identity.key','host.json.identity/authorized.json','devices.json'].map(n=>hash(path.join(local,'AirPane',n)));
+}
+async function migrate() {
+  prepare();
+  const target=read(path.join(source,'internal/protocol/protocol.go')).match(/Version\s*=\s*"(\d+\.\d+\.\d+)"/)[1];
+  const auto=previousVersion==='1.5.0';
+  const old=build(previousVersion,path.join(tmp,'prior')),next=build(target);
+  fs.copyFileSync(old,exe);
+  publish(previousVersion,old);
+  mark('draft'); mark('busy'); launch();
+  await until('ui',v=>v.draft && v.interval==='default');
+  await until('schedule',v=>v.last_success_at && !v.checking);
+  const saved=userHashes();
+  const pref=auto?'1m':'off';
+  const choice=await selectInterval(pref);
+  await network('0');
+  fs.renameSync(feed,path.join(tmp,'old-feed'));
+  publish(target,next);
+  assert.equal(hash(exe),hash(old));
+  const from=events().length;
+  if(!auto) write(path.join(tmp,'interval'),'manual');
+  else {
+    const request=await until('request',()=>true,from,76000);
+    assert.ok(request.value>=choice.last_success_at+59998);
+    console.log('Automatic application check, ms since previous success',request.value-choice.last_success_at);
+  }
+  await until('ui',v=>v.waiting&&v.draft,from,45000);
+  assert.deepEqual(userHashes(),saved);
+  clear('draft');
+  await until('switch',v=>!v.ok);
+  clear('busy');
+  await until('committed',()=>true,from,45000);
+  verifyUI(await until('finished',()=>true,from),target);
+  await until('supervised',()=>true,from);
+  assert.equal(hash(exe),hash(next));
+  assert.equal(hash(path.join(cache,'previous.exe')),hash(old));
+  const localBridge=path.join(local,'Programs','AirPane','QuietShift');
+  const versions=fs.readdirSync(localBridge).map(n=>json(path.join(localBridge,n,'qs-bridge','package.json')).version);
+  assert.deepEqual(versions.sort(),['1.0.0','1.0.0-rc.6']);
+  assert.deepEqual(userHashes(),saved);
+  console.log('Migrated',previousVersion,'→',target,'RC6 → stable, config, devices, pairing and key unchanged');
+  await pause(600);
+  const at=events().length;
+  sendSDK('1.0.1');
+  launch();
+  await until('ui',v=>v.interval===pref,at);
+  await until('sdk',s=>s.active==='1.0.1',at);
+  if(auto) await until('schedule',s=>s.last_success_at && !s.checking && s.interval_ms===60000,at);
+  else assert.ok(!events().slice(at).some(e=>e.event==='request'));
+  assert.deepEqual(userHashes(),saved);
+  assert.equal(hash(exe),hash(next));
+  console.log('Cold start with inherited',pref,'SDK updated independently to 1.0.1,',auto?'application schedule preserved':'no application requests');
+  console.log('PASS');
+}
 async function exercise() {
   prepare();
-  const old=build('4.7.1'), next=build('4.7.2'), bad=build('4.7.3'), interrupted=build('4.7.4');
+  const old=build('4.7.1');
   fs.copyFileSync(old,exe);
   mark('draft'); mark('busy');
   launch();
@@ -245,6 +358,12 @@ async function exercise() {
   const sdkStarts=()=>events().filter(e=>e.event==='sdk-start').length;
   const idleSDK=sdkStarts();
   publish('4.7.1',old);
+  // A real second bundle generation, with the same trusted SDK and Node.
+  // Only the disposable developer setting changes between these builds.
+  const changed=JSON.parse(run(source,process.execPath,'tools/quietshift-auto','sdk','interval','4s'));
+  assert.equal(changed.intervalMs,4000);
+  run(source,'pwsh','-NoProfile','-File','tools/build-bridge.ps1');
+  const next=build('4.7.2'), bad=build('4.7.3'), interrupted=build('4.7.4');
   let from=events().length;
   write(path.join(tmp,'interval'),'manual');
   const manual=await until('schedule',s=>s.last_success_at && !s.checking,from);
@@ -283,6 +402,37 @@ async function exercise() {
   await until('progress',p=>p.stage==='error'&&p.error.includes('平台'));
   assert.equal(hash(exe),hash(old));
   write(file,manifest);
+  const group=path.join(feed,'components.qsu'), original=fs.readFileSync(group);
+  const wire=original.subarray(64);
+  const split=wire.indexOf(123);
+  assert.ok(split>0);
+  const altered=(edit)=>{
+    const doc=JSON.parse(wire.subarray(split));
+    edit(doc);
+    const changed=Buffer.concat([wire.subarray(0,split),Buffer.from(JSON.stringify(doc))]);
+    return Buffer.concat([crypto.sign(null,changed,developer.privateKey),changed]);
+  };
+  async function deny(bytes,why) {
+    const at=events().length;
+    write(group,bytes);
+    mark('check');
+    await until('progress',p=>p.stage==='error'&&p.error.includes(why),at);
+    assert.equal(hash(exe),hash(old));
+    assert.ok(!events().slice(at).some(e=>e.event==='block'));
+    assert.equal(fs.existsSync(path.join(cache,'trial.json')),false);
+  }
+  await deny(altered(doc=>doc.components.pop()),'平台');
+  await deny(altered(doc=>doc.components[4].scope='user'),'平台');
+  await deny(altered(doc=>doc.components[1].version='v4.7.1'),'平台');
+  await deny(altered(doc=>doc.authorization=Buffer.alloc(64).toString('base64')),'签名');
+  const impossible=altered(doc=>doc.components[0].requires.bridge='v4.7.3');
+  const decode=require(path.join(source,'tools/quietshift-auto/components/manifest.cjs')).decode;
+  assert.throws(()=>decode(impossible,json(path.join(source,'quietshift.auto.json'))),/最低版本/);
+  await deny(impossible,'平台');
+  await deny(altered(doc=>doc.image.entries[8][1].sha256='9'.repeat(64)),'文件校验');
+  console.log('Blocked invalid protected authorization, incompatible minimum and mixed image before download');
+  write(group,original);
+  await pause(300);
   // Damage all available blocks, including the first one the client needs.
   const blocks=path.join(feed,'blocks');
   const cached=path.join(cache,'blocks');
@@ -293,17 +443,30 @@ async function exercise() {
     const bytes=fs.readFileSync(path.join(aside,name));bytes[0]^=1;
     write(path.join(blocks,name),bytes);
   }
+  const beforeCorruption=events().length;
   mark('check');
-  await until('progress',p=>p.stage==='error'&&p.error.includes('文件校验'));
+  await until('progress',p=>p.stage==='error'&&p.error.includes('文件校验'),beforeCorruption);
   assert.equal(hash(exe),hash(old));
   assert.equal(fs.readdirSync(cached).length,0);
   fs.renameSync(blocks,path.join(tmp,'blocks-bad'));
   fs.renameSync(aside,blocks);
   console.log('Rejected bad signature, signed wrong app ID and corrupt blocks');
   clear('auto-v1.qsu');
+  mark('interrupt-download');
+  mark('check');
+  const stopped=await until('interrupted-download');
+  await until('progress',p=>p.stage==='error'&&p.error.includes('更新源'));
+  const firstBlock=read(path.join(tmp,'first-block'));
+  assert.equal(hash(path.join(cache,firstBlock)),path.basename(firstBlock,'.qsb'));
+  assert.equal(hash(exe),hash(old));
+  clear('interrupt-download');
+  const resume=events().length;
   mark('check');
   await until('ui',v=>v.waiting&&v.draft);
+  const requested=events().slice(resume).filter(e=>e.event==='block').map(e=>e.value);
+  assert.ok(requested.includes(stopped.value)&&!requested.includes(firstBlock));
   assert.equal(hash(exe),hash(old));
+  console.log('Resumed verified block cache without refetch, remaining requests',requested.length);
   await pause(1500);
   assert.equal(events().filter(e=>e.event==='switch').length,0);
   clear('draft');
@@ -311,11 +474,15 @@ async function exercise() {
   assert.equal(hash(exe),hash(old));
   clear('busy');
   await until('committed');
-  console.log('Supervisor PE after rename',events().find(e=>e.event==='mapped-version')?.value);
+  console.log('Old host exited, signed image activated by temporary supervisor');
   verifyUI(await until('finished'),'4.7.2');
   await until('supervised');
   assert.equal(hash(exe),hash(next));
   assert.equal(hash(path.join(cache,'previous.exe')),hash(old));
+  const installed=path.join(local,'Programs','AirPane','QuietShift');
+  const plans=fs.readdirSync(installed).map(n=>json(path.join(installed,n,'qs-bridge','quietshift.auto.json')).sdkInterval);
+  assert.deepEqual(plans.sort(),['3s','4s']);
+  console.log('New bridge installed, previous bridge retained, both test plans verified');
   assert.equal(events().filter(e=>e.event==='switch'&&e.value.ok).length,1);
   await pause(600);
   fs.renameSync(feed,path.join(tmp,'old-feed'));
@@ -355,9 +522,30 @@ async function exercise() {
   assert.ok(fs.existsSync(path.join(cache,'rejected-4.7.4.json')));
   assert.equal(fs.existsSync(path.join(cache,'trial.json')),false);
   console.log('Unconfirmed EXE recovered on next startup',recovery.pid,recovery.version);
+  await until('supervised',()=>true,at);
+  await pause(600);
+  // All signatures must be valid. Fail only when the newly installed
+  // component is actually probed by the application during probation.
+  fs.renameSync(feed,path.join(tmp,'interrupted-feed'));
+  const script=path.join(source,'tools','component-check.cjs');
+  const patched=read(script).replace("if (mode==='probe') {", "if (mode==='probe') { throw Error('fixture: unavailable bootstrap');");
+  assert.notEqual(patched,read(script));
+  write(script,patched);
+  run(source,'pwsh','-NoProfile','-File','tools/build-bridge.ps1');
+  const badBridge=build('4.7.5');
+  publish('4.7.5',badBridge);
+  at=events().length;
+  launch();
+  await until('bad-bridge',(_,e)=>e.version==='4.7.5',at,45000);
+  verifyUI(await until('finished',()=>true,at),'4.7.2');
+  await until('supervised',()=>true,at);
+  assert.equal(hash(exe),hash(next));
+  assert.ok(fs.existsSync(path.join(cache,'rejected-4.7.5.json')));
+  assert.equal(fs.existsSync(path.join(cache,'trial.json')),false);
+  console.log('Signed but unhealthy bridge rejected and previous application restored');
   console.log('PASS');
 }
-exercise().catch(err=>{
+(migrating?migrate():exercise()).catch(err=>{
   console.error(err,events().filter(e=>e.event!=='sdk').slice(-12));process.exitCode=1;
 }).finally(async()=>{
   if(child && child.exitCode===null) {

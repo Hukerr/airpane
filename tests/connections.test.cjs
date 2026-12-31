@@ -142,6 +142,47 @@ test('QuietShift blocks handoff while saving, retains the acknowledged setting o
   assert.match(element('checkIntervalHint').textContent,/离线/);
 });
 
+test('only application checks reach desktop UI, including 6h and off', () => {
+  for(const name of ['hub','client','filesui']){
+    for(const file of ['app.js','index.html']){
+      const body=fs.readFileSync(path.join(__dirname,'..','internal',name,'assets',file),'utf8');
+      assert.doesNotMatch(body,/QuietShift|\bsdk\b|sdk(?:interval|state|status|_)/i);
+    }
+  }
+  const {context,element}=hub();
+  const base = { default_interval: '15m', online:true, enabled:true, choice:'6h', interval_ms:21600000, revision:1 };
+  context.renderCheckInterval(base);
+  assert.equal(element('checkInterval').value,'6h');
+  context.renderCheckInterval({...base,enabled:false,choice:'off',revision:2});
+  assert.equal(element('checkInterval').value,'off');
+});
+
+test('standby maintenance waits for edits and only retries from settings after a decline',async()=>{
+  const {context,element,model,calls}=hub();
+  context.document.body={};
+  model.hostSnap={ pin:'',sessions:[],standby:true };
+  const gate=vm.runInContext('shift',context);
+  gate.standby=true;
+  gate.lastInput=0;
+  element('deviceSearch').value='draft';
+  await context.handoffWhenIdle();
+  assert.equal(calls.length,0);
+  element('deviceSearch').value='';
+  await context.handoffWhenIdle();
+  await context.handoffWhenIdle();
+  assert.equal(gate.frozen,false);
+  assert.deepEqual(calls.map(v=>v.route),['/api/hub/update/idle']);
+  const button=element('btnStandbyUpdate');
+  context.renderHostViews();
+  assert.ok(button.classList.contains('hidden'));
+  model.standbyPending=true;
+  context.renderHostViews();
+  assert.equal(button.classList.contains('hidden'),false);
+  context.refreshState=async()=>{};
+  await button.click({currentTarget:button});
+  assert.deepEqual(structuredClone(calls.at(-1)),{route:'/api/hub/host/standby-update',request:{confirm:true}});
+});
+
 test('QuietShift never takes an editor, credentials or active work through handoff', async () => {
   const { context, element, model, dev, calls } = hub();
   context.document.body = {};

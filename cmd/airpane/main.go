@@ -49,6 +49,26 @@ func initCrashLog() {
 }
 
 func main() {
+	// Offline inspection of the final, unmodified binary. This never enters
+	// the daemon, acquires its singleton, inspects LAN or changes settings.
+	if len(os.Args) == 2 && os.Args[1] == "--verify-update-bundle" {
+		if err := updater.VerifyBundle(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if handled, err := updater.RunStandbyMaintenance(); handled {
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if handled, err := updater.RunSupervisor(); handled {
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	_ = winapi.AsOrdinary(func() error { initCrashLog(); return nil })
 	winapi.EnablePerMonitorDPI()
 
@@ -64,6 +84,7 @@ func main() {
 	controlOwner := flag.Int("control-owner", 0, "内部参数：请求权限切换的本机进程")
 	controlSwitch := flag.Bool("control-switch", false, "内部参数：切换本机托盘权限")
 	standbyService := flag.Bool("standby-service", false, "Windows 登录前保持唤醒服务")
+	standbyOwner := flag.Int("standby-owner", 0, "内部参数：待机服务维护请求")
 	standbyConfig := flag.String("configure-standby", "", "安装或移除登录前待机服务")
 
 	// Host daemon overrides
@@ -134,6 +155,12 @@ func main() {
 	if *standbyService {
 		if err := winapi.RunStandby(); err != nil {
 			log.Fatal(err)
+		}
+		return
+	}
+	if *standbyConfig == "upgrade" || *standbyOwner != 0 {
+		if *standbyConfig != "upgrade" || *standbyOwner <= 0 || flag.NFlag() != 2 || flag.NArg() != 0 || updater.InstallLegacyStandby(*standbyOwner) != nil {
+			os.Exit(1)
 		}
 		return
 	}

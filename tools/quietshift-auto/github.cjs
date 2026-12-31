@@ -6,7 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
 const {BRANCH,RELEASE,json,must,settings,sha,serial} = require('./common.cjs');
-const {prepare,next} = require('./publish.cjs');
+const {plan,decisions} = require('./publish.cjs');
+const {FILE}=require('./components/manifest.cjs');
 const ref = 'refs/heads/'+BRANCH;
 const oid = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 
@@ -29,9 +30,21 @@ function deliver(root, event) {
   return deliverVerified(root,tag,root);
 }
 
-// As in WinDeck, keep Git's worktree independent of the verified release artifact.
-function deliverVerified(root, tag, payload) {
+// Applications may use their own signing, scanning and release approval gates.
+// The caller verifies the release event and the digest of every input first.
+// Never use a source file in place of a missing approved build artifact.
+// The Git transport can be disposable. In that case the producer supplies
+// its trusted source tree separately, never inferring policy from the payload.
+function deliverVerified(transport,tag,payload,project=transport,afterPrepare) {
   serial(tag);
+  const config=settings(project);
+  must(config.repository,'未设置公开仓库。');
+  const same=require('node:util').isDeepStrictEqual;
+  const mode=plan(project);
+  must(mode.name===plan(payload).name && same(config,settings(payload)) &&
+    ['quietshift.project.json',...(mode.name===FILE?['quietshift.components.json']:[])].every(
+      file=>same(json(path.join(project,file)),json(path.join(payload,file)))),
+    '已验收产物与发布仓库的应用身份或清单不一致。');
   // TEMP can contain a Windows 8.3 alias. Use the physical parent for our
   // own staging area. All application and resource path checks still apply.
   const tmp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'qs-publish-'));
@@ -41,11 +54,13 @@ function deliverVerified(root, tag, payload) {
       GIT_AUTHOR_NAME:'QuietShift',GIT_AUTHOR_EMAIL:'quietshift@users.noreply.github.com',
       GIT_COMMITTER_NAME:'QuietShift',GIT_COMMITTER_EMAIL:'quietshift@users.noreply.github.com'};
     function git(args, input, bytes=false) {
-      const r = spawnSync('git',args,{cwd:root,input,env,windowsHide:true,timeout:120000,maxBuffer:32*1024*1024});
+      const r = spawnSync('git',args,{cwd:transport,input,env,windowsHide:true,timeout:120000,maxBuffer:32*1024*1024});
       must(r.status===0,'Git '+args[0]+' 未完成，请检查权限、分支保护或网络。');
       return bytes ? r.stdout : r.stdout.toString('utf8').trim();
     }
-    const build = prepare(payload,tag,tmp);
+    const build = mode.prepare(payload,tag,tmp);
+    // AirPane keeps one self-contained executable for both signed formats.
+    if(afterPrepare) afterPrepare(build);
     function remote() {
       const line = git(['ls-remote','--heads','origin',ref]);
       if (!line) return null;
@@ -75,14 +90,15 @@ function deliverVerified(root, tag, payload) {
           const [header,name] = row.split('\t');
           const [mode,kind,id] = header.split(' ');
           must(mode==='100644' && kind==='blob' && oid.test(id) &&
-            (name===RELEASE || /^blocks\/[0-9a-f]{64}\.qsb$/.test(name)) && !tree.has(name),
+            (name===RELEASE || name===FILE || /^blocks\/[0-9a-f]{64}\.qsb$/.test(name)) && !tree.has(name),
           '保留分支包含无关资源，拒绝修改。');
           tree.set(name,id);
         }
-        must(tree.has(RELEASE),'保留分支缺少已签名的更新清单。');
-        const status = next(git(['cat-file','blob',tree.get(RELEASE)],undefined,true),build);
-        if (status!=='published') return {status,tag};
+        must(tree.has(RELEASE) || tree.has(FILE),'保留分支缺少已签名的更新清单。');
       }
+      const {status,list}=decisions(mode,build,name=>tree.has(name)?
+        git(['cat-file','blob',tree.get(name)],undefined,true):null);
+      if (status!=='published') return {status,tag};
       for (const name of fs.readdirSync(path.join(tmp,'blocks'))) {
         const key = 'blocks/'+name;
         const raw = fs.readFileSync(path.join(tmp,key));
@@ -91,7 +107,7 @@ function deliverVerified(root, tag, payload) {
         must(!tree.has(key) || tree.get(key)===id, '已发布资源与内容摘要不符。');
         tree.set(key,id);
       }
-      tree.set(RELEASE,blob(build.raw));
+      for(const item of list) tree.set(item.name,blob(item.raw));
       git(['read-tree','--empty']);
       git(['update-index','--index-info'],[...tree].map(([name,hash])=>'100644 '+hash+'\t'+name+'\n').join(''));
       const id = git(['write-tree']);
@@ -99,7 +115,7 @@ function deliverVerified(root, tag, payload) {
       must(oid.test(commit),'更新提交异常。');
       try {
         git(['push','--quiet','origin',commit+':'+ref]);
-        return {status:'published',tag,sha256:build.record.hash};
+        return {status:'published',tag,sha256:build.record.hash,legacySha256:build.legacy?.record.hash};
       } catch (e) {
         // A normal non-fast-forward push can only lose to a competing release.
         if (remote()===prior) throw e;

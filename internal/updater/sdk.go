@@ -11,7 +11,7 @@ import (
 )
 
 // The SDK clock follows the daemon, even with app checks disabled or a
-// pending upgrade. A failed refresh must reach the RC6 reconnect logic.
+// pending upgrade. A failed refresh must reach the native reconnect logic.
 func (m *Manager) watchSDK(ctx context.Context) {
 	links, stop := sdkNetwork(ctx)
 	defer stop()

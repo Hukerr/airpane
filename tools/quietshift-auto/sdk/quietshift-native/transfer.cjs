@@ -39,7 +39,7 @@ async function valid(file, size, hash, repair = false) {
   return null;
 }
 
-async function request(source, hash, size, offset, signal, stats) {
+async function request(source, hash, size, offset, signal, stats, get = fetch) {
   // Generate the resource URL locally from the validated SHA-256. Never take
   // an origin, file name, redirect or query string from the release document.
   const url = new URL('blocks/' + hash + '.qsb', source);
@@ -49,7 +49,7 @@ async function request(source, hash, size, offset, signal, stats) {
     headers['If-Range'] = '"' + hash + '"';
   }
   stats.requests++;
-  const response = await fetch(url, { headers, signal, redirect: 'error', cache: 'no-store' });
+  const response = await get(url, { headers, signal, redirect: 'error', cache: 'no-store' });
   const { status, body } = response;
   const header = name => response.headers.get(name);
   const encoding = header('content-encoding'), length = header('content-length');
@@ -60,7 +60,7 @@ async function request(source, hash, size, offset, signal, stats) {
   if (status === 416 && offset) {
     await body?.cancel();
     // Broken or disabled range support. One bounded full-block retry.
-    return request(source, hash, size, 0, signal, stats);
+    return request(source, hash, size, 0, signal, stats, get);
   }
   if (!body || !(rangeOk || status === 200 && range === null) ||
       (length !== null && length !== String(size - start)) ||
@@ -69,7 +69,7 @@ async function request(source, hash, size, offset, signal, stats) {
     await body?.cancel();
     throw Error('Invalid resource response, HTTP ' + status);
   }
-  return { stream: Readable.fromWeb(body), start };
+  return { stream: response.stream ?? Readable.fromWeb(body), start };
 }
 
 async function download(ctx, hash, size, dest, stats, notify) {
@@ -91,7 +91,7 @@ async function download(ctx, hash, size, dest, stats, notify) {
   const timer = setTimeout(() => controller.abort(Error('Block request timed out')), ctx.timeoutMs);
   let stream;
   try {
-    const response = await request(ctx.source, hash, size, offset, controller.signal, stats);
+    const response = await request(ctx.source, hash, size, offset, controller.signal, stats, ctx.fetchBlock);
     stream = response.stream;
     const { start } = response;
     stats.resumedBytes += start;

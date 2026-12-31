@@ -1,0 +1,50 @@
+// This test is compiled only in a temporary copy of a historical release.
+package updater
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/pem"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestShippingBytes(t *testing.T) {
+	feed := os.Getenv("QS_FEED")
+	key, err := os.ReadFile(filepath.Join(feed, "public.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := pem.Decode(key)
+	k, err := x509.ParsePKIXPublicKey(p.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := channel{key: k.(ed25519.PublicKey)}
+	raw, err := os.ReadFile(filepath.Join(feed, "latest.qsu"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := c.decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	src := func(_ context.Context, name string, LIMIT_ARG) ([]byte, error) {
+		calls++
+		return readSmall(filepath.Join(feed, name), LIMIT_BYTES)
+	}
+	var total transferCount
+	out, err := assemble(context.Background(), src, os.Getenv("QS_PREVIOUS"), t.TempDir(), img,
+		func(p transferCount) { total = p })
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := fileHash(out)
+	if err != nil || sum != img.hash || total.Reused == 0 || total.Downloaded == 0 || total.total() != img.size {
+		t.Fatalf("reconstruction: %v, hash %s, bytes %+v", err, sum, total)
+	}
+	t.Logf("reused=%d fetched=%d blocks=%d sha256=%s", total.Reused, total.Downloaded, calls, sum)
+}

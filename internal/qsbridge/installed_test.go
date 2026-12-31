@@ -45,7 +45,7 @@ func TestQuietShiftBundle(t *testing.T) {
 		!reflect.DeepEqual(want, actual) || actual["sdk"] != "compatible" || actual["checkInterval"] != "15m" {
 		t.Fatal("application and installed trust policy differ")
 	}
-	for _, name := range []string{"bootstrap/trust.json", "bootstrap/install.cjs", "bootstrap/sdk-clock.cjs", "bootstrap/store.cjs", "bootstrap/loader.cjs", "bootstrap/policy.cjs", "bootstrap/clock.cjs", "bootstrap/controls.cjs", "start.cjs", "native.cjs", "LICENSE"} {
+	for _, name := range []string{"bootstrap/trust.json", "bootstrap/install.cjs", "bootstrap/sdk-clock.cjs", "bootstrap/store.cjs", "bootstrap/loader.cjs", "bootstrap/policy.cjs", "bootstrap/clock.cjs", "bootstrap/controls.cjs", "start.cjs", "native.cjs", "components/manifest.cjs", "components/bridge.cjs", "components/index.cjs", "LICENSE"} {
 		expected := content(filepath.Join("..", "..", "tools", "quietshift-auto", name))
 		if string(content(filepath.Join(dir, name))) != string(expected) {
 			t.Fatal("stale installed file", name)
@@ -69,6 +69,9 @@ func TestInstalledBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("installed", root)
+	if err := Probe(ctx, "app.hukerr.airpane"); err != nil {
+		t.Fatal("installed components", err)
+	}
 	var info struct {
 		Enabled         bool
 		Policy, Bundled string
@@ -88,7 +91,7 @@ func TestInstalledBridge(t *testing.T) {
 		t.Log("installed SDK plan", p.Format, "enabled", *p.Enabled, "milliseconds", *p.IntervalMs)
 	}
 	assertSDKPlan()
-	for _, file := range []string{"start.cjs", "bootstrap/sdk-clock.cjs"} {
+	for _, file := range []string{"start.cjs", "bootstrap/sdk-clock.cjs", "components/manifest.cjs", "component-check.cjs"} {
 		if err = os.WriteFile(filepath.Join(root, file), []byte("throw Error('damaged')"), 0600); err != nil {
 			t.Fatal(err)
 		}

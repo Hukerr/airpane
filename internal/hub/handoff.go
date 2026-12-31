@@ -85,11 +85,17 @@ func (d *daemonController) idleDashboard(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, map[string]bool{"ok": d.trySwitch(state)})
 }
 
-// The dashboard freezes its own input before sending an idle snapshot.
-// The tray path is used only when there is no dashboard process to consult.
+// Called while launchMu is held so a new session cannot race maintenance.
+func (d *daemonController) hasOutgoingWork() bool {
+	d.sessMu.Lock()
+	defer d.sessMu.Unlock()
+	return len(d.outgoing) > 0 || len(d.sessCmds) > 0 || len(d.filesProcs) > 0
+}
+
+// Only try a silent handoff from the tray if no dashboard is open.
 func (d *daemonController) trySwitch(state updater.DashboardState) bool {
 	g := &d.updateGate
-	if g.life == nil || g.testing.Load() || d.upd.Ready() == nil || !g.TryLock() {
+	if g.life == nil || g.testing.Load() || (d.upd.Ready() == nil && !d.upd.StandbyAutomatic()) || !g.TryLock() {
 		return false
 	}
 	switched := false
@@ -116,10 +122,12 @@ func (d *daemonController) trySwitch(state updater.DashboardState) bool {
 		return false
 	}
 	defer d.launchMu.Unlock()
-	d.sessMu.Lock()
-	busy := len(d.outgoing) > 0 || len(d.sessCmds) > 0 || len(d.filesProcs) > 0
-	d.sessMu.Unlock()
-	if busy || !d.srv.BeginUpdate() {
+	if d.hasOutgoingWork() || !d.srv.BeginUpdate() {
+		return false
+	}
+	if d.upd.Ready() == nil {
+		defer d.srv.EndUpdate()
+		_ = d.upd.UpdateStandby(false)
 		return false
 	}
 	activation, err := d.upd.Activate(state)
@@ -140,7 +148,7 @@ func (d *daemonController) watchStaged() {
 			return
 		case <-d.upd.Staged():
 		}
-		for d.upd.Ready() != nil {
+		for d.upd.Ready() != nil || d.upd.StandbyAutomatic() {
 			if d.trySwitch(updater.DashboardState{Tray: true}) {
 				return
 			}

@@ -65,7 +65,29 @@ function checkInstall(dir,c,project,errors) {
       'bootstrap/policy.cjs','bootstrap/store.cjs','bootstrap/clock.cjs'].every(same)) errors.push('BOOTSTRAP');
   const hasBase=['base.qsu','base.qsapp','base.qsapp.blocks'].some(n=>fs.existsSync(at(n)));
   let layout='unknown';
-  if(hasBase) {
+  const grouped=fs.existsSync(at('component-base.qsu'));
+  if(grouped || project.components) {
+    const files=['manifest.cjs','slots.cjs','machine.cjs','index.cjs','desktop.cjs','windows.cjs','installer.ps1','bridge.cjs','https.cjs'];
+    if(!files.every(f=>same('components/'+f))) errors.push('COMPONENTS');
+    const machine=require('./components/machine.cjs');
+    try {
+      const pin=machine.policy(dir);
+      if(pin) machine.gate(dir,pin);
+      info.gatePinned=Boolean(pin);
+    } catch {errors.push('GATE');}
+  }
+  if(grouped) {
+    layout='components';
+    try {
+      must(!hasBase && project.components,'layout');
+      const record=require('./components/manifest.cjs').decode(data(at('component-base.qsu'),16777216),dest);
+      require('./sdk/quietshift-native/blocks.cjs').copy(record.image,[at('component-base.blocks')]);
+      if(record.system) must(require('./components/machine.cjs').ready(dir,record),'machine');
+      info.components={tag:record.tag,count:record.components.length,launch:record.launch,machine:Boolean(record.system)};
+      if(record.system && !info.gatePinned) info.requiresMachineAdapter=true;
+    } catch {errors.push('COMPONENT_BASE');}
+  } else if(hasBase) {
+    if(project.components) errors.push('LAYOUT');
     layout='bundle';
     try {require('./runtime.cjs').readBase(dir,dest);}
     catch {errors.push('APP_BASE');}
@@ -81,11 +103,15 @@ function doctor(root,args) {
     const {values}=parseArgs({args,options:{installed:{type:'string'},expect:{type:'string'},host:{type:'string',multiple:true}}});
     const sources=values.host??[];
     must(sources.length<=32 && values.installed!=='','arguments');
-    if(values.expect!==undefined) must(values.installed && ['bundle','bridge'].includes(values.expect),'expect');
+    if(values.expect!==undefined) must(values.installed && ['bundle','bridge','components'].includes(values.expect),'expect');
     root=fs.realpathSync.native(root);
     step='PROJECT_CONFIG';
     const config=settings(root);
     report.project={kind:config.kind,target:config.target,...describe(config)};
+    if(fs.existsSync(path.join(root,'quietshift.components.json'))) {
+      step='COMPONENT_CONFIG';
+      report.project.components=require('./components/manifest.cjs').inspect(root,config);
+    }
     if(values.installed!==undefined) {
       step='INSTALL_CONFIG';
       report.installed=checkInstall(path.resolve(root,values.installed),config,report.project,report.errors);

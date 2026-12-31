@@ -222,6 +222,11 @@ async function openDesktop(options) {
           if (!latest?.busy) checkpoint = snapshot(latest);
         } catch (error) { report(error); }
       }
+    }
+    // An installation transaction can also own services or a data backup.
+    // Restore them after capturing edits but before the old window resumes.
+    if (updater.beforeRestore) await updater.beforeRestore(next.version);
+    if (active === next) {
       await command(old, 'restore', checkpoint);
       active = old;
     }

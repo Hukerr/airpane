@@ -24,13 +24,15 @@ PIN 显示 30 秒后自动隐藏，修改前仍可重复使用。请只告诉信
 
 ## 升级与旧版清理
 
-从 **v1.5.0** 起，AirPane 使用 [QuietShift Auto v1.0.0-rc.6](docs/quietshift.md)。从 v1.4.3 或更早版本升级时，请先结束远控和文件传输，再点「软件设置 → 关于 → 检查更新」，或从 [GitHub 正式发布页](https://github.com/Hukerr/airpane/releases/latest) 下载安装。第一次升级仍由旧版处理，会重启 AirPane。
+从 **v1.5.0** 起，AirPane 使用 [QuietShift 自动更新](docs/quietshift.md)。本次升级到 QuietShift Auto **v1.0.0 正式版**，Windows x64 仍只需一个 EXE。已有 v1.5.0 或 v1.5.1 的用户在新版正式发布后可按原有偏好升级，使用手动模式的用户点「软件设置 → 关于 → 检查更新」。保留设备、配对和原有设置。
+
+从 v1.4.3 或更早版本升级时，请先结束远控和文件传输，再点「软件设置 → 关于 → 检查更新」，或从 [GitHub 正式发布页](https://github.com/Hukerr/airpane/releases/latest) 下载安装。第一次升级仍由旧版处理，会重启 AirPane。
 
 在「软件设置 → 关于 → 自动检查更新」中，可选择 **1、5、15、30 分钟**或 **1、6、24 小时**，也可关闭自动检测。新用户默认为 15 分钟，已有选择会保留。保存后立即重排，无需重启。关闭后仍可手动检查，已开始的下载和排队中的升级会继续。
 
 更新通过签名和文件校验后，会等远控、传输和编辑结束再切换。新版本恢复原页面和已保存设备选择。启动检查失败会自动恢复旧版并隔离问题版本。托盘启动的实例继续留在托盘。
 
-QuietShift SDK 独立检查兼容的正式版。启动时联网就检查一次，之后默认每小时检查，离线时暂停，重新联网后补查一次。开发者在[项目配置](docs/quietshift.md#开发者维护指南)中调整 SDK 周期。用户无需安装 Node.js 或登录 GitHub。
+用户无需另装 Node.js 或登录 GitHub。程序在后台独立维护已获授权的更新组件。软件检查偏好只控制 AirPane 自身更新。维护者可查看[开发者维护指南](docs/quietshift.md#开发者维护指南)。
 
 **手动打开其他版本时的清理规则**
 
@@ -93,6 +95,8 @@ QuietShift SDK 独立检查兼容的正式版。启动时联网就检查一次�
 
 「设置 → 常规 → 普通登录自启」让 AirPane 在你登录 Windows 后以普通权限启动，留在托盘等待连接。此选项无需管理员授权。「登录前保持唤醒」是独立的可选功能，使用低权限 Windows 服务，在下次开机等待登录期间防止电脑休眠。关闭开关会移除该服务。
 
+已安装旧待机服务的电脑，在软件更新后可能需要一次本机确认。若在「设置 → 常规」看到「更新待机服务」，可在远控和传输结束后点击。拒绝授权时保留原服务，需要时再手动重试。未启用这项功能的电脑不会因更新而自动安装服务。
+
 AirPane 的桌面采集在用户登录后运行。Windows 锁屏时，远控窗口会等待系统解锁。需要远程完成系统登录时，对方电脑须已开启 Windows 远程桌面，且系统版本支持作为远程桌面主机。可在已保存设备的「更多 → 打开 Windows 登录」中调用系统客户端，使用 Windows 账户进行验证。此入口也只接受直连局域网地址。
 
 ## 远程操作任务管理器
@@ -135,13 +139,14 @@ AirPane 的桌面采集在用户登录后运行。Windows 锁屏时，远控窗�
 
 ## 本地构建与验证
 
-使用 Windows x64、Go 1.26.11 和 PowerShell。运行前端测试需要 Node.js。构建脚本会核对并打包 Node.js 24.22.3 x64 和许可，本机没有匹配文件时会从 nodejs.org 下载并核对 SHA-256。无需 C 编译器或前端打包工具。
+使用 Windows x64、Go 1.26.11 和 PowerShell。运行前端测试和维护工具需要 Node.js 24.5 或以上版本。构建脚本会核对并打包 Node.js 24.22.3 x64 和许可，本机没有匹配文件时会从 nodejs.org 下载并核对 SHA-256。无需 C 编译器或前端打包工具。
 
 ```powershell
 node --test tests/connections.test.cjs tests/quietshift/publish.test.cjs
 go vet -unsafeptr=false ./...
 .\build.ps1
-go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub
+node tests/quietshift/installed.cjs
+go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub ./internal/winapi
 ```
 
 完整的 `go test ./...` 还包含会监听端口、调用桌面设备或短暂显示隐私屏的集成测试。日常检查可使用上面的离线测试。另见 [真实升级及回退验收](docs/quietshift.md#真实升级验收) 和 [Windows 发布工作流](.github/workflows/ci.yml)。

@@ -1418,6 +1418,7 @@ function renderHostViews() {
   $('swAutoPrivacy').checked = !!h.auto_privacy_screen;
   $('swAudio').checked = !!h.audio_enabled;
   if (!$('swStandby').disabled) $('swStandby').checked = !!h.standby;
+  $('btnStandbyUpdate')?.classList.toggle('hidden', !h.standby || !app.standbyPending);
   $('swPreventSleep').checked = !!h.prevent_sleep;
 
   $('btnTpPrivacyTest').textContent = h.privacy_screen ? '关闭隐私屏' : '测试 5 秒';
@@ -1487,7 +1488,7 @@ const shift = { lastInput: Date.now(), composing: false, requests: 0, frozen: fa
   waiting: false, trial: false, restored: false };
 
 function dashboardSnapshot(now = Date.now()) {
-  if (!shift.waiting || !app.hostSnap || shift.trial || shift.frozen || shift.requests ||
+  if ((!shift.waiting && !shift.standby) || !app.hostSnap || shift.trial || shift.frozen || shift.requests ||
       app.savingInterval || shift.composing || now - shift.lastInput < 30000 || app.scanning || app.discoverPromise ||
       app.pinHideTimer || app.cmOpen || app.cmBusy || app.editBusy || app.encoderBusy ||
       app.loginPending || app.adminPending || app.pendingAction || app.launchingKeys.size ||
@@ -1516,6 +1517,11 @@ function setSwitching(on) {
 async function handoffWhenIdle() {
   const snapshot = dashboardSnapshot();
   if (!snapshot) return;
+  if (!shift.waiting) {
+    shift.standby = false;
+    await apiPost('/api/hub/update/idle', snapshot).catch(() => {});
+    return;
+  }
   setSwitching(true);
   let switching = false;
   try {
@@ -1802,6 +1808,8 @@ async function refreshState(force = false) {
     const data = await apiGet('/api/hub/state' + (force ? '?refresh=1' : ''));
     if (gen !== app.discoverGen) return;
     app.hostSnap = data.host;
+    app.standbyPending = !!data.standby_pending && !data.standby_automatic;
+    shift.standby = !!data.standby_automatic;
     if (data.startup) showStartupResult(data.startup, data.host, data.current_version);
     app.savedDevices = data.devices || [];
     app.outgoing = data.outgoing || [];
@@ -1822,7 +1830,7 @@ async function refreshState(force = false) {
       renderCheckInterval(data.update_status.checks);
     }
     if (data.trial || data.restore || shift.trial) await restoreDashboard(data);
-    if (shift.waiting) await handoffWhenIdle();
+    if (shift.waiting || shift.standby) await handoffWhenIdle();
   } catch (_) {}
 }
 
@@ -2458,6 +2466,21 @@ function bindEvents() {
 
   ['swAllowControl', 'swAllowPreview', 'swAutoPrivacy', 'swAudio', 'swPreventSleep'].forEach((id) => {
     $(id)?.addEventListener('change', () => saveHostConfig('设置已生效'));
+  });
+  $('btnStandbyUpdate')?.addEventListener('click', async e => {
+    const button = e.currentTarget;
+    if (!app.standbyPending || button.disabled) return;
+    button.disabled = true;
+    try {
+      const result = await apiPost('/api/hub/host/standby-update', { confirm: true });
+      if (!result.ok) throw new Error(result.error);
+      showToast('待机服务已更新');
+    } catch (err) {
+      showToast(err.message || '待机服务未更新，可稍后重试');
+    } finally {
+      button.disabled = false;
+      refreshState(true);
+    }
   });
   $('swStandby').addEventListener('change', async e => {
     const toggle = e.target;

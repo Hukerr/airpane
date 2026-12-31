@@ -16,6 +16,8 @@ function origin(root) {
 }
 
 async function cli(argv) {
+  if(argv[0]==='gate' && argv.length===4) return require('./components/build.cjs').gate(process.cwd(),argv[1],argv[2],argv[3]);
+  if(argv[0]==='pin-gate' && argv.length===2) return require('./components/build.cjs').pin(argv[1]);
   if(argv[0]==='doctor') return require('./doctor.cjs').doctor(process.cwd(),argv.slice(1));
   if (['logs','report','preview'].includes(argv[0])) {
     return require('./diagnostics/index.cjs').command(process.cwd(),argv);
@@ -59,4 +61,4 @@ if (require.main===module) cli(process.argv.slice(2)).then(result=>{
     } catch { /* Keep the original CLI failure. */ }
   }
 });
-module.exports = {setup,release,bundle,readBase,openAuto,releaseTag,serial};
+module.exports = {setup,release,bundle,readBase,openAuto,releaseTag,serial,...require('./components/index.cjs')};

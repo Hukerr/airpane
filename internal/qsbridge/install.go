@@ -22,7 +22,8 @@ import (
 	"airpane/internal/winapi"
 )
 
-const bundled = "1.0.0-rc.6"
+const BundledVersion = "1.0.0"
+const bundled = BundledVersion
 
 var ErrUnavailable = errors.New("QuietShift bridge unavailable")
 var ErrConflict = errors.New("QuietShift bridge disagrees with native verification")
@@ -46,6 +47,10 @@ func openBundle(data string) (*bundle, error) {
 		"quietshift.auto.json": true, "bootstrap/trust.json": true, "bootstrap/loader.cjs": true,
 		"package.json": true, "bootstrap/sdk-clock.cjs": true, "bootstrap/store.cjs": true, "bootstrap/install.cjs": true,
 		"bootstrap/policy.cjs": true, "bootstrap/clock.cjs": true, "bootstrap/controls.cjs": true,
+		"component-check.cjs": true, "components/manifest.cjs": true, "components/bridge.cjs": true,
+		"components/index.cjs": true, "components/slots.cjs": true, "components/machine.cjs": true,
+		"components/windows.cjs": true, "components/desktop.cjs": true, "components/installer.ps1": true,
+		"components/https.cjs": true, "bootstrap/probe.cjs": true, "bootstrap/format.cjs": true, "bootstrap/switch.cjs": true,
 		"native.cjs": true, "sdk/quietshift-native/image.cjs": true, "diagnostics/journal.cjs": true, "LICENSE": true}
 	seen := make(map[string]bool, len(z.File))
 	h := sha256.New()

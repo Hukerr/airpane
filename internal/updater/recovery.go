@@ -66,18 +66,16 @@ func RecoverInterrupted(tray bool, release func()) bool {
 		state = DashboardState{View: "device", Tab: "general"}
 	}
 	a := Activation{u: u, mark: t, state: state}
-	failed := filepath.Join(u.dir, "interrupted.tmp")
 	if old, err := fileHash(u.previous()); err != nil || old != t.OldHash {
 		return false
 	}
-	if err = os.Rename(exe, failed); err != nil {
+	if !localFile(exe) {
 		return false
 	}
-	if err = restoreSlot(u, t); err != nil {
-		_ = os.Rename(failed, exe)
+	if err = a.arm(true); err != nil {
 		return false
 	}
 	release()
-	_ = a.restartPrevious()
+	_ = a.Supervise()
 	return true
 }

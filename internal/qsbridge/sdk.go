@@ -2,7 +2,7 @@
 
 package qsbridge
 
-// Based on QuietShift Auto v1.0.0-rc.6 auto/native/quietshift.go.
+// Based on QuietShift Auto v1.0.0 auto/native/quietshift.go.
 // Keep the developer's plan separate from the application check preferences.
 import (
 	"context"

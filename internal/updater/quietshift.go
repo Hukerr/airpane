@@ -27,6 +27,7 @@ type Upgrade struct {
 	exe, dir, candidate string
 	img                 imageSpec
 	raw                 []byte
+	set                 *componentSet
 }
 
 func (m *Manager) Request() error {
@@ -101,7 +102,9 @@ func (m *Manager) Run(ctx context.Context) {
 		m.problem("configuration", err, "")
 		return
 	}
+	m.maintenance = true
 	go m.watchSDK(ctx)
+	m.resumeStandby(ctx, c, exe)
 	m.run(ctx, c, c.source(), exe)
 }
 
@@ -148,6 +151,9 @@ func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe stri
 	m.lastInfo = &UpdateInfo{CurrentVersion: protocol.Version, LatestVersion: target, HasUpdate: img.serial > current,
 		ReleaseURL: ReleasesWeb + "/tag/v" + target, AssetName: TargetAsset, AssetSize: img.size, SHA256: img.hash}
 	m.mu.Unlock()
+	if img.serial == current {
+		m.checkStandby(ctx, c, src, exe, raw, img)
+	}
 	if img.serial <= current {
 		m.setProgress(ProgressState{Stage: "idle", Percent: 100, Message: "当前已是最新版本"})
 		return "", "", nil
@@ -159,7 +165,7 @@ func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe stri
 	if err := safeDir(u.dir); err != nil {
 		return "configuration", target, err
 	}
-	if err := u.remember(c); err != nil {
+	if err := u.resolveSet(ctx, c, src); err != nil {
 		return "manifest", target, err
 	}
 	if _, err := os.Lstat(u.rejection()); err == nil {
@@ -174,6 +180,10 @@ func (m *Manager) stage(ctx context.Context, c channel, src sourceFunc, exe stri
 	})
 	if err != nil {
 		return "blocks", target, err
+	}
+	if err := u.set.checkEmbedded(candidate); err != nil {
+		_ = os.Remove(candidate)
+		return "components", target, err
 	}
 	u.candidate = candidate
 	m.mu.Lock()

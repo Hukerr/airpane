@@ -68,4 +68,5 @@ async function health() {
   const raw=wire.encode('probe',1,Buffer.from('ready'),pair.privateKey);
   return wire.decode(raw,'probe',[pair.publicKey]).body.toString()==='ready';
 }
-module.exports={openAuto,readBase,channel,inspect,health,api:1,version:require('./package.json').version};
+const {openDesktop}=require('./sdk/quietshift-native/desktop/index.cjs');
+module.exports={openDesktop,openAuto,readBase,channel,inspect,health,api:1,version:require('./package.json').version};

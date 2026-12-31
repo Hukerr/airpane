@@ -28,6 +28,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Set up Node for the QuietShift CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+
       - name: Verify Tag Matches protocol.Version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -74,7 +79,9 @@ jobs:
         shell: pwsh
         run: |
           .\build.ps1
-          go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub
+          node tests/quietshift/installed.cjs
+          if ($LASTEXITCODE -ne 0) { throw "QuietShift final PE or component verification failed" }
+          go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub ./internal/winapi
           if ($LASTEXITCODE -ne 0) { throw "QuietShift release archive or safety checks failed" }
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $notes = "releases/$env:GITHUB_REF_NAME.md"

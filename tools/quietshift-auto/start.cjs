@@ -1,13 +1,27 @@
 'use strict';
 // Stable, installed entry. Neither feed can replace this file or its trust root.
 const diagnostics=require('./diagnostics/index.cjs');
-const {openAuto,inspect,refreshSDK}=require('./bootstrap/loader.cjs');
+const {openAuto:single,inspect,refreshSDK}=require('./bootstrap/loader.cjs');
+async function openAuto(root,options={}) {
+  const file=require('node:path').join(root,'component-base.qsu');
+  if(require('node:fs').existsSync(file)) {
+    const session=diagnostics.begin(root,options);
+    session.log.step('startup');
+    try {
+      const app=await require('./components/index.cjs').openComponentDesktop(root,{...options,...session.callbacks()});
+      return session.attach(app);
+    } catch(error) {session.log.error(error,'startup');throw error;}
+  }
+  return single(root,options);
+}
 const {status:sdkStatus}=require('./bootstrap/install.cjs');
 const {readBase}=require('./runtime.cjs');
 
 if (require.main===module) {
   const args=process.argv.slice(2);
-  if (args[0]==='checks') {
+  if(args[0]==='components') {
+    require('./components/bridge.cjs').bridge(__dirname,args.slice(1)).catch(()=>{process.exitCode=1;});
+  } else if (args[0]==='checks') {
     require('./bootstrap/policy.cjs').command(__dirname,args.slice(1)).then(
       result=>console.log(JSON.stringify(result)),e=>{console.error(e.message);process.exitCode=1;});
   } else if (args[0]==='native' || args[0]==='sdk') {

@@ -55,6 +55,13 @@ function copy(dest) {
     fs.cpSync(path.join(__dirname,'..',file),path.join(dest,file),{recursive:true,force:false,errorOnExist:true});
   }
 }
+function copyComponents(dest) {
+  const folder=directory(path.join(dest,'components'));
+  fs.copyFileSync(path.join(__dirname,'..','components/installer.ps1'),path.join(folder,'installer.ps1'),fs.constants.COPYFILE_EXCL);
+  for(const file of ['manifest','slots','machine','index','desktop','bridge','windows','https']) {
+    fs.copyFileSync(path.join(__dirname,'..','components',file+'.cjs'),path.join(folder,file+'.cjs'),fs.constants.COPYFILE_EXCL);
+  }
+}
 function bridge(root,output,setting,interval) {
   const config=settings(root);
   if(interval!==undefined) config.sdkInterval=interval;
@@ -65,9 +72,10 @@ function bridge(root,output,setting,interval) {
   const tmp=fs.mkdtempSync(path.join(path.dirname(dest),'.bridge-'));
   try {
     copy(tmp);
+    if(fs.existsSync(path.join(root,'quietshift.components.json'))) copyComponents(tmp);
     save(path.join(tmp,CONFIG),config);
     fs.renameSync(tmp,dest);
     return {id:config.id,policy:config.sdk,output:dest,entry:'start.cjs'};
   } finally {fs.rmSync(tmp,{force:true,recursive:true,maxRetries:3});}
 }
-module.exports={copy,checked,configure,configureInterval,status,bridge,nativePlan};
+module.exports={copy,copyComponents,checked,configure,configureInterval,status,bridge,nativePlan};

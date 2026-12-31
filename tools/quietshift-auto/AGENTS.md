@@ -1,12 +1,12 @@
 # 已接入 QuietShift Auto 的项目维护手册
 
-适用 **1.0.0-rc.6**。给在应用仓库内工作的 AI 编程助手。Node.js 24.5+，无需 npm 安装。先读第 1 节，再按任务走第 2、3 节，最后做第 4 节验收。
+适用 **1.0.0**。给在应用仓库内工作的 AI 编程助手。Node.js 24.5+，无需 npm 安装。先读第 1 节，再按任务走第 2、3 节，最后做第 4 节验收。
 
 ## 1　先确认谁负责检查
 
 **工作目录**为放置应用 `quietshift.auto.json` 的目录。以下用 `quietshift-auto` 表示本工具所在目录。实际可能是 `tools/quietshift-auto`、`vendor/quietshift-auto` 或独立解压的绝对路径。把命令里的工具路径替换为实际路径，目录含空格时加引号。
 
-1. 更新现有项目时先从 [RC6 发布页](https://github.com/Hukerr/QuietShift/releases/tag/v1.0.0-rc.6) 获取 `quietshift-auto-1.0.0-rc.6-kit.zip`，按同页 `SHA256SUMS-auto-1.0.0-rc.6.txt` 核对散列后在独立目录解压。也可以直接使用已核验的同版源码树里的 `auto/quietshift-auto`。原生示例在源码包 `auto/native/`。
+1. 根据任务选择已审核的版本。使用[已发布的工具包](https://github.com/Hukerr/QuietShift/releases)时先核对同版 SHA256SUMS，在独立目录解压。使用源码时核对提交和 `auto/quietshift-auto/package.json`。多组件功能要求 RC7 或更新版本，RC6 只能处理旧通道。Rust 接口在同版源码的 `auto/native/`。
 2. 读取现有接入说明、`quietshift.auto.json`、`quietshift.project.json` 和工具的 `package.json`。找到打包脚本和启动入口。调查旧版时可从独立解压的新版 kit 执行 `doctor`，避免先覆盖旧目录。
 3. 在应用根执行下面的只读命令。`rg` 缺失时用项目搜索。多个配置时，按打包脚本和目标架构分别核对。
 4. 检查安装器真正放进去的文件和进程调用点。`kind` 是资源格式，`mode` 是适配方式，两个字段都不能证明谁运行定时器。
@@ -19,10 +19,11 @@ rg -n -g '!**/quietshift-auto/**' -g '!**/node_modules/**' -g '!**/target/**' 'o
 
 | 找到的实际行为 | 接下来做什么 |
 | --- | --- |
+| 已有 `quietshift.components.json`、`component-base.qsu`，或需处理固定入口、管理员程序和服务 | 先读 3C，确认旧客户端能接收的清单和一次性安装需求 |
 | 安装目录含 `base.qsu`，应用经 `start.cjs` 或 `openAuto` 启动 | 标准 Auto，按 3A 更新引导器 |
 | 宿主自行下载清单，调用 `native`、`sdk check` 或构建 `bridge` | 自管 Rust / Go 等原生更新器，按 3B 更新宿主和桥接包 |
 | 只在 CI 调用 `release`、`github` 或签名工具 | 客户端还缺少 SDK 运行时。根据现有启动方式选择 3A 或 3B |
-| 没有 Auto 配置，只有 Studio、组件 SDK 或其他旧项目 | 先确认实际产品与迁移范围。新接入按 [首次接入指南](https://github.com/Hukerr/QuietShift/blob/v1.0.0-rc.6/docs/getting-started.md) 操作 |
+| 没有 Auto 配置，只有 Studio、组件 SDK 或其他旧项目 | 先确认实际产品与迁移范围。新接入按 [首次接入指南](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/getting-started.md) 操作 |
 
 **已有 Auto 配置时跳过 `init`**。保留应用 ID、公钥、更新地址、目标平台、签名凭据、工作流、本地补丁与授权逻辑。对比旧工具目录后再合并新版。仅在可信构建环境使用签名凭据。不要读取、粘贴或提交私钥，不要覆盖其他未提交的改动。
 
@@ -61,7 +62,14 @@ rg -n -g '!**/quietshift-auto/**' -g '!**/node_modules/**' -g '!**/target/**' 'o
 
 3. 仅保留一个 SDK 后台调度器。可用 Rust `watch_sdk`、Go `WatchSDK`，也可让原有调度线程读取 `native --sdk-plan`。选择后者时校验格式、布尔开关及毫秒范围（开启时 1000 到 604800000 的整数，关闭时为 0），关闭时不请求，启用时启动检查、上次完成后等待指定周期、离线暂停、重连补一次、重复事件合并、退出取消。保留系统权限和应用的总体网络授权。删除旧的六小时常量或重复循环。
 4. 后台刷新调用 `start.cjs sdk check`。应用收到原始签名清单时用 `native v1.2.3 --stdin --cached-sdk`，传入实际当前应用版本与原始字节。两个动作串行，共用同一缓存锁，等待时不占锁。保留应用原生签名、版本、资源和平台校验。双方结论冲突时拒绝安装。SDK 下载失败继续使用可用版本，只在本机诊断。
-5. 重新编译并随原安装器升级固定宿主。查找用户界面中旧周期文字、开关和 SDK 状态转发。保留软件自身检查的设置。参见[原生示例、WinDeck 和 AirPane 核对项](https://github.com/Hukerr/QuietShift/blob/v1.0.0-rc.6/auto/native/README.md)。
+5. 重新编译并随原安装器升级固定宿主。查找用户界面中旧周期文字、开关和 SDK 状态转发。保留软件自身检查的设置。参见[原生示例、WinDeck 和 AirPane 核对项](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/README.md)。
+
+## 3C　多组件与旧用户迁移
+
+1. 先读[信任边界](components/DESIGN.md)与[原生手册](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/components.md)。定位快捷方式、实际父进程、提权调用、旧签名清单解析、运行时、管理指令和服务。区分可替换的工作进程与固定的信任根。仅修改检查周期时不要引入组件迁移。
+2. 先在隔离环境验证旧通道的单文件桥接宿主，再验证 `components.qsu`。保留原项目签名、平台验签、防降级、业务授权、应用与 SDK 两个时钟、快照与数据库恢复。不得将缓存程序或渲染器传入的路径交给提权 API。
+3. 使用 `node quietshift-auto doctor --installed ../new-install --expect components`。检查 `COMPONENT_CONFIG`、`COMPONENTS`、`COMPONENT_BASE`、`GATE` 和 `requiresMachineAdapter`。涉及机器权限时另查安装 ACL、授权入口固定路径、证书和服务恢复。新用户无需下载旧桥接包。
+4. 验证主程序缺少必要助手时拒绝更新、忙碌时推迟、拒绝授权后重启不重弹、允许后可升级、试用崩溃恢复同一旧集合、离线重开和升级后的业务指令。区分模拟授权和真正的系统授权。缺少安装器时明确向项目方列出交付项。
 
 ## 4　检查结果与交付
 

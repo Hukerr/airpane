@@ -21,6 +21,10 @@ func main() {
 		panic(err)
 	}
 	z := zip.NewWriter(f)
+	// The publisher locates the embedded archive in the verified release PE.
+	if err = z.SetComment("AirPane-QuietShift-Bridge-v1"); err != nil {
+		panic(err)
+	}
 	root := os.DirFS(os.Args[1])
 	err = fs.WalkDir(root, ".", func(name string, de fs.DirEntry, err error) error {
 		if err != nil || de.IsDir() {

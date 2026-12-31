@@ -277,7 +277,17 @@ function session(root,options) {
     }
     return status();
   }
-  return {start,inspect,refresh,finish};
+  // An external native installation owns its component transaction. Pin the
+  // desktop engine for the lifetime of this supervisor, including rollback.
+  async function desktop(run) {
+    await prepare();
+    if(!cache) return {app:await run(base().openDesktop),finish};
+    const app=await boot(api=>run(api.openDesktop??base().openDesktop));
+    clock=createSDKClock({source:opts.authority.source,interval:opts.interval,run:get,pending:()=>false,report});
+    clock.start();
+    return {app,finish,sdk:Object.freeze({status,setOnline:clock.setOnline,check:()=>clock.check().then(status)})};
+  }
+  return {start,inspect,refresh,finish,desktop};
 }
 
 async function openAuto(root,options={}) {
@@ -308,4 +318,11 @@ async function refreshSDK(root,options={}) {
   try {return await app.refresh();}
   finally {await app.finish();}
 }
-module.exports={openAuto,inspect,refreshSDK};
+async function nativeDesktop(root,options,run) {
+  let app;
+  try {app=session(root,options);}
+  catch {return {app:await run(base().openDesktop),finish:async()=>{}};}
+  try {return await app.desktop(run);}
+  catch(error) {await app.finish();throw error;}
+}
+module.exports={openAuto,inspect,refreshSDK,nativeDesktop};

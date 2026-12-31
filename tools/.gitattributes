@@ -1,0 +1,2 @@
+# Copied verbatim into the signed bridge and verified again by the release job.
+component-check.cjs -text
