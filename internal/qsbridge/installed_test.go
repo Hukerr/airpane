@@ -45,10 +45,18 @@ func TestQuietShiftBundle(t *testing.T) {
 		!reflect.DeepEqual(want, actual) || actual["sdk"] != "compatible" || actual["checkInterval"] != "15m" {
 		t.Fatal("application and installed trust policy differ")
 	}
-	for _, name := range []string{"bootstrap/trust.json", "bootstrap/install.cjs", "bootstrap/sdk-clock.cjs", "bootstrap/store.cjs", "bootstrap/loader.cjs", "bootstrap/policy.cjs", "bootstrap/clock.cjs", "bootstrap/controls.cjs", "start.cjs", "native.cjs", "components/manifest.cjs", "components/bridge.cjs", "components/index.cjs", "LICENSE"} {
-		expected := content(filepath.Join("..", "..", "tools", "quietshift-auto", name))
-		if string(content(filepath.Join(dir, name))) != string(expected) {
-			t.Fatal("stale installed file", name)
+	// Runtime templates can advance through the signed tools channel. Only
+	// the fixed authority and AirPane adapter must match the source tree.
+	for _, name := range []string{"quietshift-auto/bootstrap/trust.json", "component-check.cjs"} {
+		from := filepath.Join("..", "..", "tools", name)
+		to := filepath.Join(dir, strings.TrimPrefix(name, "quietshift-auto/"))
+		if string(content(to)) != string(content(from)) {
+			t.Fatal("fixed input changed", name)
+		}
+	}
+	for _, name := range []string{"quietshift.tools.json", "native", "tools", "publish.cjs"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatal("build input in client", name)
 		}
 	}
 	var meta struct{ Version string }

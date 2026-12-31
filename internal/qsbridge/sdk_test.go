@@ -12,12 +12,12 @@ import (
 )
 
 func TestQuietShiftSDKVersion(t *testing.T) {
-	for _, v := range []string{bundled, "1.0.0", "1.9999.9999"} {
+	for _, v := range []string{bundled, "1.9999.9999"} {
 		if !versionOK(v) {
 			t.Errorf("rejected %q", v)
 		}
 	}
-	for _, v := range []string{"", "1.0.0-rc.5", "1.0.0-rc.6", "1.1.0-rc.1", "1.010.0", "1.10000.0", "2.0.0", "1.0.0+dev"} {
+	for _, v := range []string{"", "1.0.0", "1.0.0-rc.5", "1.0.0-rc.6", "1.1.0-rc.1", "1.010.0", "1.10000.0", "2.0.0", "1.0.0+dev"} {
 		if versionOK(v) {
 			t.Errorf("accepted %q", v)
 		}

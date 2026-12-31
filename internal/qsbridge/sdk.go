@@ -2,7 +2,7 @@
 
 package qsbridge
 
-// Based on QuietShift Auto v1.0.0 auto/native/quietshift.go.
+// The ordinary-token bridge owns the plan request and one cancellable clock.
 // Keep the developer's plan separate from the application check preferences.
 import (
 	"context"

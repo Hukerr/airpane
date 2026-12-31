@@ -23,6 +23,7 @@ async function cli(argv) {
     return require('./diagnostics/index.cjs').command(process.cwd(),argv);
   }
   if(argv[0]==='checks') return require('./bootstrap/policy.cjs').configure(process.cwd(),argv.slice(1));
+  if(argv[0]==='tools') return require('./tools/index.cjs').command(process.cwd(),argv.slice(1));
   if(argv[0]==='sdk') {
     const {configure,configureInterval,status}=require('./bootstrap/install.cjs');
     if(argv[1]==='interval' && argv.length<=3) return configureInterval(process.cwd(),argv[2]);
@@ -32,7 +33,7 @@ async function cli(argv) {
   }
   const {values:opts,positionals:[cmd,a,b,...extra]} = parseArgs({
     args:argv,allowPositionals:true,
-    options:{sdk:{type:'string'},'sdk-interval':{type:'string'},interval:{type:'string'},'checks-ui':{type:'boolean'},kind:{type:'string'},entry:{type:'string'},id:{type:'string'},
+    options:{tools:{type:'string'},sdk:{type:'string'},'sdk-interval':{type:'string'},interval:{type:'string'},'checks-ui':{type:'boolean'},kind:{type:'string'},entry:{type:'string'},id:{type:'string'},
       key:{type:'string'},file:{type:'string',multiple:true}},
   });
   const root=process.cwd();

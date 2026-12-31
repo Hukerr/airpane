@@ -22,6 +22,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Compilation and tests consume signed upstream code with no Git credential.
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -78,7 +81,10 @@ jobs:
       - name: Build AirPane.exe
         shell: pwsh
         run: |
+          node tools/quietshift-auto tools status
+          if ($LASTEXITCODE -ne 0) { throw "QuietShift build policy check failed" }
           .\build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "AirPane build failed" }
           node tests/quietshift/installed.cjs
           if ($LASTEXITCODE -ne 0) { throw "QuietShift final PE or component verification failed" }
           go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub ./internal/winapi
@@ -97,6 +103,7 @@ jobs:
           path: |
             dist/AirPane.exe
             dist/AirPane-v*.exe
+            dist/quietshift-proof.json
             dist/release-notes.md
 
   release:
@@ -111,7 +118,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.22.3'
       - name: Download Build Artifact
         uses: actions/download-artifact@v4
         with:

@@ -90,7 +90,7 @@ async function openComponentDesktop(root,options={}) {
   const release=(type,version)=>{
     try {Promise.resolve(options.onRelease?.({type,version})).catch(report);} catch(e) {report(e);}
   };
-  let host;
+  let host,engine;
   const manager=await require('./index.cjs').openComponents(root,{...options,
     async waitForIdle(signal) {
       const delay=require('node:timers/promises').setTimeout;
@@ -104,7 +104,7 @@ async function openComponentDesktop(root,options={}) {
         await delay(options.idlePollMs??90,undefined,{signal});
       }
     }
-  });
+  },()=>engine?.()??require('../runtime.cjs'));
   function close() {
     if(!closing) {
       stop.abort();
@@ -120,7 +120,8 @@ async function openComponentDesktop(root,options={}) {
     stopRequested=true;
     if(runtime) setImmediate(()=>close().catch(report));
   }
-  async function run(openDesktop) {
+  async function run(openDesktop,active) {
+    engine=active;
     const first=manager.current();
     must(!first.legacy,'旧入口请先调用 openComponents 完成迁移。');
     if(first.components.some(c=>c.role==='service'))
@@ -163,11 +164,12 @@ async function openComponentDesktop(root,options={}) {
     });
   }
   try {
-    try {runtime=await nativeDesktop(root,options,run);}
+    const idle=()=>manager.idle();
+    try {runtime=await nativeDesktop(root,options,run,idle);}
     catch(e) {
       try {await manager.failedBoot();} catch {throw e;}
       report(e);
-      runtime=await nativeDesktop(root,options,run);
+      runtime=await nativeDesktop(root,options,run,idle);
     }
     clock.start();
     if(stopRequested) requestClose();

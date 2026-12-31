@@ -2,7 +2,7 @@
 
 package qsbridge
 
-// Adapted from QuietShift Auto v1.0.0 auto/native/quietshift.go.
+// AirPane owns child tokens, process serialization and timeouts.
 import (
 	"bytes"
 	"context"
@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"airpane/internal/qsnative"
 	"airpane/internal/winapi"
 )
 
@@ -30,7 +31,11 @@ type SDKStatus struct {
 
 var activeVersion = regexp.MustCompile(`^1\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$`)
 
-func versionOK(v string) bool { return v == bundled || activeVersion.MatchString(v) }
+func versionOK(v string) bool {
+	actual, err := qsnative.Serial("v" + v)
+	minimum, bad := qsnative.Serial("v" + bundled)
+	return err == nil && bad == nil && activeVersion.MatchString(v) && actual >= minimum
+}
 
 var serial = make(chan struct{}, 1)
 

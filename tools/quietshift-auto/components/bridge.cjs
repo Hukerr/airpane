@@ -5,6 +5,21 @@ const {openComponents}=require('./index.cjs');
 // Local supervisor IPC, never expose the stream or a commit command to a
 // renderer. The lifetime of the claim and trial is the lifetime of this pipe.
 async function bridge(root,argv) {
+  // Read-only offline attestation. No manager, directory lock or background
+  // request. Keep the installed start.cjs byte-identical to the 1.0.0 SDK.
+  if(argv.length===2 && argv[0]==='verify' && argv[1]==='--stdin') {
+    const config=require('../common.cjs').settings(root);
+    const parts=[];
+    let n=0;
+    for await(const chunk of process.stdin) {
+      n+=chunk.length;
+      must(n<=16777216,'组件清单过大。');
+      parts.push(chunk);
+    }
+    const record=require('./manifest.cjs').decode(Buffer.concat(parts,n),config);
+    return require('../bootstrap/loader.cjs').withComponents(root,{},async api=>
+      reply(await require('./review.cjs').review(api,config,record)));
+  }
   must(argv.length<=1,'用法 start.cjs components [旧版标签]');
   const manager=await openComponents(root,{legacyTag:argv[0]});
   function reply(message) {

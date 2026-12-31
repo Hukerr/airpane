@@ -3,7 +3,7 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const {parseArgs}=require('node:util');
-const {data,json,must,settings}=require('./common.cjs');
+const {data,json,must,settings,sha}=require('./common.cjs');
 const {BUNDLED,policy,trust}=require('./bootstrap/format.cjs');
 const {DEFAULT,sdkInterval}=require('./bootstrap/sdk-clock.cjs');
 const app=require('./bootstrap/policy.cjs');
@@ -21,54 +21,65 @@ function describe(c) {
   };
 }
 
-// Explicitly supplied text only. Signals are review hints, never a runtime assertion.
-const hints={
-  SIX_HOUR_LITERAL:/\b(?:6\s*\*\s*(?:time\.Hour|3600|60\s*\*\s*60)|21_?600(?:_?000)?|6h)\b/,
-  INTERVAL_TEXT:/SDK.{0,60}(?:小时|分钟|每隔|每\s*\d+|every\s+\d+)|(?:每|间隔|every\s+\d+).{0,40}SDK/i,
-  INTERVAL_OVERRIDE:/\bsdkInterval\b|--sdk-interval/,
-  NATIVE_PLAN:/--sdk-plan|\b(?:watch_sdk|WatchSDK)\s*\(/,
-  CACHE_ONLY:/--cached-sdk|\b(?:inspect_cached|InspectCached)\s*\(/,
-  SDK_REFRESH:/\b(?:RefreshSDK|refresh_sdk|refreshSDK)\s*\(/,
-  BUNDLED_PIN:/\bbundled\b[^=\n]{0,40}=\s*["']\d+\.\d+\.\d+/i,
-};
-function inspectSource(root,name,index) {
-  const file=path.resolve(root,name);
-  const local=path.relative(root,file);
-  must(local && !local.startsWith('..'+path.sep) && !path.isAbsolute(local) &&
-    /\.(?:go|rs|[cm]?[jt]sx?|svelte|vue|py|html|ps1)$/i.test(local),'host');
-  const lines=new TextDecoder('utf-8',{fatal:true}).decode(data(file,2*1024*1024)).split('\n');
-  const signals=[];
-  for(const [code,pattern] of Object.entries(hints)) {
-    const line=lines.findIndex(s=>pattern.test(s));
-    if(line>=0) signals.push({code,line:line+1});
-  }
-  return {argument:index+1,signals};
-}
+const {inspectSource}=require('./host-check.cjs');
 
 function checkInstall(dir,c,project,errors) {
   const dest=settings(dir);
   const info=describe(dest);
   const pkg=json(path.join(dir,'package.json'));
   const at=name=>path.join(dir,name);
+  const {bridge,components}=require('./tools/files.json');
+  const {options,mayInstall}=require('./tools/format.cjs');
+  let image;
+  if(pkg.version!==BUNDLED && project.tools.enabled) {
+    try {
+      if(mayInstall(c,pkg.version))
+        image=require('./bootstrap/store.cjs').forAudit(options(project.tools.policy,c.publicKey),pkg.version);
+    } catch { /* Unknown, incomplete or corrupt evidence never counts as a match. */ }
+  }
   const same=name=>{
-    try {return data(at(name)).equals(data(path.join(__dirname,name)));}
+    try {
+      const bytes=data(at(name),1048576);
+      if(image && name!=='bootstrap/trust.json') return image.files.get(name)?.equals(bytes);
+      return bytes.equals(data(path.join(__dirname,name)));
+    } catch {return false;}
+  };
+  // Recognize only exact original groups, including both members of the
+  // 1.0.0 bridge/manifest pair. This does not waive the old version warning.
+  const legacy=({
+    '1.0.0':'981245198d78f184b772d7cb4a3b848836720d633124caa884c40fa6786d8713',
+    '1.1.0':'8da82a2979d2cad95606de566b4120a0dccd8868b5d273cc978d88c55070da9e'
+  })[pkg.version];
+  const match=(names,hash)=>{
+    try {return sha(JSON.stringify(names.map(n=>[n,sha(data(at(n)))])))===hash;}
     catch {return false;}
   };
-  if(pkg.name!=='quietshift-auto' || pkg.version!==BUNDLED) errors.push('TOOL_VERSION');
+  const versionMatches=pkg.name==='quietshift-auto' && (pkg.version===BUNDLED || Boolean(image));
+  if(!versionMatches) errors.push('TOOL_VERSION');
+  if(image) {
+    info.signedTools=image.version;
+    const runtime=[...image.files.keys()].filter(n=>!n.startsWith('tools/')&&!n.startsWith('native/')&&
+      !n.startsWith('components/')&&!n.startsWith('bootstrap/')&&n!=='start.cjs');
+    if(!runtime.every(same)) errors.push('SDK_FILES');
+  }
   if(['id','kind','target','mode','publicKey','url','repository'].some(k=>dest[k]!==c[k])) errors.push('IDENTITY');
   if(info.sdk.policy!==project.sdk.policy) errors.push('SDK_POLICY');
   if(info.sdk.intervalMs!==project.sdk.intervalMs) errors.push('SDK_INTERVAL');
   if(info.application.intervalMs!==project.application.intervalMs ||
     info.application.checksUI!==project.application.checksUI) errors.push('APP_CHECKS');
   if(!same('bootstrap/trust.json')) errors.push('SDK_TRUST');
-  if(!['start.cjs','bootstrap/loader.cjs','bootstrap/install.cjs','bootstrap/sdk-clock.cjs',
-      'bootstrap/policy.cjs','bootstrap/store.cjs','bootstrap/clock.cjs'].every(same)) errors.push('BOOTSTRAP');
+  const matches=(group,required)=>required.every(same) && (!image ||
+    [...image.files.keys()].every(name=>!name.startsWith(group)||required.includes(name)||same(name)));
+  if(!matches('bootstrap/',bridge) && !(legacy && match(bridge,'9cc48e76d8fd843ca050c2c97b4a26d01a79f17755b2ed06abe23a9400b3bfe7')))
+    errors.push('BOOTSTRAP');
   const hasBase=['base.qsu','base.qsapp','base.qsapp.blocks'].some(n=>fs.existsSync(at(n)));
   let layout='unknown';
   const grouped=fs.existsSync(at('component-base.qsu'));
   if(grouped || project.components) {
-    const files=['manifest.cjs','slots.cjs','machine.cjs','index.cjs','desktop.cjs','windows.cjs','installer.ps1','bridge.cjs','https.cjs'];
-    if(!files.every(f=>same('components/'+f))) errors.push('COMPONENTS');
+    if(legacy) {
+      if(!match(components.filter(n=>n!=='components/review.cjs'),legacy)) errors.push('COMPONENTS');
+      else info.legacyVerifier=true;
+    } else if(!matches('components/',components)) errors.push('COMPONENTS');
     const machine=require('./components/machine.cjs');
     try {
       const pin=machine.policy(dir);
@@ -93,14 +104,19 @@ function checkInstall(dir,c,project,errors) {
     catch {errors.push('APP_BASE');}
   } else if(dest.kind==='tauri') layout='bridge';
   else errors.push('APP_BASE');
-  return {layout,versionMatches:pkg.version===BUNDLED,...info};
+  return {layout,versionMatches,...info};
 }
 
 function doctor(root,args) {
-  const report={format:'quietshift/doctor/1',toolVersion:BUNDLED,scope:'static',errors:[]};
+  const report={format:'quietshift/doctor/1',toolVersion:BUNDLED,scope:'static',errors:[],findings:[]};
+  function add(code,level,source,pos={}){
+    report.findings.push({level,code,source,...pos});
+    if(level==='Error'&&!report.errors.includes(code))report.errors.push(code);
+  }
   let step='ARGUMENTS';
   try {
-    const {values}=parseArgs({args,options:{installed:{type:'string'},expect:{type:'string'},host:{type:'string',multiple:true}}});
+    const {values}=parseArgs({args,options:{installed:{type:'string'},expect:{type:'string'},host:{type:'string',multiple:true},
+      manifest:{type:'string'},latest:{type:'string'},adapter:{type:'string'},probe:{type:'string'}}});
     const sources=values.host??[];
     must(sources.length<=32 && values.installed!=='','arguments');
     if(values.expect!==undefined) must(values.installed && ['bundle','bridge','components'].includes(values.expect),'expect');
@@ -108,6 +124,10 @@ function doctor(root,args) {
     step='PROJECT_CONFIG';
     const config=settings(root);
     report.project={kind:config.kind,target:config.target,...describe(config)};
+    step='TOOLS_POLICY';
+    const range=require('./tools/index.cjs').setting(root);
+    report.project.tools={policy:range,enabled:policy(range).enabled};
+    if(report.project.tools.enabled) require('./tools/format.cjs').options(range,config.publicKey);
     if(fs.existsSync(path.join(root,'quietshift.components.json'))) {
       step='COMPONENT_CONFIG';
       report.project.components=require('./components/manifest.cjs').inspect(root,config);
@@ -115,14 +135,32 @@ function doctor(root,args) {
     if(values.installed!==undefined) {
       step='INSTALL_CONFIG';
       report.installed=checkInstall(path.resolve(root,values.installed),config,report.project,report.errors);
+      if(report.installed.legacyVerifier)add('LEGACY_VERIFIER','Info','static');
       if(values.expect && report.installed.layout!==values.expect) report.errors.push('LAYOUT');
     }
     step='HOST_INPUT';
-    report.host=sources.map((name,i)=>inspectSource(root,name,i));
+    report.host=sources.map((name,i)=>inspectSource(root,name,i,add));
+    // Multiple host languages often share a project (e.g. Tauri + WebView).
+    // Treat timers in different files of one runtime as a hint, not proof.
+    const byLanguage=new Map();
+    for(const h of report.host)if(h.timers){
+      const name=path.resolve(root,sources[h.argument-1]);
+      const language=path.extname(name).toLowerCase().replace(/^\.(?:[cm]?[jt]sx?|vue|svelte)$/,'.js');
+      const first=byLanguage.get(language);
+      if(!first)byLanguage.set(language,name);
+      else if(first!==name && !report.findings.some(f=>f.code==='DUPLICATE_SDK_TIMER'))
+        add('DUPLICATE_SDK_TIMER','Warning','source',{argument:h.argument,line:h.timers[0]});
+    }
+    step='ADAPTER_INPUT';
+    require('./adapter-check.cjs').adapter(root,config,values,report,add);
   } catch {
     // No paths, application source, secrets, URLs or raw errors in this report.
     report.errors.push(step);
   }
+  for(const code of report.errors)if(!report.findings.some(f=>f.code===code))add(code,'Error','static');
+  if(report.project&&!report.errors.length)add('CONFIG_VALID','Passed','static');
+  report.summary=Object.fromEntries(['Error','Warning','Info','Passed'].map(level=>
+    [level,report.findings.filter(f=>f.level===level).length]));
   if(report.errors.length) process.exitCode=1;
   return report;
 }

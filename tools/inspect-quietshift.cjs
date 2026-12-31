@@ -27,7 +27,7 @@ function inspect(data, out, all=false) {
   const {zip,pos,count}=embedded(data);
   const expected=new Set(spec.components.slice(2,4).flatMap(c=>c.files));
   const files=new Map(),seen=new Set();
-  let at=pos, total=0;
+  let at=pos, total=0, version;
   for(let i=0;i<count;i++) {
     must(zip.readUInt32LE(at)===0x02014b50 && zip.readUInt16LE(at+10)===8,'Invalid bridge entry');
     const size=zip.readUInt32LE(at+24), len=zip.readUInt32LE(at+20);
@@ -48,7 +48,11 @@ function inspect(data, out, all=false) {
     must(raw.length===size && sha(raw)===digest,'Bridge file digest mismatch');
     files.set(name,digest);
     if(name==='quietshift.auto.json') must(same(JSON.parse(raw),settings(process.cwd())),'Different app identity');
-    else if(name==='package.json') must('v'+JSON.parse(raw).version===spec.components[2].version,'SDK version mismatch');
+    else if(name==='package.json') {
+      const pkg=JSON.parse(raw);
+      must(pkg.name==='quietshift-auto' && pkg.private===true,'Unexpected SDK package');
+      version=pkg.version;
+    }
     if(all || expected.has(name)) {
       const target=path.join(out,name);
       fs.mkdirSync(path.dirname(target),{recursive:true});
@@ -60,8 +64,13 @@ function inspect(data, out, all=false) {
     files.get('runtime/node.exe')===node && files.get('runtime/LICENSE')===license &&
     files.get('bootstrap/trust.json')===sha(fs.readFileSync(path.join(__dirname,'quietshift-auto/bootstrap/trust.json'))) &&
     files.get('component-check.cjs')===sha(fs.readFileSync(path.join(__dirname,'component-check.cjs'))),'Incorrect embedded runtime');
+  // Reject stale files, extra executable inputs and unverified templates even
+  // when their individual ZIP comments have been recomputed.
+  const {native,bridge}=require('./bridge-build.cjs').inputs(version);
+  must(files.size===bridge.size+4 && [...bridge].every(([name,digest])=>files.get(name)===digest),
+    'Embedded bridge differs from trusted tools');
   if(!all) fs.writeFileSync(path.join(out,'qs-bridge.zip'),zip,{flag:'wx'});
-  return {files:count,bridge:sha(zip),node,exe:sha(data)};
+  return {files:count,bridge:sha(zip),node,exe:sha(data),sdk:version,native:sha(JSON.stringify([...native].sort()))};
 }
 if(require.main===module) {
   const [file,out]=process.argv.slice(2);

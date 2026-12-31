@@ -57,10 +57,14 @@ function entryName(name) {
 }
 
 function unpack(raw,authority) {
+  return archive(raw,authority,ID,FORMAT,entryName);
+}
+
+function archive(raw,authority,id,format,checkName) {
   need(Buffer.isBuffer(raw) && raw.length<=4194304,'size');
-  const signed=decode(raw,ID,[authority.key]);
+  const signed=decode(raw,id,[authority.key]);
   const doc=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(signed.body));
-  need(doc?.format===FORMAT && doc.api===1 && version(doc.version).n===signed.version &&
+  need(doc?.format===format && doc.api===1 && version(doc.version).n===signed.version &&
     version(doc.version).major===version(BUNDLED).major && Array.isArray(doc.files) &&
     doc.files.length<=160,'compatibility');
   need(version(doc.node).rc===1000 && version(doc.node).n<=version(process.versions.node).n,'Node.js version');
@@ -68,7 +72,7 @@ function unpack(raw,authority) {
   for(const pair of doc.files) {
     need(Array.isArray(pair)&&pair.length===2,'entry');
     const [name,encoded]=pair;
-    entryName(name);
+    checkName(name);
     need(!files.has(name) && !parents.has(name) && typeof encoded==='string' && encoded.length<=1400000,'entry');
     for(let parent=path.posix.dirname(name);parent!=='.';parent=path.posix.dirname(parent)) {
       need(!files.has(parent),'overlapping entries');
@@ -85,4 +89,4 @@ function unpack(raw,authority) {
   return {version:doc.version,n:signed.version,hash:DIGEST(raw),files,raw};
 }
 
-module.exports={BUNDLED,ID,FORMAT,version,trust,policy,unpack,entryName,need,DIGEST};
+module.exports={BUNDLED,ID,FORMAT,version,trust,policy,unpack,entryName,need,DIGEST,archive};

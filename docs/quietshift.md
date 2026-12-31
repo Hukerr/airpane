@@ -1,20 +1,23 @@
 # AirPane 的 QuietShift 自动更新
 
-AirPane 使用 **Go 原生托盘和 WebView2**，Windows x64 用户只需下载一个 EXE。QuietShift 配置中的 `tauri` 只标识原生镜像格式。[入口](../cmd/airpane/main.go)在同一份 PE 中分派托盘、窗口、会话、传输、管理员操作、待机服务和短时更新监督进程。保留原有单实例、授权、快捷键和桌面交接。使用 [QuietShift Auto 1.0.0](../tools/quietshift-auto/README.md)。[本次验证记录及待验证项](quietshift-validation.md)包含迁移结果和上游反馈。
+AirPane 使用 **Go 原生托盘和 WebView2**，Windows x64 只分发一个 EXE。配置中的 `tauri` 仅表示原生镜像格式。[入口](../cmd/airpane/main.go)在同一份 PE 中分派托盘、窗口、会话、传输、管理员操作、待机服务和短时更新监督进程。
+
+项目保留 [QuietShift Auto 1.2.0](../tools/quietshift-auto/README.md) 作为离线基线。已安装客户端和构建机分别授权兼容更新。**常规发版直接运行原构建与发布流程，无需先手工替换 SDK。** 见[验收记录](quietshift-1.2-validation.md)和[此前的 1.0.0 记录](quietshift-validation.md)。
 
 ## 交付给已有用户
 
 | 原安装 | 正式发布后的路径 |
 | --- | --- |
 | 1.5.0、1.5.1 | 原更新器仍从 `latest.qsu` 取一份签名的 `AirPane.exe`。新版带齐新引导器和组件校验。首次切换由旧版监督，新进程仍需通过离线运行时探测。无需额外安装包。已分别实测 1.5.0 自动升级和 1.5.1 手动升级 |
+| 1.5.2 | 沿用 `latest.qsu` 和 `components.qsu`。同一次应用更新交付新版 Go 适配层、桥接程序和启动模板，继续复用原有资源块与授权。无需迁移安装包 |
 | 已关闭 AirPane 自动检查 | 保留关闭选择。用户可在「软件设置 → 关于」手动检查一次。不会为了迁移强行启用应用更新。已授权的 SDK 通道独立继续 |
 | 1.4.3 及更早 | 仍由原 GitHub 更新器或原发布页交付完整 EXE。结束远控和传输后按旧流程更新。旧程序没有本次交接机制 |
 | 已启用完整控制 | 优先从正在运行的托盘内更新。受保护的主程序按原位置换版，保留原账户、登录任务和程序路径。未授权的用户不会被自动开启完整控制 |
 | 已安装登录前待机服务 | 桌面健康后另行核验服务。早期安装可能需要在「设置 → 常规 → 更新待机服务」完成一次本机授权。未安装的用户不做任何服务操作 |
 
-稳定版 SDK 可由现有 RC6 引导器独立取得。**新的 Go 监督代码、固定引导器、私有 Node 和 Windows 服务逻辑仍需一次 AirPane 版本交付**。应用开关关闭时不会只为服务联网。旧版只保存 `latest.qsu`，若机器上同时有旧服务，待下次允许的应用检查取得匹配的组件清单后再维护。
+旧引导器可独立取得兼容的 SDK 运行时。**Go 原生代码、固定引导器、私有 Node 和 Windows 服务逻辑随 AirPane 构建交付**。应用检查关闭时不会只为服务联网。1.5.0、1.5.1 只保存 `latest.qsu`，若同时安装了旧服务，待下次允许的应用检查取得匹配的组件清单后再维护。
 
-## 两条独立通道
+## 客户端的两条独立通道
 
 | 通道 | 触发与生效 | 信任与限制 |
 | --- | --- | --- |
@@ -35,12 +38,12 @@ SDK 更新授权 QuietShift 官方交付可用当前用户身份运行的代码�
 
 ## 便携版与组件清单
 
-[quietshift.components.json](../quietshift.components.json) 定义 6 个逻辑组件、9 条文件记录。签发使用官方 `quietshift/components/1`，客户端调用官方 [manifest.cjs](../tools/quietshift-auto/components/manifest.cjs) 的 `decode` 与 `compare`。Go 保留原生验证、分块传输和唯一的切换流程。没有启动第二个桌面监督器。
+[quietshift.components.json](../quietshift.components.json) 定义 6 个逻辑组件、9 条文件记录。`portable.legacy=true` 为旧客户端持续提供单入口 `latest.qsu`，`portable.sameImage=["host","standby"]` 将两项受保护角色绑定到主 EXE。官方发布器生成 `components.qsu`、旧协议投影和共享块。AirPane 的 Go 代码继续负责下载、验签、权限和唯一的切换流程。
 
 | 组件 | 交付物和版本约束 |
 | --- | --- |
 | `airpane` | 唯一需组装的 EXE，含启动、临时监督、界面与资源。要求 `bridge`、`host` 至少 1.5.2，实际要求与本次标签相同 |
-| `bridge` | PE 内的 `qs-bridge.zip`，版本随 AirPane。要求 SDK 至少 1.0.0、Node 至少 24.22.3 |
+| `bridge` | PE 内的 `qs-bridge.zip`，版本随 AirPane。源码配置以工具包基线为 SDK 下限，签发时将 `requires.sdk` 和 `sdk.version` 同步设为实际受信模板版本。Node 下限为 24.22.3 |
 | `sdk` | 内置 `package.json`、`start.cjs`、`bootstrap/trust.json` 的声明。其余引导器、SDK、诊断与组件模块由整个 ZIP 和逐文件 SHA-256 覆盖。独立的签名 SDK 缓存在运行时另行选择 |
 | `node` | `runtime/node.exe` 24.22.3 x64 与 `runtime/LICENSE`，均固定摘要 |
 | `host`、`standby` | 机器范围的管理员角色和可选待机服务。两项都使用与主程序逐字节相同的 PE，固定角色和参数。另有 `quietshift/protected/1` 授权签名。逻辑名不作为外部路径执行 |
@@ -50,7 +53,7 @@ AirPane 没有单独发布的 Launcher、Supervisor 或私有 DLL。系统 WebVi
 ### 下载、校验和切换
 
 1. [更新器](../internal/updater/quietshift.go) 只由正常托盘实例启动。会话、文件窗口、无界面和带 `--config` 或 `--port` 参数的独立实例不重复启动。开发构建和预发布版本不自动换到正式版。
-2. [Go 验签](../internal/updater/manifest.go) 和 `native <当前标签> --stdin --cached-sdk` 对同一份 `latest.qsu` 核对身份、版本和字节。SDK 不可用时保留原生检查，结论冲突拒绝切换。新候选还必须经过 [Go 组件校验](../internal/updater/components.go) 和内置 [固定验证脚本](../tools/component-check.cjs)。组件验证不可用时保留原安装。双清单跨代、组件缺失、摘要混用、依赖不足、角色变化、降级或同版改写都会中止。CDN 暂时不同步时等待下一次检查。
+2. [Go 验签](../internal/updater/manifest.go) 和 `native <当前标签> --stdin --cached-sdk` 核对同一份 `latest.qsu`。对 `components.qsu`，[原生验证](../internal/updater/components.go)独立核对身份、角色、版本、授权和块序列。生成的 Go 适配器再执行 `NewTrust`、`VerifyPair`、`Require` 和有历史清单时的 `CompareComponents`。普通用户令牌下的 [组件复核](../internal/qsbridge/components.go)把原始签名字节交给 `components verify --stdin`，使用内置验证器与已确认 SDK 离线复核，核对应用身份、入口、版本、清单摘要及组件目录摘要。保留 [项目固定检查](../tools/component-check.cjs) 对上代记录和机器角色的核对。复核失败、结论冲突、清单跨代或同版本改写都会停止更新。CDN 同步后可重试。
 3. 两份清单中的主程序和受保护角色必须有相同版本、文件摘要和块序列。按 [blocks.go](../internal/updater/blocks.go) 在当前 PE 查找相同内容，再利用已验证块缓存。只请求缺块，每次重读校验长度和 SHA-256。中断后在下一次允许的检查中按块续传。验整文件、PE 结构、平台、产品与版本，并核对 PE 内 ZIP 和组件条目。服务副本和内置运行时无需另行下载。
 4. 允许工作中准备。远控、文件窗口和传输、编辑、输入法组字、敏感信息显示、授权或 SDK 试运行均会推迟交接。页面至少 30 秒无操作后申请交接。[工作屏障](../internal/hub/handoff.go) 再查会话和请求，暂停接收新工作。仅用继承管道传递页面、标签、设备 ID、滚动位置或托盘状态。未提交输入留在原窗口。PIN、剪贴板、令牌和草稿不落入交接文件。配置、设备、配对、密钥和接收目录不属于更新集合。
 5. [监督进程](../internal/updater/supervisor.go) 来自已校验并刷盘的当前 EXE 备份。固定目标从自身位置推导，核对父进程、账号、登录会话、互斥锁、签名和试运行记录。原进程释放窗口、端口和锁后退出。监督进程等待原映像卸载，通过 [Windows 同卷替换](../internal/updater/replace.go) 切换。拒绝共享锁时保留原文件。普通更新需要本机固定盘和支持该操作的文件系统，建议 NTFS。
@@ -61,34 +64,48 @@ AirPane 没有单独发布的 Launcher、Supervisor 或私有 DLL。系统 WebVi
 - [受保护托盘](../internal/winapi/login.go) 的安装根为 `%ProgramFiles%\AirPane Host-<SID>`。只有用户预先启用的完整控制模式沿用其高权限托盘。临时提权的便携程序不进行高权限自替换。核对安装位置和受保护目录 ACL。窗口、Node、编码器和用户文件访问继续使用普通令牌。获取普通令牌失败时不以管理员身份启动 SDK。
 - [待机服务维护](../internal/updater/machine.go) 只处理已安装、可识别且版本落后的 `AirPaneStandby`。桌面提交后单独排队，复用工作屏障。仅凭本地双签名记录可离线继续。维护失败保留旧服务和已健康的桌面。需 UAC 时先记录本地待办，拒绝、失败或结果不明不自动重弹。用户可在本机明确重试。
 - 旧路径 `%ProgramFiles%\AirPane\AirPaneStandby.exe` 没有新版授权入口。普通托盘下仅允许本机点击更新，复查当前 EXE 身份、签名和固定路径并在授权过程中锁住文件和父目录。下载目录、应用缓存、临时目录、联接或网络盘不作为旧服务更新的提权入口。已有受保护安装使用经验证的固定本机入口。前端不能提供路径、命令或最低版本。
-- [服务适配器](../internal/winapi/standby_update.go) 限制账户为 LocalService，固定服务名、独立进程和参数。重新验签和核对复制后摘要，按内容摘要在 `%ProgramFiles%\AirPane Standby\` 建受保护子目录。全机锁下切换 SCM 路径，保留启动类型与此前运行状态。运行中的服务复核 PID 和镜像路径，失败尝试切回旧路径。已停止服务维持停止，只验注册和文件，需下次启动验证真实运行。旧目录保留作恢复用途。
+- [服务适配器](../internal/winapi/standby_update.go) 限制账户为 LocalService，固定服务名、独立进程和参数。重新验签和核对复制后摘要，按内容摘要在 `%ProgramFiles%\AirPane Standby\` 建受保护子目录。全机锁下切换 SCM 路径，保留启动类型与此前运行状态。运行中的服务复核 PID 和镜像路径，失败尝试切回旧路径。已停止服务维持停止，只验注册和文件，需下次启动验证真实运行。旧目录保留作恢复用途。编译进 EXE 的官方 ACL 适配器额外检查受保护路径和运行中的新服务，原有路径、目录权限、启动命令与进程检查继续有效。
 - 桌面与待机服务是两个独立的恢复单元。后者无桌面协议依赖，拒绝授权时可暂时保留旧服务。若以后新增必须同步的服务、独立管理员 worker 或 DLL，先设计受保护端协议探测、版本绑定和恢复事务。不能把依赖服务按当前待机服务处理。
 
 ## 开发者维护指南
 
-先读本仓库的 [QuietShift 维护手册](../tools/quietshift-auto/AGENTS.md)、上游 [原生接入](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/README.md)、[多组件与迁移](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/components.md)、[SDK 更新](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/sdk-updates.md)和[应用周期](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/checks.md)。在仓库根目录操作。已有项目跳过 `init`，原样保留 [自动更新配置](../quietshift.auto.json)、[项目配置](../quietshift.project.json)、原密钥、公钥、地址、目标平台及业务授权。
+先读[项目维护说明](../AGENTS.md)、[官方维护手册](../tools/quietshift-auto/AGENTS.md)、[工具更新](https://github.com/Hukerr/QuietShift/blob/v1.2.0/docs/build-updates.md)、[原生便携版](https://github.com/Hukerr/QuietShift/blob/v1.2.0/auto/native/portable.md)和[运行时更新](https://github.com/Hukerr/QuietShift/blob/v1.2.0/docs/sdk-updates.md)。在仓库根目录操作。已有项目禁止重跑 `init` 或重建密钥，保留 [客户端配置](../quietshift.auto.json)、[应用身份与入口](../quietshift.project.json)、原签名凭据、公钥、信任根、更新地址及业务授权。
+
+| 自动维护对象 | 生效时间与边界 |
+| --- | --- |
+| 客户端 SDK | `quietshift.auto.json` 中的 `sdk: "compatible"` 控制运行时。应用版本不变也能升级，关闭 AirPane 自动检查不影响它 |
+| 构建工具 | [quietshift.tools.json](../quietshift.tools.json) 中的 `tools: "compatible"` 独立授权签名构建工具。`build.ps1` 和 CI 每次构建选择一次，正式签发再按受信项目策略选择分块工具。此文件仅纳入源码，不随客户端分发 |
+| Go 适配、ACL 和启动模板 | 同一次 `tools prepare go-acl` 产生的源码和桥接包随下一次正常 AirPane 编译、交付而生效。用户态 SDK 不会重写 EXE、启动器、服务或受保护目录 |
+| 人工维护范围 | 固定 CLI 与 Doctor、上游信任变更、跨主版本或协议变更、私有 Node、Windows 权限、业务规则和迁移接口。新增 DLL、组件角色或签名布局前先测试旧客户端兼容性 |
 
 | 目的 | 在项目根执行 | 对已有用户的影响 |
 | --- | --- | --- |
+| 核对构建授权 | `node tools/quietshift-auto tools status` | 仅读取策略及本机工具缓存。与客户端的 SDK 缓存分开 |
+| 检查构建源 | `node tools/quietshift-auto tools check` | 联网验签和试用，不发布。与内置版相同时可返回 `bundled / unchanged`，正式构建无需预先执行 |
+| 初次授权构建机 | `node tools/quietshift-auto tools compatible` | 已执行，保留策略文件。项目要求两个策略均为 `compatible`，不要每次构建改写配置 |
 | 查看 SDK 策略、周期 | `node tools/quietshift-auto sdk status` 和 `node tools/quietshift-auto sdk interval` | 只读。本机缓存状态与项目配置分别显示 |
 | 接收兼容正式版 | `node tools/quietshift-auto sdk compatible` | 本项目已启用，Go 端也要求此策略。切换策略需先审核授权范围、配置验证与测试 |
 | 调整 SDK 周期 | `node tools/quietshift-auto sdk interval 30m` | 示例，仅改项目的 `sdkInterval`。接受正整数和小写 `s`、`m`、`h`，1 秒至 168 小时 |
-| 恢复 SDK 默认周期 | `node tools/quietshift-auto sdk interval default` | 删除覆盖项，1.0.0 默认为一小时。本次交付保持默认 |
+| 恢复 SDK 默认周期 | `node tools/quietshift-auto sdk interval default` | 删除覆盖项，默认为一小时。本次交付保持默认 |
 | 查看或改 AirPane 默认周期 | `node tools/quietshift-auto checks status` 或 `node tools/quietshift-auto checks 5m` | 只影响跟随默认的用户。当前 `checkInterval` 为 `15m`。保留用户的 `checks.json` |
 
-[托盘更新器](../internal/updater/quietshift.go) 只启动一次 [SDK 检查](../internal/updater/sdk.go)。[Go 调度器](../internal/qsbridge/sdk.go) 按 1.0.0 原生示例读取 `start.cjs native --sdk-plan`，校验 `quietshift/sdk-plan/1`、开关与毫秒数。有效期为 1000 至 604800000 毫秒，关闭时为 0。联网启动时检查，每次完成后再等待一个周期。等待期间不保留 Node 进程。退出时取消检查。
+[托盘更新器](../internal/updater/quietshift.go) 只启动一次 [SDK 检查](../internal/updater/sdk.go)。[Go 调度器](../internal/qsbridge/sdk.go) 按官方原生接口读取 `start.cjs native --sdk-plan`，校验 `quietshift/sdk-plan/1`、开关与毫秒数。有效期为 1000 至 604800000 毫秒，关闭时为 0。联网启动时检查，每次完成后再等待一个周期。等待期间不保留 Node 进程。退出时取消检查。
 
 [网络状态](../internal/updater/sdk_network.go) 优先使用 Windows 的联网通知。断网期间暂停，重连时补查一次。重复通知合并，进行中的成功检查可覆盖同时发生的重连。系统不支持通知时每 10 秒查看本地网卡地址，此时上游断网但地址未变的情况要等下一轮定时检查。应用验签只调用 `native <当前标签> --stdin --cached-sdk`，与独立的 `sdk check` 串行。SDK 配置、频率和日志不发给 WebView2。不要再添加固定周期、单独的前端定时器或用户开关。
 
-修改配置后重新构建。同步调整 [安装测试](../internal/qsbridge/installed_test.go)、[最终产物检查](../tests/quietshift/installed.cjs) 的预期。维护版本时核对 [Go 资源清单](../internal/qsbridge/install.go)、[版本规则](../internal/qsbridge/bridge.go)、[组件版本与依赖](../quietshift.components.json)、[打包脚本](../tools/build-bridge.ps1)、[归档格式](../tools/packbridge/main.go)、[发布检查](../tools/inspect-quietshift.cjs) 及 [验收脚本](../tests/quietshift/acceptance.cjs) 固定的上游提交。Node 版本或压缩包标记改变时同步更新客户端与发布端。维持 `tools/.gitattributes` 的逐字节归档要求。若改变角色、布局、文件名或依赖图，需要支持在先版本读取的过渡方案。
+构建授权只允许经官方固定公钥验证的兼容正式版。构建缓存按身份存放于 `~/.quietshift/tools-v1/`。离线优先使用已确认的兼容归档，必要时回到仓库基线。检查 `tools.version`、`source`、`state` 和外部归档的 `sha256`。坏签名、错误通道、失败探针和不可信模板不能成为输入。保留隔离和最高版本记录。已发布的 SDK 高于当前构建可取得的版本时，应恢复可信工具后重新构建，不能绕过组件防降级。
+
+工具目录与官方 kit 保持字节一致，额外保留 `runtime-node.LICENSE`。业务逻辑在目录外。仅在调整信任边界、基线或不兼容接口时手工核对[资源清单](../internal/qsbridge/install.go)、[组件配置](../quietshift.components.json)、[准备脚本](../tools/bridge-build.cjs)、[归档格式](../tools/packbridge/main.go)、[发布校验](../tools/inspect-quietshift.cjs)、[项目测试](../tests/quietshift/)及 `tools/.gitattributes`。改变应用或 SDK 的默认周期还需同步修改相应测试。
 
 ## 构建与发布
 
 1. 更新 `internal/protocol/protocol.go`、窗口显示版本、`winres/winres.json` 和对应的 `cmd/airpane/rsrc_windows_amd64.syso`。在干净的 Windows x64 检出目录用 Go 1.26.11、PowerShell 7 和 Node.js 24.22.3 运行 `.\build.ps1`。避免直接覆盖用户正在运行的 EXE。
-2. 脚本获取并核对固定 Node.js 和许可，调用 `node tools/quietshift-auto bridge`。加入本项目验证脚本，运行安装检查，把带逐文件 SHA-256 的 ZIP 通过 `-tags quietshift` 内嵌到同一程序。普通用户只下载 `AirPane.exe`。不交付测试密钥、源目录、独立安装脚本或测试基线。
-3. 完成下方验收后，按原流程发布版本匹配的正式 GitHub 标签或 Release。[Windows 工作流](../.github/workflows/ci.yml) 先验证构建，再创建或补传附件。内置 GitHub 令牌产生的发布事件不会再次触发工作流，签发仍在原任务末尾执行。普通分支、草稿和预发布不签发。
-4. [签发脚本](../tools/publish-quietshift.cjs) 核对目标仓库、SHA、标签和两个同内容附件的大小与摘要，从实际发布 PE 中提取内部组件。使用原 Actions 密钥 `QUIETSHIFT_SIGNING_KEY` 签发完整组件记录及同一 PE 的旧协议记录。只对真实 CI 开放签名凭据。勿将私钥放进项目。
-5. 保留 [github.cjs](../tools/quietshift-auto/github.cjs) 的 `deliverVerified(..., afterPrepare)` 适配和 `runtime-node.LICENSE`。每版在一次 Git 快进提交中同步 `components.qsu`、`latest.qsu` 与共用的内容块。旧版始终可以读取完整 EXE，无需独立的 `legacyBridge` 安装器。签发后回读两个远端签名，核对标签、摘要和发布输入。相同内容重复执行可返回 `unchanged`，同版不同字节需升级版本号。**请勿以原版通用发布命令替换项目入口**，否则无法持续更新两个指针。
+2. [构建脚本](../tools/build-bridge.ps1)核对 Node 和许可，在全新目录运行一次 `node tools/quietshift-auto tools prepare go-acl <新目录>`。要求 `version`、`bridgeVersion`、`tools.version` 相等。基线按工具包清单核算，外部归档按固定公钥、工具身份、版本和策略复核。校验所有文件后才生成 `dist/qsbuild/airpane_version.go`。同一次准备产生的 `bridge/` 加入项目检查和 Node，通过 Doctor 后压成 `dist/qs-bridge.zip`。
+3. [build.ps1](../build.ps1) 用 `go list` 检查实际依赖，经 [internal/qsnative](../internal/qsnative/) 和 `-tags quietshift` 编译 `dist/qsbuild`、`dist/qsbuild/acl`，同时嵌入 ZIP。普通开发构建只引用本地基线。生成目录和 ZIP 均为一次构建的输出，禁止混用或手改。应用 ID、内置 SDK 版本及实际启动探针必须相符。
+4. [Windows 工作流](../.github/workflows/ci.yml) 的构建任务无应用签名密钥，不保留检出凭据。将两份同内容 EXE 和 `dist/quietshift-proof.json` 交给独立发布任务。证明文件包含版本、文件集合摘要和选用外部包时的官方签名归档，只用作核验材料。它不提供信任根或可执行命令，不作为用户附件。若需复现，保留该次受信输入、构建证明和发布日志。空白构建机未必拥有旧缓存。
+5. 按原流程发布正式标签或正式 Release。[签发入口](../tools/publish-quietshift.cjs) 核对仓库、事件、提交、远端标签、两个附件的长度和 SHA-256。只从已核验 PE 提取资源。发布任务按可信源码重新验证工具归档和嵌入文件，构造临时项目配置，保留 `quietshift.tools.json`，仅根据实际内置 SDK 调整两处依赖字段。仅正式签名步骤使用原 `QUIETSHIFT_SIGNING_KEY`，普通分支、草稿和预发布不签发。
+6. 调用官方四参数 `deliverVerified(transport, tag, payload, project)`。发布器独立选择经批准的分块工具，固定签发端复核每块。不要恢复第五个回调、手工投影或重复签发。两份清单、受保护角色授权及共享块通过同一个 Git 提交进入 `quietshift-updates`。回读分支头、双签名、组件文件摘要和块引用。上传和签发在同一工作流内完成，不依赖 GitHub 令牌触发第二次发布事件。
+7. 相同输入重试应返回 `unchanged`。如果不同时间选中的原生模板或分块算法不同，先对照记录，不要改写同一发布标签。无法复现原签名输入时用更高应用版本交付。网络或推送失败时保留已验证产物并核对更新分支后再处理。
 
 ## 文件与排错
 
@@ -107,7 +124,7 @@ AirPane 没有单独发布的 Launcher、Supervisor 或私有 DLL。系统 WebVi
 
 ```powershell
 .\build.ps1
-node tools/quietshift-auto doctor --host internal/updater/quietshift.go --host internal/updater/sdk.go --host internal/qsbridge/sdk.go --host internal/qsbridge/bridge.go --host internal/qsbridge/install.go --host internal/hub/assets/app.js --host internal/hub/assets/index.html
+node tools/quietshift-auto doctor --adapter tools/quietshift-adapter.json --host internal/updater/quietshift.go --host internal/updater/sdk.go --host internal/qsbridge/sdk.go --host internal/qsbridge/bridge.go --host internal/qsbridge/install.go --host internal/hub/assets/app.js --host internal/hub/assets/index.html
 node tests/quietshift/installed.cjs --run
 node --test tests/connections.test.cjs tests/quietshift/publish.test.cjs
 go test -tags quietshift -count=1 -run '^TestQuietShift' ./internal/qsbridge ./internal/updater ./internal/host ./internal/hub ./internal/winapi
@@ -118,17 +135,22 @@ Remove-Item Env:AIRPANE_TEST_SDK_ONLINE
 ```
 
 - `installed.cjs` 检查实际 PE、配套 ZIP 和所有文件，调用官方 `doctor --installed <目录> --expect bridge`。加 `--run` 在临时配置下运行最终原版程序的 `--verify-update-bundle`，核对实际解出目录、内置 Node、`native --sdk-plan` 和组件探针。不启动正常托盘、网络监听或系统设置。CI 可在高权限构建机省去 `--run` 做静态检查。
-- 脚本还在独立测试信任域调用 `bundle` 和 `doctor --installed <目录> --expect components`。这是协议核验样本。生产包使用 Go 自管桥接。预期 `errors` 为空，`requiresMachineAdapter: true` 由本项目原生代码负责。静态工具无法验证 Windows ACL、SCM 或 UAC。检查 `doctor` 的所有信号，`SIX_HOUR_LITERAL` 指向本项目的 AirPane 应用选项时要保留。
-- 下列命令需要能从本仓库读取 v1.5.0 提交 `3301ec58dd73790be5a0a1b6eb2f00b732c60bfa` 和 v1.5.1 提交 `72f034e114c245959947df86988223ff88dcb41d`。脚本核验上游提交，测试应用使用本地文件源和独立的本地 Git 仓库，不向正式分支推送。
+- 还会在临时密钥下检查官方 `bundle` 生成的组件样本，生产包只使用 Go 自管桥接。检查 `errors`、`findings` 和 `installed.signedTools`。使用外部签名模板时应在有已确认归档的构建用户下运行 Doctor。`OS_VALIDATION_REQUIRED` 和 `NO_LIVE_RECEIPTS` 提醒另做系统验收。`requiresMachineAdapter` 由本项目原生授权与服务逻辑承担。
+- 跨版验收需要本地 Git 可读取 v1.5.0、v1.5.1 和 v1.5.2 的历史提交。测试脚本核对上游提交，使用临时密钥、独立配置和本地文件源，不向正式仓库推送。
 
 ```powershell
 $qs = Join-Path $env:TEMP ("QuietShift-" + [guid]::NewGuid())
-git clone --branch v1.0.0 --depth 1 https://github.com/Hukerr/QuietShift.git $qs
+git clone --branch v1.2.0 --depth 1 https://github.com/Hukerr/QuietShift.git $qs
+node tests/quietshift/future.cjs $qs
 node tests/quietshift/acceptance.cjs $qs --migrate=1.5.0
 node tests/quietshift/acceptance.cjs $qs --migrate=1.5.1
+node tests/quietshift/acceptance.cjs $qs --migrate=1.5.2
+node tests/quietshift/acceptance.cjs $qs --tray
 node tests/quietshift/acceptance.cjs $qs
 ```
 
-把正式发布的 [1.5.0](https://github.com/Hukerr/airpane/releases/download/v1.5.0/AirPane-v1.5.0.exe) 和 [1.5.1](https://github.com/Hukerr/airpane/releases/download/v1.5.1/AirPane-v1.5.1.exe) 按原文件名放在 `dist`，使用 `node tests/quietshift/legacy_blocks.cjs <新候选文件路径>` 复测真实 EXE 的差分重建。脚本先核对两份旧程序的固定 SHA-256，使用内存中的临时密钥及临时文件源。分别编译两个历史提交，按原协议验签、组装和核对新包，不启动被测 EXE。使用的临时签名和记录不会进入生产通道。
+`future.cjs` 在隔离信任域内以相同项目输入运行两次正式构建，验证临时签名的更高工具、原生标记、模板、签发分块、双清单、断网缓存和故障隔离。`acceptance.cjs` 使用真实 Windows 进程和 WebView2，分别覆盖历史迁移、仅托盘切换和故障恢复。具体模拟边界见[验收记录](quietshift-1.2-validation.md)。
 
-另可用 Python 3.10+ 对[已发布的 v1.5.1](https://github.com/Hukerr/airpane/releases/download/v1.5.1/AirPane-v1.5.1.exe) 运行 `python tests/quietshift/legacy_sdk.py <文件路径>`。只接受该版官方 SHA-256，核验并提取旧引导器，在临时用户目录关闭应用检查，直接连接 QuietShift 官方源并检查 SDK 更新。无需启动旧版托盘。实际覆盖面、限制和上游建议见[验收报告](quietshift-validation.md)。
+将正式发布的 [1.5.0](https://github.com/Hukerr/airpane/releases/download/v1.5.0/AirPane-v1.5.0.exe)、[1.5.1](https://github.com/Hukerr/airpane/releases/download/v1.5.1/AirPane-v1.5.1.exe)、[1.5.2](https://github.com/Hukerr/airpane/releases/download/v1.5.2/AirPane-v1.5.2.exe) 按原文件名放在 `dist`。运行 `node tests/quietshift/legacy_blocks.cjs`，使用三版历史读取器重建本次正式格式的候选 EXE，使用本次构建对应的 `dist/quietshift-proof.json`。测试在独立目录内比较旧投影与官方便携清单，生产脚本不依赖旧补丁。
+
+可选联网测试用 Python 3.10+ 执行 `python tests/quietshift/legacy_sdk.py dist/AirPane-v1.5.2.exe`，也接受 v1.5.1 的正式文件。先验官方 EXE 摘要，再用提取的引导器和独立用户目录关闭应用检查，从官方源获取 SDK。不会启动旧版托盘。

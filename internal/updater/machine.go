@@ -244,7 +244,7 @@ func installedImage(exe string) (imageSpec, error) {
 	if err != nil {
 		return imageSpec{}, err
 	}
-	set, err := c.decodeSet(manifest, img)
+	set, err := c.decodeSet(manifest, raw, img)
 	if err != nil {
 		return imageSpec{}, err
 	}

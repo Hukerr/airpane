@@ -6,35 +6,49 @@ const path = require('node:path');
 const os = require('node:os');
 const {execFileSync} = require('node:child_process');
 const {deliverVerified,parseEvent} = require('./quietshift-auto/github.cjs');
-const {settings,must,serial,sha,wire,verified} = require('./quietshift-auto/common.cjs');
-const {decode} = require('./quietshift-auto/components/manifest.cjs');
-const {loadKey} = require('./quietshift-auto/publish.cjs');
+const {settings,must,serial,sha} = require('./quietshift-auto/common.cjs');
+const {verifyPair} = require('./quietshift-auto/components/manifest.cjs');
+const {components} = require('./bridge-build.cjs');
 const {inspect} = require('./inspect-quietshift.cjs');
 
-// Older AirPane builds can install the entire new stack from one native/1
-// entry. Sign that very same entry for them, without a second Git push.
-function addPortable(build) {
-  const {config,folder,record}=build;
-  must(!build.legacy && record.launch==='app' && record.system?.files.length===2 &&
-    record.image.entry==='AirPane.exe' && record.image.entries[0][0]==='AirPane.exe','Expected the portable component set');
-  const image={...record.image,entries:[record.image.entries[0]]};
-  const raw=wire.encode(config.id,record.version,Buffer.from(JSON.stringify(image)),loadKey(process.cwd(),config));
-  build.legacy={config,raw,image,record:verified(raw,config,path.join(folder,'blocks'))};
+// The project is constructed only from the trusted source configuration and
+// a verified SDK version. No tool policy or executable comes from a feed.
+function stageProject(root,project,payload,sdk) {
+  fs.mkdirSync(project);
+  for(const name of ['quietshift.auto.json','quietshift.project.json','quietshift.tools.json'])
+    fs.copyFileSync(path.join(root,name),path.join(project,name),fs.constants.COPYFILE_EXCL);
+  const spec=components(sdk);
+  must(spec.portable?.legacy===true && spec.portable.sameImage.join(',')==='host,standby' &&
+    spec.components.map(c=>c.id).join(',')==='airpane,bridge,sdk,node,host,standby','Invalid portable layout');
+  fs.writeFileSync(path.join(project,'quietshift.components.json'),JSON.stringify(spec),{flag:'wx'});
+  for(const name of ['quietshift.auto.json','quietshift.project.json','quietshift.components.json'])
+    fs.copyFileSync(path.join(project,name),path.join(payload,name),fs.constants.COPYFILE_EXCL);
 }
 
-function readBack(dir,git,env,tag,config,prepared) {
+function readBack(dir,git,env,tag,config,result) {
   const ref='refs/heads/quietshift-updates';
   const head=git('ls-remote','origin',ref).split('\t')[0];
-  must(/^[a-f0-9]{40}$/.test(head),'Missing update branch');
+  must(/^[a-f0-9]{40}$/.test(head) && head===result.commit,'Unexpected update branch head');
   git('fetch','--no-tags','--quiet','--depth=1','--no-write-fetch-head','--refmap=','origin',ref);
   const blob=name=>execFileSync('git',['cat-file','blob',head+':'+name],{env,maxBuffer:16*1024*1024});
-  const group=decode(blob('components.qsu'),config);
-  const single=verified(blob('latest.qsu'),config);
-  must(single.tag===tag && group.tag===tag && single.hash===prepared.legacy.record.hash &&
-    group.hash===prepared.record.hash,'Remote update heads do not match this release');
+  const raw=blob('components.qsu'), single=blob('latest.qsu');
+  const group=verifyPair(raw,single,config);
+  must(group.tag===tag && sha(single)===result.legacySha256 && group.hash===result.sha256 &&
+    group.image.entry==='AirPane.exe' && group.components.length===6 &&
+    group.system?.files.length===2 && group.image.entries.length===9,
+    'Remote update heads do not match this release');
+  const mirrors=new Set(['protected/AirPane.exe','protected/AirPaneStandby.exe']);
+  const blocks=new Set(git('ls-tree','-r','--name-only',head,'--','blocks').split('\n'));
   for(const [name,item] of group.image.entries) {
-    const bytes=fs.readFileSync(path.join(dir,name));
+    const bytes=fs.readFileSync(path.join(dir,mirrors.has(name)?'AirPane.exe':name));
     must(bytes.length===item.size && sha(bytes)===item.sha256,'Published component differs from payload');
+    let offset=0;
+    for(const [n,hash] of item.blocks) {
+      must(blocks.has('blocks/'+hash+'.qsb') && sha(bytes.subarray(offset,offset+n))===hash,'Missing or mismatched block');
+      offset+=n;
+    }
+    must(offset===item.size,'Incomplete blocks');
+    if(mirrors.has(name)) must(require('node:util').isDeepStrictEqual(item,group.image.entries[0][1]),'Role differs from entry');
   }
   return head;
 }
@@ -79,23 +93,16 @@ function run() {
   must((refs.get(ref+'^{}') || refs.get(ref)) === head, 'Release tag has moved');
   const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'airpane-qs-'));
   try {
-    for (const name of ['quietshift.auto.json','quietshift.project.json','quietshift.components.json'])
-      fs.copyFileSync(path.join(root,name),path.join(dir,name));
-    fs.writeFileSync(path.join(dir,'AirPane.exe'),data,{flag:'wx'});
-    inspect(data,dir);
-    // The two optional protected roles have the same PE with fixed arguments.
-    // The content-addressed transport stores identical bytes only once.
-    fs.mkdirSync(path.join(dir,'protected'));
-    for(const name of ['AirPane.exe','AirPaneStandby.exe'])
-      fs.writeFileSync(path.join(dir,'protected',name),data,{flag:'wx'});
-    let prepared;
-    const result=deliverVerified(root,tag,dir,root,build=>{
-      addPortable(build);
-      prepared=build;
-    });
-    if(result.status!=='older') result.feed=readBack(dir,git,env,tag,config,prepared);
+    const project=path.join(dir,'project'), payload=path.join(dir,'payload');
+    fs.mkdirSync(payload);
+    const {sdk}=inspect(data,payload);
+    stageProject(root,project,payload,sdk);
+    fs.writeFileSync(path.join(payload,'AirPane.exe'),data,{flag:'wx'});
+    // One call signs both projections, including both machine roles.
+    const result=deliverVerified(root,tag,payload,project);
+    if(result.status!=='older') result.feed=readBack(payload,git,env,tag,config,result);
     return result;
   } finally { fs.rmSync(dir,{recursive:true,force:true,maxRetries:4}); }
 }
 if (require.main === module) console.log(run());
-module.exports = {validate,addPortable};
+module.exports = {validate};

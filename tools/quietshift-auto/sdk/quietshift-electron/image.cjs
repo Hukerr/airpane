@@ -58,7 +58,7 @@ function injection(version) {
 
 function compose(options, validateOnly = false) {
   const { root = '.', main, page = 'index.html', files, hooks, version,
-    transfer = 'inline', blockDir, seedDir } = options;
+    transfer = 'inline', blockDir, seedDir, describe = blocks.describe } = options;
   versionNumber(version);
   if (!['auto', 'inline', 'blocks'].includes(transfer)) throw Error('Invalid image transfer mode');
   const adapter = path.posix.join(path.posix.dirname(fileName(page)), 'quietshift-hooks.js');
@@ -79,7 +79,7 @@ function compose(options, validateOnly = false) {
   let left = LIMIT;
   const entries = names.map((name, i) => {
     const { file, size } = sources[i];
-    if (chunked && name !== page) return [name, blocks.describe(file, size, save)];
+    if (chunked && name !== page) return [name, describe(file, size, save)];
     if (size > left || (chunked && size > blocks.MAX)) throw Error('Oversized inline resource or HTML page');
     let raw = fs.readFileSync(file);
     blocks.guard(raw);

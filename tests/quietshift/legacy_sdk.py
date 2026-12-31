@@ -1,4 +1,4 @@
-"""Run the official AirPane v1.5.1 bootstrap in a fresh profile, never the desktop.
+"""Run the official AirPane v1.5.1 or v1.5.2 bootstrap in a fresh profile, never the desktop.
 
 Opt-in Windows test. Downloads a compatible SDK from the official QuietShift
 feed. No application feed requests, signing keys or installed profile needed.
@@ -15,7 +15,11 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RELEASE = "db83dd561ad40428f1e8e7434cb71c9601583313ff6bb782cbc78a21cba2cd1d"
+RELEASES = {
+    "db83dd561ad40428f1e8e7434cb71c9601583313ff6bb782cbc78a21cba2cd1d": ("1.5.1", "1.0.0-rc.6", 64, b""),
+    "a50fb47c040e2305552686da251dd885879903800b142d7371bfc8c2c023c437":
+        ("1.5.2", "1.0.0", 74, b"AirPane-QuietShift-Bridge-v1"),
+}
 NODE = "86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6"
 
 
@@ -23,9 +27,9 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def unpack(raw, root):
-    # The old go-embedded ZIP had no archive comment. Accept only the
-    # unique, expected 64-entry archive in this exact published binary.
+def unpack(raw, root, expected, marker):
+    # The v1.5.1 archive has no comment. Require the v1.5.2 marker when present.
+    # Only inspect previously authenticated release binaries.
     archives = []
     at = 0
     while True:
@@ -34,8 +38,10 @@ def unpack(raw, root):
             break
         count, length, offset, comment = struct.unpack_from("<HIIH", raw, at + 10)
         start = at - length - offset
-        if start > 0 and count == 64 and not comment and raw[start:start + 4] == b"PK\x03\x04":
-            archives.append(raw[start:at + 22])
+        end = at + 22 + comment
+        if (start > 0 and count == expected and raw[at + 22:end] == marker
+                and raw[start:start + 4] == b"PK\x03\x04"):
+            archives.append(raw[start:end])
         at += 4
     assert len(archives) == 1
     with zipfile.ZipFile(io.BytesIO(archives[0])) as archive:
@@ -51,9 +57,11 @@ def unpack(raw, root):
 
 def check(exe, root):
     raw = exe.read_bytes()
-    if sha(raw) != RELEASE:
-        raise ValueError("Use the published AirPane-v1.5.1.exe, SHA-256 " + RELEASE)
-    unpack(raw, root)
+    digest = sha(raw)
+    if digest not in RELEASES:
+        raise ValueError("Expected an official AirPane 1.5.1 or 1.5.2 Windows release")
+    app, baseline, count, marker = RELEASES[digest]
+    unpack(raw, root, count, marker)
     node = root / "runtime/node.exe"
     assert sha(node.read_bytes()) == NODE
     home = root / "profile"
@@ -82,19 +90,19 @@ def check(exe, root):
     after = call("sdk")
     off = call("checks", "plan", "0", "startup")
     assert not off["enabled"] and off["choice"] == "off"
-    assert before["bundled"] == "1.0.0-rc.6" and not before["current"]
+    assert before["bundled"] == baseline and not before["current"]
     assert result["policy"] == "compatible" and result["active"] == after["current"]
     version = after["current"].split(".")
     assert len(version) == 3 and version[0] == "1" and all(p.isdecimal() for p in version)
     assert not after["trial"] and not after["pending"] and not after["blocked"]
-    assert sha(exe.read_bytes()) == RELEASE
-    return {"version": "1.5.1", "files": 64, "sha256": RELEASE, "source": trust["source"],
+    assert sha(exe.read_bytes()) == digest
+    return {"version": app, "files": count, "sha256": digest, "source": trust["source"],
             "plan": plan, "before": before, "check": result, "after": after, "application": off}
 
 
 if __name__ == "__main__":
     if not __debug__ or os.name != "nt" or len(sys.argv) > 2:
-        sys.exit("Use Python 3.10+ on Windows without -O. Optional argument: path to AirPane-v1.5.1.exe")
+        sys.exit("Use Python 3.10+ on Windows without -O. Optional argument: path to the v1.5.1 or v1.5.2 EXE")
     exe = Path(sys.argv[1]) if len(sys.argv) == 2 else ROOT / "dist/AirPane-v1.5.1.exe"
-    with tempfile.TemporaryDirectory(prefix="AirPane-151-check-") as temp:
+    with tempfile.TemporaryDirectory(prefix="AirPane-legacy-check-") as temp:
         print(json.dumps(check(exe, Path(temp).resolve()), indent=2))

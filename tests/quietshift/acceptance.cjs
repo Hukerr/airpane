@@ -1,5 +1,5 @@
 'use strict';
-// Windows. Supply a clean copy of github.com/Hukerr/QuietShift v1.0.0.
+// Windows. Supply a clean copy of github.com/Hukerr/QuietShift v1.2.0.
 // Never run the developer's build, access a real account or change a repository.
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const assert = require('node:assert/strict'), crypto = require('node:crypto');
@@ -12,15 +12,17 @@ for (const k of ['QUIETSHIFT_SIGNING_KEY','GH_TOKEN','GITHUB_TOKEN','GIT_INDEX_F
 delete process.env.QUIETSHIFT_SIGNING_KEY;
 const run = (cwd,file,...args) => execFileSync(file,args,{cwd,env,windowsHide:true,encoding:'utf8',timeout:150000}).trim();
 assert.equal(process.platform,'win32');
-assert.equal(run(quiet,'git','rev-parse','HEAD'),'61f3905d5c3d5ed1277aeb6b1a4177b7600259a9');
+assert.equal(run(quiet,'git','rev-parse','HEAD'),'0534e9680991aa3e6c658234552dcf698995ee8f');
 const migrationSources={
   '1.5.0':'3301ec58dd73790be5a0a1b6eb2f00b732c60bfa',
-  '1.5.1':'72f034e114c245959947df86988223ff88dcb41d'
+  '1.5.1':'72f034e114c245959947df86988223ff88dcb41d',
+  '1.5.2':'de744bd7aacc0b38584a53ffda846bd153f161f7'
 };
-const migration=process.argv[3];
+const trayOnly=process.argv[3]==='--tray';
+const migration=trayOnly?undefined:process.argv[3];
 const migrating=migration!==undefined;
-const previousVersion=migration==='--migrate'?'1.5.1':migration?.split('=')[1];
-assert.ok(!migrating || (/^--migrate(?:=1\.5\.[01])?$/.test(migration) && Object.hasOwn(migrationSources,previousVersion)));
+const previousVersion=migration==='--migrate'?'1.5.2':migration?.split('=')[1];
+assert.ok(!migrating || (/^--migrate(?:=1\.5\.[012])?$/.test(migration) && Object.hasOwn(migrationSources,previousVersion)));
 const legacyCommit=migrationSources[previousVersion];
 assert.equal(run(quiet,'git','status','--porcelain','--','auto'),'');
 const pack = require(path.join(quiet,'auto/maintainer/pack.cjs'));
@@ -41,7 +43,7 @@ let child;
 function prepare() {
   for (const folder of [source,client,local]) fs.mkdirSync(folder);
   write(trace,'');
-  for (const name of ['cmd','internal','tools','winres','go.mod','go.sum','bridge_dev.go','bridge_release.go','quietshift.go','quietshift.auto.json','quietshift.project.json','quietshift.components.json']) {
+  for (const name of ['cmd','internal','tools','winres','go.mod','go.sum','bridge_dev.go','bridge_release.go','quietshift.go','quietshift.auto.json','quietshift.project.json','quietshift.components.json','quietshift.tools.json']) {
     fs.cpSync(path.join(repo,name),path.join(source,name),{recursive:true,filter:file=>!file.endsWith('_test.go')});
   }
   if(migrating) {
@@ -148,20 +150,29 @@ function publish(version,bin) {
       QUIETSHIFT_SIGNING_KEY:developer.privateKey.export({type:'pkcs8',format:'pem'})};
     const publisher=version===previousVersion?path.join(tmp,'prior','tools','publish-quietshift.cjs'):'tools/publish-quietshift.cjs';
     return execFileSync(process.execPath,[publisher,meta],
-      {cwd:source,env:variables,encoding:'utf8',timeout:90000,windowsHide:true});
+      {cwd:source,env:variables,encoding:'utf8',timeout:240000,windowsHide:true});
   }
+  // Preserve the old release layout only for the initial v1.5.2 feed.
+  const spec=path.join(source,'quietshift.components.json'), saved=read(spec);
+  const oldSet=version===previousVersion && previousVersion==='1.5.2';
+  if(oldSet) fs.copyFileSync(path.join(tmp,'prior','quietshift.components.json'),spec);
+  const prior=git('ls-remote','origin','refs/heads/quietshift-updates').split('\t')[0];
   assert.match(deliver('push'),/status: 'published'/);
+  const after=git('ls-remote','origin','refs/heads/quietshift-updates').split('\t')[0];
+  assert.ok(after && after!==prior);
   assert.match(deliver('release'),/status: 'unchanged'/);
+  assert.equal(git('ls-remote','origin','refs/heads/quietshift-updates').split('\t')[0],after);
+  if(oldSet) write(spec,saved);
   console.log('Verified both release routes on isolated Git',tag,assets[0].digest);
   const next=path.join(tmp,'next-'+version);
   git('clone','-q','--single-branch','-b','quietshift-updates',origin,next);
   fs.renameSync(next,feed);
   const file=path.join(feed,'components.qsu');
-  if(version===previousVersion) {
+  if(version===previousVersion && !oldSet) {
     assert.equal(fs.existsSync(file),false);
   } else {
     const cfg=json(path.join(source,'quietshift.auto.json'));
-    const row=require(path.join(source,'tools/quietshift-auto/components/manifest.cjs')).decode(fs.readFileSync(file),cfg);
+    const row=require(path.join(source,'tools/quietshift-auto/components/manifest.cjs')).verifyPair(fs.readFileSync(file),fs.readFileSync(path.join(feed,'latest.qsu')),cfg);
     assert.equal(row.tag,tag);
     assert.equal(row.components.length,6);
     assert.ok(row.system.files.length===2 && row.system.files.every(f=>f.sha256===hash(bin)));
@@ -230,7 +241,7 @@ async function checkSDK(v,mode,expected,failed=false,reconnect=false) {
   assert.equal(info.current||info.bundled,expected);
   assert.equal(info.policy,'compatible');
   if(mode==='badProbe') assert.equal(info.blocked,v);
-  if(v==='1.2.1') assert.equal(info.previous,'1.1.0');
+  if(v==='1.4.1') assert.equal(info.previous,'1.3.0');
   console.log('SDK',v,mode,'active',info.current||info.bundled,'blocked',info.blocked,'PID',seen.pid);
   return seen.value;
 }
@@ -292,20 +303,21 @@ async function migrate() {
   assert.equal(hash(path.join(cache,'previous.exe')),hash(old));
   const localBridge=path.join(local,'Programs','AirPane','QuietShift');
   const versions=fs.readdirSync(localBridge).map(n=>json(path.join(localBridge,n,'qs-bridge','package.json')).version);
-  assert.deepEqual(versions.sort(),['1.0.0','1.0.0-rc.6']);
+  const bundled=json(path.join(source,'tools','quietshift-auto','package.json')).version;
+  assert.deepEqual(versions.sort(),[previousVersion==='1.5.2'?'1.0.0':'1.0.0-rc.6',bundled].sort());
   assert.deepEqual(userHashes(),saved);
-  console.log('Migrated',previousVersion,'→',target,'RC6 → stable, config, devices, pairing and key unchanged');
+  console.log('Migrated',previousVersion,'→',target,'SDK '+versions.join(' → ')+', config, devices, pairing and key unchanged');
   await pause(600);
   const at=events().length;
-  sendSDK('1.0.1');
+  sendSDK('1.2.1');
   launch();
   await until('ui',v=>v.interval===pref,at);
-  await until('sdk',s=>s.active==='1.0.1',at);
+  await until('sdk',s=>s.active==='1.2.1',at);
   if(auto) await until('schedule',s=>s.last_success_at && !s.checking && s.interval_ms===60000,at);
   else assert.ok(!events().slice(at).some(e=>e.event==='request'));
   assert.deepEqual(userHashes(),saved);
   assert.equal(hash(exe),hash(next));
-  console.log('Cold start with inherited',pref,'SDK updated independently to 1.0.1,',auto?'application schedule preserved':'no application requests');
+  console.log('Cold start with inherited',pref,'SDK updated independently to 1.2.1,',auto?'application schedule preserved':'no application requests');
   console.log('PASS');
 }
 async function exercise() {
@@ -328,8 +340,8 @@ async function exercise() {
   await pause(3300);
   assert.ok(!events().slice(down).some(e=>e.event==='sdk-start'));
   console.log('Offline across a full SDK interval: no request');
-  const first=await checkSDK('1.0.0','good','1.0.0',false,true);
-  await checkSDK('1.1.0','good','1.1.0');
+  const first=await checkSDK('1.2.0','good','1.2.0',false,true);
+  await checkSDK('1.3.0','good','1.3.0');
   // Building the next signed fixture can take longer than a tick. Measure
   // the next actual check even if the feed still contained the old version.
   const ticks=events().filter(e=>e.event==='sdk-start' && e.pid===child.pid).map(e=>e.value);
@@ -338,13 +350,13 @@ async function exercise() {
   const sdkDelay=ticks[firstIndex+1]-first.end;
   assert.ok(sdkDelay>=2998 && sdkDelay<5000, 'unexpected SDK delay after completion: '+sdkDelay+' ms');
   console.log('Installed native plan respected, delay after completion ms',sdkDelay);
-  await checkSDK('1.2.0-rc.1','good','1.1.0');
+  await checkSDK('1.4.0-rc.1','good','1.3.0');
   assert.throws(()=>sendSDK('2.0.0'),/SDK compatibility/);
   console.log('Upstream packer refused a different SDK major version');
-  await checkSDK('1.2.0','tampered','1.1.0',true);
-  await checkSDK('1.2.0','badProbe','1.1.0',true);
-  await checkSDK('1.2.0','badProbe','1.1.0',true);
-  await checkSDK('1.2.1','good','1.2.1');
+  await checkSDK('1.4.0','tampered','1.3.0',true);
+  await checkSDK('1.4.0','badProbe','1.3.0',true);
+  await checkSDK('1.4.0','badProbe','1.3.0',true);
+  await checkSDK('1.4.1','good','1.4.1');
   assert.equal(hash(exe),hash(old));
   assert.equal(events().filter(e=>e.event==='window').length,1);
   const last=events().filter(e=>e.event==='ui').at(-1);
@@ -545,7 +557,32 @@ async function exercise() {
   console.log('Signed but unhealthy bridge rejected and previous application restored');
   console.log('PASS');
 }
-(migrating?migrate():exercise()).catch(err=>{
+// Real tray-only daemon path, without creating an icon on the user's desktop.
+async function tray() {
+  prepare();
+  const prior=build('4.7.1'),target=build('4.7.2');
+  fs.copyFileSync(prior,exe);
+  mark('tray-only');
+  publish('4.7.2',target);
+  launch();
+  await until('tray-deferred',v=>v==='session');
+  await until('tray-deferred',v=>v==='transfer');
+  assert.equal(hash(exe),hash(prior));
+  const saved=userHashes();
+  mark('idle');
+  const ack=await until('tray-committed',(_,row)=>row.version==='4.7.2',0,50000);
+  assert.notEqual(ack.pid,child.pid);
+  assert.equal(ack.value.tray,true);
+  await until('supervised');
+  assert.equal(events().filter(e=>e.event==='window').length,0);
+  assert.equal(hash(exe),hash(target));
+  assert.equal(hash(path.join(cache,'previous.exe')),hash(prior));
+  assert.deepEqual(userHashes(),saved);
+  assert.equal(fs.existsSync(path.join(cache,'trial.json')),false);
+  console.log('Tray-only Windows handoff',child.pid,'→',ack.pid,'deferred during session and file work, no dashboard, settings and grants intact');
+  console.log('PASS');
+}
+(trayOnly?tray():migrating?migrate():exercise()).catch(err=>{
   console.error(err,events().filter(e=>e.event!=='sdk').slice(-12));process.exitCode=1;
 }).finally(async()=>{
   if(child && child.exitCode===null) {

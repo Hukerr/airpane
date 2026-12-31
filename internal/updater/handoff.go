@@ -177,7 +177,7 @@ func (a *Activation) prepare() error {
 	if err != nil || sha(group) != sha(u.set.raw) {
 		return errIntegrity
 	}
-	if _, err = c.decodeSet(group, img); err != nil {
+	if _, err = c.decodeSet(group, raw, img); err != nil {
 		return err
 	}
 	if err = validateImage(u.candidate, img); err != nil {

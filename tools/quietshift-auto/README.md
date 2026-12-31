@@ -31,7 +31,15 @@
 
 从 RC7 起支持 Windows 和 Linux 的原生组件集合。已有 `tauri` 项目增加 `quietshift.components.json` 后，`bundle` 会生成 `component-base.qsu`，`release` 和 `github` 会发布 `components.qsu`。安装后执行 `node quietshift-auto doctor --installed ../my-app --expect components` 核对产物。没有组件清单的原有项目继续使用单宿主方式。
 
-机器文件只由安装器预置的授权程序或受信服务写入，普通 GUI 保持标准用户权限。旧客户端需要先确认能否委派启动，必要时通过一次签名迁移安装引入新入口。不要把下载缓存里的程序直接交给 UAC。请先读[设计与权限要求](components/DESIGN.md)和[完整接入示例](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/components.md)。
+机器文件只由安装器预置的授权程序或受信服务写入，普通 GUI 保持标准用户权限。旧客户端需要先确认能否委派启动，必要时通过一次签名迁移安装引入新入口。不要把下载缓存里的程序直接交给 UAC。请先读[设计与权限要求](components/DESIGN.md)和[完整接入示例](https://github.com/Hukerr/QuietShift/blob/v1.2.0/auto/native/components.md)。
+
+**一个 EXE 同时服务两代更新器。** 从 1.1.0 起可在组件配置增加 `"portable":{"legacy":true,"sameImage":["worker","service"]}`。只列实际同映像的 ID，逻辑安装路径仍分别声明。签发时只需一个主程序输入，即可同时生成 `latest.qsu` 和 `components.qsu`，不再准备独立迁移程序。Git 分支通过一次提交交付。使用安装器的 `legacyBridge` 继续独立维护，两种模式互斥。从 v1.0.0 升级的项目要先更新开发工具。
+
+```sh
+node quietshift-auto doctor --manifest ../feed/components.qsu --latest ../feed/latest.qsu
+```
+
+只在同映像的双清单模式传 `--latest`。已有服务时可指定 `--adapter` 和 `--probe`，实际系统授权、ACL 和回退仍需实测。[Go 与便携版迁移](https://github.com/Hukerr/QuietShift/blob/v1.2.0/auto/native/portable.md) · [Doctor 排错](https://github.com/Hukerr/QuietShift/blob/v1.2.0/docs/doctor.md)
 
 ## 可选　设置应用检查间隔
 
@@ -39,7 +47,7 @@ RC5 起，新项目给 `init` 加 `--interval 15m --checks-ui`。前者设置默
 
 用户在**安装目录**运行 `node start.cjs checks 1m` 即可立即改成 1 分钟。也可选 `30s`、`6h`、`off` 或 `default`。标准 Auto 运行中会读取修改，无需重启。关闭应用检查后仍能手动检查，已启用的 SDK 仍按自己的计划检查。
 
-[完整示例与恢复策略](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/checks.md) · [Rust / Go 接口](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/README.md)
+[完整示例与恢复策略](https://github.com/Hukerr/QuietShift/blob/v1.2.0/docs/checks.md) · [Rust / Go 接口](https://github.com/Hukerr/QuietShift/blob/v1.2.0/auto/native/README.md)
 
 ## 可选　让 QuietShift 独立更新
 
@@ -50,11 +58,19 @@ node quietshift-auto sdk compatible
 node quietshift-auto sdk status
 ```
 
-策略可换成 `patch`、精确版本（如 `1.0.2`）或 `off`，默认关闭。启用后，1.0.0 标准启动器在启动时检查一次，以后默认每小时检查。检测到断网时暂停，恢复后补查。连续的联网通知会合并。检查失败保留可用版本并写入本地日志，后台不弹窗。
+策略可换成 `patch`、精确版本（如 `1.1.1`）或 `off`，默认关闭。内置 1.0.x 的 `patch` 不接收 1.1.0。启用后，标准启动器在启动时检查一次，以后默认每小时检查。检测到断网时暂停，恢复后补查。连续的联网通知会合并。检查失败保留可用版本并写入本地日志，后台不弹窗。
 
 SDK 检查频率只由开发者设置。新项目可以在 `init` 命令上追加 `--sdk compatible --sdk-interval 30m`。已有项目在打包前执行 `node quietshift-auto sdk interval 30m`，用 `node quietshift-auto sdk interval default` 恢复一小时。`quietshift.auto.json` 中的 `sdkInterval` 可以省略，支持 1 秒至 168 小时的正整数时长，例如 `30s`、`30m`、`2h`。修改间隔不会开启 SDK 更新。`--checks-ui` 和用户的 `checks` 设置只影响应用。旧安装请通过可信安装渠道更新一次引导器。
 
-SDK 从独立的 GitHub 端点下载，使用内置的 QuietShift 官方公钥验签。这意味着允许运行官方签署的代码。空闲时接手更新检查，完整宿主在下次启动加载。启动或接管验证失败会尝试回退。跨主版本、引导器和 Node 仍需安装包更新。[详细范围](https://github.com/Hukerr/QuietShift/blob/v1.0.0/docs/sdk-updates.md) · [Rust / Go 原生更新器](https://github.com/Hukerr/QuietShift/blob/v1.0.0/auto/native/README.md)
+SDK 从独立的 GitHub 端点下载，使用内置的 QuietShift 官方公钥验签。这意味着允许运行官方签署的代码。空闲时接手更新检查，完整宿主在下次启动加载。启动或接管验证失败会尝试回退。跨主版本、引导器和 Node 仍需安装包更新。[详细范围](https://github.com/Hukerr/QuietShift/blob/v1.2.0/docs/sdk-updates.md) · [Rust / Go 原生更新器](https://github.com/Hukerr/QuietShift/blob/v1.2.0/auto/native/README.md)
+
+## 可选　让构建机自动使用兼容更新
+
+1.2.0 起，新项目在 `init` 后加 `--tools compatible`。已有项目运行一次 `node quietshift-auto tools compatible` 并提交 `quietshift.tools.json`。此项单独授权，默认关闭。`tools status` 只读，`tools check` 检查签名工具。可用 `patch`、精确版本或 `off` 限制范围。应用用户不需要设置它。
+
+后续 `release`、`github`、`bundle` 和 `bridge` 自动选择签名工具。分块程序在受限子进程里处理输入，应用密钥、复核、签发和推送保留在本地。生成新安装目录时，客户端的 SDK 策略也必须允许所选模板。离线优先沿用已确认的兼容版本，其次用随附基线，指定的精确新版不可用则停止。
+
+原生工程将 `node quietshift-auto tools prepare go ../qs-build` 加到编译之前。Rust 用 `rust`，Windows ACL 适配用 `go-acl`。每次输出到新目录，编译其中的 `native/`，用同次生成的 `bridge/` 打包。独立工具包附带原生基线。直接从源码复制时还应按 `tools/files.json` 将原生文件放在 `quietshift-auto/native/`。不覆盖本地补丁和固定签发逻辑。详见[构建、复核与迁移](https://github.com/Hukerr/QuietShift/blob/v1.2.0/docs/build-updates.md)。
 
 ## 2　配置一次签名
 
@@ -63,6 +79,7 @@ SDK 从独立的 GitHub 端点下载，使用内置的 QuietShift 官方公钥�
 在仓库 Settings → Secrets and variables → Actions 添加仓库密钥 `QUIETSHIFT_SIGNING_KEY`，内容为 `keyFile` 中完整的多行 PEM。提交以下文件并合并到默认分支，确保以后发布所用标签内有它们。
 
 - `quietshift-auto/`、`quietshift.auto.json`、`quietshift.project.json`
+- 配置了构建策略时提交 `quietshift.tools.json`，不要放进应用资源
 - `.github/workflows/quietshift.yml`、窗口状态代码和应用构建所需的文件
 
 保护主分支、正式标签、工作流及发布权限。签名步骤会运行标签中的代码，仅向经过审查的发布任务提供密钥。需要允许 Actions 创建并写入 `quietshift-updates` 分支，保留该分支给自动更新使用。签名密钥和仓库身份在首包中固定，移库或换钥前需安排新的信任配置。
@@ -103,6 +120,6 @@ Windows 需要系统 PowerShell 和 WPF，Linux 图形环境需要 zenity，macO
 node quietshift-auto release v1.0.1 ../feed
 ```
 
-沿用受控、持久的 `feed` 目录，串行部署。先同步 `blocks/`，最后原子替换 `latest.qsu`，只分发这两项。保留仍在使用的历史块。服务器需提供直接 HTTPS 下载，不使用重定向，支持原样响应。客户端不携带 GitHub 或 Studio 密钥。
+便携双清单使用持久的私有准备目录，验证通过后原子切换完整版本目录。故障时保留 `.quietshift-pair` 以便同输入重试，不对外提供恢复日志。普通单宿主沿用受控、持久的 `feed` 目录，串行部署。先同步 `blocks/`，最后原子替换 `latest.qsu`，只分发这两项。保留仍在使用的历史块。服务器需提供直接 HTTPS 下载，不使用重定向，支持原样响应。客户端不携带 GitHub 或 Studio 密钥。
 
 本工具采用 [MIT](LICENSE)。首包必须通过可信渠道安装，更新签名保护后续版本。

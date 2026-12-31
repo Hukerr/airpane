@@ -277,13 +277,26 @@ function session(root,options) {
     }
     return status();
   }
-  // An external native installation owns its component transaction. Pin the
-  // desktop engine for the lifetime of this supervisor, including rollback.
-  async function desktop(run) {
+  // Keep the live desktop and its jobs. Subsequent component transactions can
+  // use a new review and transfer engine once the old transaction is complete.
+  async function desktop(run,idle) {
     await prepare();
     if(!cache) return {app:await run(base().openDesktop),finish};
-    const app=await boot(api=>run(api.openDesktop??base().openDesktop));
-    clock=createSDKClock({source:opts.authority.source,interval:opts.interval,run:get,pending:()=>false,report});
+    const app=await boot(api=>run(api.openDesktop??base().openDesktop,()=>active));
+    function ready() {
+      const state=app.status();
+      return idle() && !state.closed && !state.failed && state.phase==='idle';
+    }
+    async function hot() {
+      if(!pending()) await get();
+      if(pending() && ready()) await candidate(cache.info().pending,async api=>{
+        need(api.components,'missing component engine');
+        if(!ready()) return false;
+        await cache.accept();
+        return true;
+      },true);
+    }
+    clock=createSDKClock({source:opts.authority.source,interval:opts.interval,run:hot,pending,report});
     clock.start();
     return {app,finish,sdk:Object.freeze({status,setOnline:clock.setOnline,check:()=>clock.check().then(status)})};
   }
@@ -318,11 +331,31 @@ async function refreshSDK(root,options={}) {
   try {return await app.refresh();}
   finally {await app.finish();}
 }
-async function nativeDesktop(root,options,run) {
+async function nativeDesktop(root,options,run,idle=()=>true) {
   let app;
   try {app=session(root,options);}
   catch {return {app:await run(base().openDesktop),finish:async()=>{}};}
-  try {return await app.desktop(run);}
+  try {return await app.desktop(run,idle);}
   catch(error) {await app.finish();throw error;}
 }
-module.exports={openAuto,inspect,refreshSDK,nativeDesktop};
+// Self-managed native clients use their own SDK clock and never fetch here.
+// Fall back on failure to *load*, not on a policy veto or a failed operation.
+async function withComponents(root,options,fn) {
+  let sdk=base(),dir;
+  try {
+    const opts=store.options(settings(root),context(root,options.home).home,options);
+    const image=store.confirmed(opts);
+    if(image) {
+      const parent=require('node:fs').realpathSync.native(require('node:os').tmpdir());
+      dir=store.materialize(parent,image);
+      await probe(dir,image.version);
+      const api=load(dir,image.version);
+      if(api.components) sdk=api;
+    }
+  } catch {
+    try {options.onSDK?.(Object.freeze({type:'fallback',version:sdk.version}));} catch {}
+  }
+  try {return await fn(sdk);}
+  finally {if(dir) require('node:fs').rmSync(dir,{recursive:true,force:true,maxRetries:3});}
+}
+module.exports={openAuto,inspect,refreshSDK,nativeDesktop,withComponents,fetchSDK};

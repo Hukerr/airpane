@@ -55,6 +55,7 @@ async function launch(root, options, session) {
 
 const {openReleaseChannel:channel}=require('./sdk/quietshift');
 const {inspect}=require('./native.cjs');
+const components=require('./sdk/auto/components.cjs');
 
 // The bootstrap executes this in a separate, time-bounded process before
 // any newly downloaded code enters an existing desktop process.
@@ -66,7 +67,7 @@ async function health() {
   const {generateKeyPairSync}=require('node:crypto');
   const pair=generateKeyPairSync('ed25519');
   const raw=wire.encode('probe',1,Buffer.from('ready'),pair.privateKey);
-  return wire.decode(raw,'probe',[pair.publicKey]).body.toString()==='ready';
+  return components.check() && wire.decode(raw,'probe',[pair.publicKey]).body.toString()==='ready';
 }
 const {openDesktop}=require('./sdk/quietshift-native/desktop/index.cjs');
-module.exports={openDesktop,openAuto,readBase,channel,inspect,health,api:1,version:require('./package.json').version};
+module.exports={components,openDesktop,openAuto,readBase,channel,inspect,health,api:1,version:require('./package.json').version};

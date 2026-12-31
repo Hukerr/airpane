@@ -177,7 +177,7 @@ func supervise() error {
 		if err != nil {
 			return err
 		}
-		u.set, err = c.decodeSet(group, u.img)
+		u.set, err = c.decodeSet(group, raw, u.img)
 		if err != nil {
 			return err
 		}

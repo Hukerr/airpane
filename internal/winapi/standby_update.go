@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"airpane/internal/qsnative"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -119,7 +120,7 @@ func InstalledStandby() (path string, gate bool, err error) {
 	if err != nil || !strings.EqualFold(filepath.Dir(filepath.Dir(path)), root) {
 		return path, false, err
 	}
-	if checkDirectoryPolicy(root, standbyPolicy) != nil || checkDirectoryPolicy(filepath.Dir(path), standbyPolicy) != nil {
+	if qsnative.CheckACL(path) != nil || checkDirectoryPolicy(root, standbyPolicy) != nil || checkDirectoryPolicy(filepath.Dir(path), standbyPolicy) != nil {
 		return "", false, errStandby
 	}
 	sum, err := standbyDigest(path)
@@ -171,7 +172,7 @@ func prepareStandby(root string, src io.Reader, digest string) (string, error) {
 	if actual, err := standbyDigest(dest); err != nil || actual != digest {
 		return "", errStandby
 	}
-	if p, v := AppVersion(dest); p != "AirPane" || v == "" {
+	if p, v := AppVersion(dest); p != "AirPane" || v == "" || qsnative.CheckACL(dest) != nil {
 		return "", errStandby
 	}
 	return dest, nil
@@ -273,6 +274,11 @@ func UpdateStandby(src io.Reader, digest string, compare func(string, string) in
 		n := uint32(len(buf))
 		if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil || !strings.EqualFold(windows.UTF16ToString(buf[:n]), path) {
 			return errStandby
+		}
+		// The generated helper reopens SCM read-only and checks the PID again.
+		// Legacy installations keep their original recovery path.
+		if path == dest {
+			return qsnative.CheckService(standbyName, dest)
 		}
 		return nil
 	}

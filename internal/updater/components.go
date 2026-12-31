@@ -8,9 +8,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -22,6 +24,7 @@ import (
 	"airpane"
 	"airpane/internal/protocol"
 	"airpane/internal/qsbridge"
+	"airpane/internal/qsnative"
 	"airpane/internal/winapi"
 )
 
@@ -46,6 +49,18 @@ type componentSet struct {
 	raw       []byte
 	files     map[string]imageSpec
 	sdk, node string
+	native    *qsnative.Set
+}
+
+func componentTrust(c channel) (qsnative.Trust, error) {
+	if len(c.key) != ed25519.PublicKeySize {
+		return qsnative.Trust{}, errIdentity
+	}
+	der, err := x509.MarshalPKIXPublicKey(c.key)
+	if err != nil {
+		return qsnative.Trust{}, err
+	}
+	return qsnative.NewTrust(application, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
 }
 
 func tagNumber(s string) int64 {
@@ -55,7 +70,7 @@ func tagNumber(s string) int64 {
 	return releaseNumber(s)
 }
 
-func (c channel) decodeSet(raw []byte, app imageSpec) (*componentSet, error) {
+func (c channel) decodeSet(raw, latest []byte, app imageSpec) (*componentSet, error) {
 	serial, body, err := c.signedBody(raw)
 	if err != nil {
 		return nil, err
@@ -67,8 +82,8 @@ func (c channel) decodeSet(raw []byte, app imageSpec) (*componentSet, error) {
 	}
 	expected := []component{
 		{Scope: "user", ID: "airpane", Role: "app", Files: []string{TargetAsset}, Requires: map[string]string{"bridge": "v1.5.2", "host": "v1.5.2"}},
-		{Scope: "user", ID: "bridge", Role: "resource", Files: []string{archiveName}, Requires: map[string]string{"sdk": "v1.0.0", "node": "v24.22.3"}},
-		{Scope: "user", ID: "sdk", Role: "sdk", Files: []string{"package.json", "start.cjs", "bootstrap/trust.json"}, Requires: map[string]string{"node": "v24.22.3"}},
+		{Scope: "user", ID: "bridge", Role: "resource", Files: []string{archiveName}, Requires: map[string]string{"sdk": "v" + qsbridge.BundledVersion, "node": "v" + qsbridge.NodeVersion}},
+		{Scope: "user", ID: "sdk", Role: "sdk", Files: []string{"package.json", "start.cjs", "bootstrap/trust.json"}, Requires: map[string]string{"node": "v" + qsbridge.NodeVersion}},
 		{Scope: "user", ID: "node", Role: "runtime", Files: []string{"runtime/node.exe", "runtime/LICENSE"}},
 		{Scope: "machine", ID: "host", Role: "admin", Files: []string{machineHost}},
 		{Scope: "machine", ID: "standby", Role: "service", Files: []string{machineStandby}},
@@ -111,6 +126,31 @@ func (c channel) decodeSet(raw []byte, app imageSpec) (*componentSet, error) {
 	if !c.authorized(doc.Authorization, app) {
 		return nil, errSignature
 	}
+	// Enforce the same pair in the generated Go adapter even when a
+	// supervisor or protected role must verify offline without a JS child.
+	trust, e := componentTrust(c)
+	if e != nil {
+		return nil, errIdentity
+	}
+	verified, e := trust.VerifyPair(raw, latest)
+	if e != nil || verified.Digest() != sha(raw) || verified.Version() != uint64(serial) || verified.Entry() != TargetAsset || verified.Catalog() == "" {
+		return nil, errIntegrity
+	}
+	pins := make(map[string]qsnative.Requirement, len(expected))
+	for _, item := range expected {
+		min := "v" + versionName(serial)
+		switch item.ID {
+		case "sdk":
+			min = "v" + qsbridge.BundledVersion
+		case "node":
+			min = "v" + qsbridge.NodeVersion
+		}
+		pins[item.ID] = qsnative.Requirement{Role: item.Role, Scope: item.Scope, Minimum: min, SameImage: item.Scope == "machine"}
+	}
+	if err := verified.Require(pins); err != nil {
+		return nil, errRejected
+	}
+	set.native = verified
 	return set, nil
 }
 
@@ -146,7 +186,7 @@ func (u *Upgrade) resolveSet(ctx context.Context, c channel, src sourceFunc) err
 	if err != nil {
 		return err
 	}
-	set, err := c.decodeSet(raw, u.img)
+	set, err := c.decodeSet(raw, u.raw, u.img)
 	if err != nil {
 		return err
 	}
@@ -167,7 +207,20 @@ func (u *Upgrade) resolveSet(ctx context.Context, c channel, src sourceFunc) err
 			return errIntegrity
 		}
 	}
-	if err := qsbridge.VerifySet(ctx, raw, prior, u.img.serial); err != nil {
+	if len(prior) > 0 {
+		trust, e := componentTrust(c)
+		if e != nil {
+			return errIdentity
+		}
+		old, e := trust.VerifyComponents(prior)
+		if e != nil {
+			return errSignature
+		}
+		if _, e = qsnative.Compare(old, set.native); e != nil {
+			return errRejected
+		}
+	}
+	if err := qsbridge.VerifySet(ctx, raw, prior, application, set.native); err != nil {
 		return err
 	}
 	if err := u.remember(c); err != nil {

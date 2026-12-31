@@ -2,7 +2,7 @@
 const path=require('node:path'),fs=require('node:fs');
 const {randomUUID}=require('node:crypto');
 const {directory,data,plain,wire,sha,must}=require('../common.cjs');
-const {createTransfer,cachePath}=require('../sdk/quietshift-native/transfer.cjs');
+const {cachePath}=require('../sdk/quietshift-native/transfer.cjs');
 const blocks=require('../sdk/quietshift-native/blocks.cjs');
 const {decode,executable}=require('./manifest.cjs');
 
@@ -118,7 +118,7 @@ function slots(root,home,config,options) {
     check(read(record));
   }
 
-  async function receive(record,source,retained,signal,migrationOnly=false) {
+  async function receive(record,source,retained,signal,migrationOnly,engine) {
     const selected=new Set(files(record,'migration').map(f=>f.name));
     const entries=record.image.entries.filter(([name])=>selected.has(name)===migrationOnly);
     must(entries.length,'没有兼容的迁移安装包。');
@@ -126,15 +126,15 @@ function slots(root,home,config,options) {
     const image={...record.image,entries,entry};
     let stats;
     function report(e) {try {options.onError?.(e);} catch {}}
-    const transfer=createTransfer({baseFile:base,report,onProgress:s=>{
+    const optionsForTransfer={baseFile:base,report,onProgress:s=>{
       stats=s;
       return options.onProgress?.(s);
-    }});
-    await transfer(Buffer.from(JSON.stringify(image)),{
+    }};
+    await engine.receive(Buffer.from(JSON.stringify(image)),{
       cacheDir:home,version:record.version,source,offline:false,signal,timeoutMs:options.timeoutMs??15000,
-      fetchBlock:require('./https.cjs').fetchBlock,begin:async()=>{},probe:async()=>signal.throwIfAborted(),
+      begin:async()=>{},probe:async()=>signal.throwIfAborted(),
       retained:async()=>retained.filter(Boolean).map(r=>({body:r.imageBytes,version:r.version}))
-    });
+    },optionsForTransfer);
     return stats;
   }
 

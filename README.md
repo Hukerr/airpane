@@ -24,7 +24,7 @@ PIN 显示 30 秒后自动隐藏，修改前仍可重复使用。请只告诉信
 
 ## 升级与旧版清理
 
-从 **v1.5.0** 起，AirPane 使用 [QuietShift 自动更新](docs/quietshift.md)。本次升级到 QuietShift Auto **v1.0.0 正式版**，Windows x64 仍只需一个 EXE。已有 v1.5.0 或 v1.5.1 的用户在新版正式发布后可按原有偏好升级，使用手动模式的用户点「软件设置 → 关于 → 检查更新」。保留设备、配对和原有设置。
+从 **v1.5.0** 起，AirPane 使用 [QuietShift 自动更新](docs/quietshift.md)。Windows x64 只需一个 EXE。[v1.5.3](https://github.com/Hukerr/airpane/releases/tag/v1.5.3) 接入 QuietShift Auto 1.2.0。v1.5.0、v1.5.1 和 v1.5.2 用户可按原有偏好升级，手动模式下点「软件设置 → 关于 → 检查更新」。设备、配对和更新偏好会保留。
 
 从 v1.4.3 或更早版本升级时，请先结束远控和文件传输，再点「软件设置 → 关于 → 检查更新」，或从 [GitHub 正式发布页](https://github.com/Hukerr/airpane/releases/latest) 下载安装。第一次升级仍由旧版处理，会重启 AirPane。
 
@@ -139,7 +139,9 @@ AirPane 的桌面采集在用户登录后运行。Windows 锁屏时，远控窗�
 
 ## 本地构建与验证
 
-使用 Windows x64、Go 1.26.11 和 PowerShell。运行前端测试和维护工具需要 Node.js 24.5 或以上版本。构建脚本会核对并打包 Node.js 24.22.3 x64 和许可，本机没有匹配文件时会从 nodejs.org 下载并核对 SHA-256。无需 C 编译器或前端打包工具。
+使用 Windows x64、Go 1.26.11 和 PowerShell 7。运行前端测试和维护工具需要 Node.js 24.5 或以上版本。构建脚本会核对并打包 Node.js 24.22.3 x64 和许可，本机没有匹配文件时会从 nodejs.org 下载并核对 SHA-256。无需 C 编译器或前端打包工具。
+
+常规构建会根据 [构建工具策略](quietshift.tools.json) 自动选用官方签名的兼容适配代码和启动模板。[维护指南](docs/quietshift.md#开发者维护指南)说明如何验证来源及离线回退。请在独立构建目录运行，避免覆盖正在使用的 `dist/AirPane.exe`。
 
 ```powershell
 node --test tests/connections.test.cjs tests/quietshift/publish.test.cjs

@@ -32,7 +32,7 @@ function names(framework, entry, files) {
   }
 }
 
-function packApp({ root = '.', framework, entry, files = [entry], blockDir, seedDir, version }) {
+function packApp({ root = '.', framework, entry, files = [entry], blockDir, seedDir, version, describe = blocks.describe }) {
   validateVersion(version);
   names(framework, entry, files);
   const base = fs.realpathSync.native(root);
@@ -52,7 +52,7 @@ function packApp({ root = '.', framework, entry, files = [entry], blockDir, seed
   });
   check(blockDir, 'Expected output block directory');
   const save = blocks.writer(blockDir, seedDir);
-  const entries = sources.map(([name, file, size]) => [name, blocks.describe(file, size, save)]);
+  const entries = sources.map(([name, file, size]) => [name, describe(file, size, save)]);
   const doc = { format: blocks.FORMAT, version, origin: version, framework, entry,
     os: process.platform, arch: process.arch, entries };
   const bytes = Buffer.from(JSON.stringify(doc));

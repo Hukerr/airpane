@@ -25,7 +25,13 @@ const call = (cwd,file,args,vars=env)=>execFileSync(file,args,
   {cwd,windowsHide:true,timeout:100000,encoding:'utf8',env:vars}).trim();
 const cli = (cwd,args,vars)=>JSON.parse(call(cwd,process.execPath,[kit,...args],vars));
 const doctor = (cwd,dir,layout)=>{
-  const report=cli(cwd,['doctor','--installed',dir,'--expect',layout]);
+  // Doctor needs the build user's confirmed archive for signed templates.
+  // Child application probes below still use only the disposable profile.
+  const audit={...env,HOME:process.env.HOME||os.homedir(),USERPROFILE:os.homedir()};
+  const report=cli(cwd,['doctor','--installed',dir,'--expect',layout,
+    '--adapter',path.join(repo,'tools','quietshift-adapter.json')],audit);
+  assert.equal(report.project.components.portable,true);
+  assert.deepEqual(report.project.components.sameImage,['host','standby']);
   assert.deepEqual(report.errors,[]);
   assert.equal(report.project.components.count,6);
   assert.equal(report.project.components.machine,true);
@@ -49,6 +55,11 @@ try {
   fs.mkdirSync(bundle);
   inspect(data,bundle,true);
   const result={version,...report,bridgeDoctor:doctor(repo,bundle,'bridge')};
+  const proof=JSON.parse(fs.readFileSync('dist/quietshift-proof.json'));
+  assert.equal(report.native,proof.native);
+  assert.equal(report.sdk,proof.tools.version);
+  assert.equal(result.bridgeDoctor.project.tools.policy,'compatible');
+  assert.equal(report.sdk,result.bridgeDoctor.installed.signedTools||result.bridgeDoctor.toolVersion);
   if(run) {
     call(tmp,exe,['--verify-update-bundle']);
     const base=path.join(local,'Programs','AirPane','QuietShift');
@@ -67,7 +78,7 @@ try {
     assert.deepEqual(result.plan,{format:'quietshift/sdk-plan/1',enabled:true,intervalMs:3600000});
     result.probe=JSON.parse(call(dir,node,['component-check.cjs','probe']));
     assert.equal(result.probe.id,'app.hukerr.airpane');
-    assert.equal(result.probe.version,result.runningDoctor.toolVersion);
+    assert.equal(result.probe.version,report.sdk);
     assert.equal(sha(fs.readFileSync(exe)),report.exe);
   }
   // Separate official components layout for conformance checking only.
@@ -76,11 +87,10 @@ try {
     const {publicKey,privateKey}=crypto.generateKeyPairSync('ed25519');
     const config={...require('../../quietshift.auto.json'),publicKey:publicKey.export({format:'pem',type:'spki'})};
     fs.writeFileSync(path.join(payload,'quietshift.auto.json'),JSON.stringify(config));
-    for(const name of ['quietshift.components.json','quietshift.project.json'])
-      fs.copyFileSync(name,path.join(payload,name));
-    fs.mkdirSync(path.join(payload,'protected'));
-    for(const name of ['AirPane.exe','protected/AirPane.exe','protected/AirPaneStandby.exe'])
-      fs.writeFileSync(path.join(payload,name),data,{flag:'wx'});
+    fs.copyFileSync('quietshift.project.json',path.join(payload,'quietshift.project.json'));
+    const spec=require('../../tools/bridge-build.cjs').components(report.sdk);
+    fs.writeFileSync(path.join(payload,'quietshift.components.json'),JSON.stringify(spec));
+    fs.writeFileSync(path.join(payload,'AirPane.exe'),data,{flag:'wx'});
     const seed=path.join(tmp,'seed');
     cli(payload,['bundle','v'+version,seed],{...env,QUIETSHIFT_SIGNING_KEY:privateKey.export({type:'pkcs8',format:'pem'})});
     result.isolatedComponentDoctor=doctor(payload,seed,'components');

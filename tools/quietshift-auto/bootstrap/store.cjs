@@ -69,16 +69,15 @@ async function open(opts) {
 
   function read(row) {
     need(valid(row),'reference');
-    const image=unpack(data(archive(row.hash),4194304),authority);
-    need(image.version===row.version && image.hash===row.hash,'cache');
-    return image;
+    return readArchive(opts,row);
   }
 
   async function stage(raw) {
-    const image=unpack(raw,authority);
+    const image=(opts.unpack??unpack)(raw,authority);
     if(image.version===BUNDLED) {
       // Cache a verified seed solely for conditional GET. Never load it over
       // the built-in runtime or lower an existing watermark.
+      if(state.high?.version===image.version) need(state.high.hash===image.hash,'same version, different bytes');
       if(!state.high) {
         await wire.commit(archive(image.hash),raw);
         await write({high:ref(image)});
@@ -124,13 +123,8 @@ async function open(opts) {
     } else await write({trial:null});
   }
   function extract(image) {
-    const work=fs.mkdtempSync(path.join(folder,'.boot-'));
+    const work=materialize(folder,image);
     sessions.add(work);
-    for (const [name,bytes] of image.files) {
-      const file=path.join(work,name);
-      fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
-      fs.writeFileSync(file,bytes,{flag:'wx',mode:0o600});
-    }
     return work;
   }
   function discard(work) {
@@ -140,6 +134,45 @@ async function open(opts) {
   async function close() {
     for(const work of sessions) discard(work);
     await unlock();
+  }
+}
+
+function readArchive(opts,row) {
+  need(valid(row),'reference');
+  const image=(opts.unpack??unpack)(data(path.join(opts.folder,row.hash+'.qsu'),4194304),opts.authority);
+  need(image.version===row.version && image.hash===row.hash,'cache');
+  return image;
+}
+
+function materialize(parent,image) {
+  const work=fs.mkdtempSync(path.join(parent,'.boot-'));
+  try {
+    for(const [name,bytes] of image.files) {
+      const file=path.join(work,name);
+      fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+      fs.writeFileSync(file,bytes,{flag:'wx',mode:0o600});
+    }
+    return work;
+  } catch(error) {
+    fs.rmSync(work,{recursive:true,force:true,maxRetries:3});
+    throw error;
+  }
+}
+
+// A native process can hold the SDK writer lock for hours. A read-only
+// consumer snapshots one committed, reverified archive. Never take pending
+// or trial bytes and never run a previously extracted cache directory.
+function confirmed(opts) {
+  if(!opts.rule.enabled) return;
+  const file=path.join(opts.folder,'state.json');
+  if(!exists(file)) return;
+  const s=JSON.parse(data(file,4096));
+  need(s.format===1,'confirmed');
+  for(const row of [s.current,s.previous]) {
+    if(!row || !opts.rule.accepts(row.version) || row.hash===s.blocked?.hash || row.hash===s.trial?.hash) continue;
+    need(valid(s.high) && valid(row) && (s.high.hash===row.hash && row.version===s.high.version ||
+      version(s.high.version).n>version(row.version).n),'confirmed');
+    try {return readArchive(opts,row);} catch { /* Try the previous committed archive. */ }
   }
 }
 
@@ -154,4 +187,13 @@ function inspect(opts) {
   return {policy:opts.rule.setting,bundled:BUNDLED,enabled:true,...fields};
 }
 
-module.exports={options,open,inspect};
+// Static tools can also audit an installation built from the preceding
+// confirmed archive. Never trust filenames or an unpacked build directory.
+function forAudit(opts,expected) {
+  if(!opts.rule.enabled || !opts.rule.accepts(expected)) return;
+  const state=JSON.parse(data(path.join(opts.folder,'state.json'),4096));
+  const row=[state.current,state.previous].find(r=>r?.version===expected);
+  if(!row || row.hash===state.blocked?.hash || row.hash===state.trial?.hash) return;
+  return readArchive(opts,row);
+}
+module.exports={options,open,inspect,confirmed,forAudit,materialize};

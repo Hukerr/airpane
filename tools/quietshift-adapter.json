@@ -1,0 +1,10 @@
+{
+  "format": "quietshift/adapter/1",
+  "kind": "custom",
+  "acl": true,
+  "authorization": true,
+  "receipts": true,
+  "health": true,
+  "rollback": true,
+  "services": true
+}

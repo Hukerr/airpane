@@ -58,24 +58,29 @@ function copy(dest) {
 function copyComponents(dest) {
   const folder=directory(path.join(dest,'components'));
   fs.copyFileSync(path.join(__dirname,'..','components/installer.ps1'),path.join(folder,'installer.ps1'),fs.constants.COPYFILE_EXCL);
-  for(const file of ['manifest','slots','machine','index','desktop','bridge','windows','https']) {
+  for(const file of ['manifest','slots','machine','index','desktop','bridge','windows','https','review']) {
     fs.copyFileSync(path.join(__dirname,'..','components',file+'.cjs'),path.join(folder,file+'.cjs'),fs.constants.COPYFILE_EXCL);
   }
 }
-function bridge(root,output,setting,interval) {
+function bridge(root,output,setting,interval,selection) {
   const config=settings(root);
   if(interval!==undefined) config.sdkInterval=interval;
   if(config.checkInterval!==undefined) require('./policy.cjs').duration(config.checkInterval);
   must(config.kind==='tauri','原生助手需要现有的单可执行文件项目配置。');
   config.sdk=checked(config,setting??config.sdk??'off');
   const dest=fresh(output);
+  const tools=require('../tools/index.cjs');
+  const selected=selection?selection.tools:tools.select(root);
   const tmp=fs.mkdtempSync(path.join(path.dirname(dest),'.bridge-'));
   try {
-    copy(tmp);
-    if(fs.existsSync(path.join(root,'quietshift.components.json'))) copyComponents(tmp);
+    const grouped=fs.existsSync(path.join(root,'quietshift.components.json'));
+    if(!tools.install(selected,tmp,config,grouped)) {
+      copy(tmp);
+      if(grouped) copyComponents(tmp);
+    }
     save(path.join(tmp,CONFIG),config);
     fs.renameSync(tmp,dest);
-    return {id:config.id,policy:config.sdk,output:dest,entry:'start.cjs'};
+    return tools.result(selected,{id:config.id,policy:config.sdk,output:dest,entry:'start.cjs'});
   } finally {fs.rmSync(tmp,{force:true,recursive:true,maxRetries:3});}
 }
 module.exports={copy,copyComponents,checked,configure,configureInterval,status,bridge,nativePlan};

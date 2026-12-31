@@ -7,7 +7,12 @@ const wire=require('../sdk/quietshift/engine/wire.cjs');
 function load(root,expected) {
   const api=require(path.join(root,'runtime.cjs'));
   need(api.api===1 && api.version===expected &&
-    ['openAuto','readBase','channel','inspect','health'].every(k=>typeof api[k]==='function'),'runtime contract');
+    ['openAuto','openDesktop','readBase','channel','inspect','health'].every(k=>typeof api[k]==='function'),'runtime contract');
+  // This loader ships with the component engine. A newer runtime must retain
+  // all its entry points, including during cold start and a manual SDK refresh.
+  const engine=api.components;
+  need(engine?.api===1 && ['check','review','manifest','receive'].every(k=>typeof engine[k]==='function'),
+    'component contract');
   return api;
 }
 
@@ -15,6 +20,7 @@ async function start() {
   const [root,expected]=process.argv.slice(2);
   const api=load(root,expected);
   need(await api.health()===true,'health');
+  need(await api.components.check()===true,'component health');
   // Test one real poll against a synthetic signed manifest. No desktop,
   // customer data, contact with a release server or user-provided code.
   const {privateKey,publicKey}=require('node:crypto').generateKeyPairSync('ed25519');

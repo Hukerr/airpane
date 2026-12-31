@@ -17,6 +17,7 @@ async function inspect(root,current,raw) {
     tag:release.tag, version:release.version, digest:release.hash,
     entry:doc.entry, size:file.size, sha256:file.sha256,
     resources:doc.entries.length,
+    ...require('./sdk/auto/components.cjs').footprint(doc),
   };
 }
 module.exports={inspect};

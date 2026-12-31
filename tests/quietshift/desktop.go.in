@@ -100,6 +100,57 @@ func Acceptance() {
 	d.registerAPI(mux)
 	api := d.wrapIPC(mux)
 	trial := t != nil && !t.Rollback
+	if _, err := os.Stat(filepath.Join(root, "tray-only")); err == nil {
+		d.hubPID = 0
+		if trial {
+			if !t.Dashboard.Tray || d.restoreState() != nil || !d.srv.BeginUpdate() {
+				panic("unexpected tray trial")
+			}
+			d.updateGate.testing.Store(true)
+			if err := d.confirmTrial(t, func() bool { return true }); err != nil {
+				panic(err)
+			}
+			d.srv.EndUpdate()
+			log("tray-committed", t.Dashboard)
+			return
+		}
+		if t != nil {
+			panic("unexpected rollback")
+		}
+		go manager.AcceptanceFeed(ctx, root, log)
+		select {
+		case <-manager.Staged():
+		case <-time.After(60 * time.Second):
+			panic("tray staging timeout")
+		}
+		state := updater.DashboardState{Tray:true}
+		d.outgoing = map[string]*OutgoingSession{"session": {}}
+		if d.trySwitch(state) || manager.Ready() == nil {
+			panic("active session not protected")
+		}
+		log("tray-deferred", "session")
+		delete(d.outgoing, "session")
+		d.filesProcs["transfer"] = &filesWindowEntry{}
+		if d.trySwitch(state) || manager.Ready() == nil {
+			panic("active transfer not protected")
+		}
+		log("tray-deferred", "transfer")
+		for {
+			if _, err := os.Stat(filepath.Join(root, "idle")); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		delete(d.filesProcs,"transfer")
+		for !d.trySwitch(state) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		stop()
+		if err := life.Next.Supervise(); err != nil {
+			panic(err)
+		}
+		return
+	}
 	if trial {
 		if !d.srv.BeginUpdate() {
 			panic("startup gate")

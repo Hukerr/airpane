@@ -35,7 +35,7 @@ function deliver(root, event) {
 // Never use a source file in place of a missing approved build artifact.
 // The Git transport can be disposable. In that case the producer supplies
 // its trusted source tree separately, never inferring policy from the payload.
-function deliverVerified(transport,tag,payload,project=transport,afterPrepare) {
+function deliverVerified(transport,tag,payload,project=transport) {
   serial(tag);
   const config=settings(project);
   must(config.repository,'未设置公开仓库。');
@@ -45,6 +45,8 @@ function deliverVerified(transport,tag,payload,project=transport,afterPrepare) {
     ['quietshift.project.json',...(mode.name===FILE?['quietshift.components.json']:[])].every(
       file=>same(json(path.join(project,file)),json(path.join(payload,file)))),
     '已验收产物与发布仓库的应用身份或清单不一致。');
+  const tools=require('./tools/index.cjs');
+  const selected=tools.select(project);
   // TEMP can contain a Windows 8.3 alias. Use the physical parent for our
   // own staging area. All application and resource path checks still apply.
   const tmp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()),'qs-publish-'));
@@ -58,9 +60,7 @@ function deliverVerified(transport,tag,payload,project=transport,afterPrepare) {
       must(r.status===0,'Git '+args[0]+' 未完成，请检查权限、分支保护或网络。');
       return bytes ? r.stdout : r.stdout.toString('utf8').trim();
     }
-    const build = mode.prepare(payload,tag,tmp);
-    // AirPane keeps one self-contained executable for both signed formats.
-    if(afterPrepare) afterPrepare(build);
+    const build = mode.prepare(payload,tag,tmp,undefined,false,selected);
     function remote() {
       const line = git(['ls-remote','--heads','origin',ref]);
       if (!line) return null;
@@ -98,15 +98,18 @@ function deliverVerified(transport,tag,payload,project=transport,afterPrepare) {
       }
       const {status,list}=decisions(mode,build,name=>tree.has(name)?
         git(['cat-file','blob',tree.get(name)],undefined,true):null);
-      if (status!=='published') return {status,tag};
+      const result=tools.result(selected,{status,tag,sha256:build.record.hash,legacySha256:build.legacy?.record.hash});
+      if(status==='older' || status==='unchanged' && !build.portable) return tools.result(selected,{status,tag});
       for (const name of fs.readdirSync(path.join(tmp,'blocks'))) {
         const key = 'blocks/'+name;
         const raw = fs.readFileSync(path.join(tmp,key));
         must(sha(raw)+'.qsb'===name, '资源已改变。');
         const id = blob(raw);
         must(!tree.has(key) || tree.get(key)===id, '已发布资源与内容摘要不符。');
+        if(status==='unchanged') must(tree.has(key),'已发布的便携版本缺少资源。');
         tree.set(key,id);
       }
+      if(status==='unchanged') return {...result,commit:prior};
       for(const item of list) tree.set(item.name,blob(item.raw));
       git(['read-tree','--empty']);
       git(['update-index','--index-info'],[...tree].map(([name,hash])=>'100644 '+hash+'\t'+name+'\n').join(''));
@@ -115,7 +118,7 @@ function deliverVerified(transport,tag,payload,project=transport,afterPrepare) {
       must(oid.test(commit),'更新提交异常。');
       try {
         git(['push','--quiet','origin',commit+':'+ref]);
-        return {status:'published',tag,sha256:build.record.hash,legacySha256:build.legacy?.record.hash};
+        return {...result,commit};
       } catch (e) {
         // A normal non-fast-forward push can only lose to a competing release.
         if (remote()===prior) throw e;

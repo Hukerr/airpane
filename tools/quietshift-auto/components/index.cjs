@@ -7,7 +7,7 @@ const {FILE,decode,compare}=require('./manifest.cjs');
 const {slots,view,ref}=require('./slots.cjs');
 const machine=require('./machine.cjs');
 
-async function openComponents(root,options={}) {
+async function openComponents(root,options={},engine) {
   root=path.resolve(root);
   const config=settings(root);
   must(!options.backup || typeof options.restore==='function','备份回调必须配套提供旧版恢复回调。');
@@ -135,11 +135,15 @@ async function openComponents(root,options={}) {
     return current();
   }
 
-  async function prepare({retryAuthorization=false,signal}={}) {
+  function prepare(opts) {
+    const stage=api=>stageWith(api,opts);
+    return engine?stage(engine()):require('../bootstrap/loader.cjs').withComponents(root,options,stage);
+  }
+  async function stageWith(api,{retryAuthorization=false,signal}={}) {
     must(!trial,'必须先结束上一次试用。');
     signal=signal?AbortSignal.any([signal,stop.signal]):stop.signal;
     signal.throwIfAborted();
-    const raw=await require('./https.cjs').manifest(source,signal,options.timeoutMs??15000);
+    const raw=await api.components.manifest(source,signal,options.timeoutMs??15000);
     const record=decode(raw,config);
     await verifyRelease(record);
     const {version,hash}=record;
@@ -152,6 +156,7 @@ async function openComponents(root,options={}) {
       return {status:'unchanged'};
     if(version===state.blocked) return {status:'blocked'};
     const diff=active?compare(active.record,record):{changed:record.components.map(c=>c.id),removed:[],machine:!!record.system};
+    const reviewed=await require('./review.cjs').review(api,config,record,active?.record,diff);
     const target=view(record,'','');
     const missing=record.system && !machine.ready(root,record);
     const migration=Boolean(options.migration && (!base && !active || missing && !options.installMachine && !options.gateSha256));
@@ -168,7 +173,8 @@ async function openComponents(root,options={}) {
     if(state.previous) {
       try {retained.push(store.read(state.previous));}catch(e){report(e);}
     }
-    last=await store.receive(record,source,retained,signal,migration);
+    const stats=await store.receive(record,source,retained,signal,migration,api.components);
+    last={...stats,sdk:reviewed.sdk,resources:reviewed.resources};
     signal.throwIfAborted();
     if(!migration) {
       store.build(record);
@@ -250,7 +256,7 @@ async function openComponents(root,options={}) {
     return closing;
   }
   try {await boot();} catch(error) {await unlock();throw error;}
-  return Object.freeze({current,status,close,failedBoot:()=>run(failedBoot),
+  return Object.freeze({current,status,close,idle:()=>!trial&&!flight&&!fatal&&!closing,failedBoot:()=>run(failedBoot),
     stage:opts=>run(()=>prepare(opts)),
     confirm:(hash,healthy)=>run(()=>confirm(hash,healthy)),
     rollback:hash=>run(async()=>{

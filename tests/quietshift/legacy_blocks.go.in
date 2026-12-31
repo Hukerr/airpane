@@ -42,6 +42,7 @@ func TestShippingBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// VERIFY_GROUP
 	sum, err := fileHash(out)
 	if err != nil || sum != img.hash || total.Reused == 0 || total.Downloaded == 0 || total.total() != img.size {
 		t.Fatalf("reconstruction: %v, hash %s, bytes %+v", err, sum, total)

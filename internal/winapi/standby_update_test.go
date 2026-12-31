@@ -4,14 +4,31 @@ package winapi
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"airpane/internal/qsnative"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
 )
+
+func TestQuietShiftRejectUserServiceGate(t *testing.T) {
+	// No SCM writes or elevation. Even an exact service filename in an
+	// ordinary, user-writable cache cannot be an authorized entry point.
+	if IsCurrentProcessElevated() {
+		t.Skip("requires an ordinary user-owned temporary directory")
+	}
+	path := filepath.Join(t.TempDir(), standbyBinary)
+	if err := os.WriteFile(path, []byte("untrusted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if qsnative.CheckACL(path) == nil || qsnative.CheckService(standbyName, path) == nil {
+		t.Fatal("user-writable installation passed the protected gate")
+	}
+}
 
 func TestQuietShiftServiceIdentity(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "Program Files", "AirPane Standby")
