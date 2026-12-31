@@ -1,0 +1,5698 @@
+(e.code === 'ERR_INVALID_PACKAGE_TARGET') {
+          continue;
+        }
+        throw e;
+      }
+      if (resolveResult === undefined) {
+        continue;
+      }
+      if (resolveResult === null) {
+        lastException = null;
+        continue;
+      }
+      return resolveResult;
+    }
+    if (lastException == null) {
+      return lastException;
+    }
+    throw lastException;
+  } else if (typeof target === 'object' && target !== null) {
+    const keys = ObjectGetOwnPropertyNames(target);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (isArrayIndex(key)) {
+        throw new ERR_INVALID_PACKAGE_CONFIG(
+          fileURLToPath(packageJSONUrl), base,
+          '"exports" cannot contain numeric property keys.');
+      }
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === 'default' || conditions.has(key)) {
+        const conditionalTarget = target[key];
+        const resolveResult = resolvePackageTarget(
+          packageJSONUrl, conditionalTarget, subpath, packageSubpath, base,
+          pattern, internal, isPathMap, conditions);
+        if (resolveResult === undefined) { continue; }
+        return resolveResult;
+      }
+    }
+    return undefined;
+  } else if (target === null) {
+    return null;
+  }
+  throw invalidPackageTarget(packageSubpath, target, packageJSONUrl, internal,
+                             base);
+}
+
+/**
+ * Is the given exports object using the shorthand syntax?
+ * @param {import('internal/modules/esm/package_config.js').PackageConfig['exports']} exports
+ * @param {URL} packageJSONUrl The URL of the package.json file.
+ * @param {string | URL | undefined} base The base URL.
+ * @returns {boolean}
+ */
+function isConditionalExportsMainSugar(exports, packageJSONUrl, base) {
+  if (typeof exports === 'string' || ArrayIsArray(exports)) { return true; }
+  if (typeof exports !== 'object' || exports === null) { return false; }
+
+  const keys = ObjectGetOwnPropertyNames(exports);
+  let isConditionalSugar = false;
+  let i = 0;
+  for (let j = 0; j < keys.length; j++) {
+    const key = keys[j];
+    const curIsConditionalSugar = key === '' || key[0] !== '.';
+    if (i++ === 0) {
+      isConditionalSugar = curIsConditionalSugar;
+    } else if (isConditionalSugar !== curIsConditionalSugar) {
+      throw new ERR_INVALID_PACKAGE_CONFIG(
+        fileURLToPath(packageJSONUrl), base,
+        '"exports" cannot contain some keys starting with \'.\' and some not.' +
+        ' The exports object must either be an object of package subpath keys' +
+        ' or an object of main entry condition name keys only.');
+    }
+  }
+  return isConditionalSugar;
+}
+
+/**
+ * Resolves the exports of a package.
+ * @param {URL} packageJSONUrl - The URL of the package.json file.
+ * @param {string} packageSubpath - The subpath of the package to resolve.
+ * @param {import('internal/modules/esm/package_config.js').PackageConfig} packageConfig - The package metadata.
+ * @param {string | URL | undefined} base - The base path to resolve from.
+ * @param {Set<string>} conditions - An array of conditions to match.
+ * @returns {URL} - The resolved package target.
+ */
+function packageExportsResolve(
+  packageJSONUrl, packageSubpath, packageConfig, base, conditions) {
+  let { exports } = packageConfig;
+  if (isConditionalExportsMainSugar(exports, packageJSONUrl, base)) {
+    exports = { '.': exports };
+  }
+
+  if (ObjectPrototypeHasOwnProperty(exports, packageSubpath) &&
+      !StringPrototypeIncludes(packageSubpath, '*') &&
+      !StringPrototypeEndsWith(packageSubpath, '/')) {
+    const target = exports[packageSubpath];
+    const resolveResult = resolvePackageTarget(
+      packageJSONUrl, target, '', packageSubpath, base, false, false, false,
+      conditions,
+    );
+
+    if (resolveResult == null) {
+      throw exportsNotFound(packageSubpath, packageJSONUrl, base);
+    }
+
+    return resolveResult;
+  }
+
+  let bestMatch = '';
+  let bestMatchSubpath;
+  const keys = ObjectGetOwnPropertyNames(exports);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const patternIndex = StringPrototypeIndexOf(key, '*');
+    if (patternIndex !== -1 &&
+        StringPrototypeStartsWith(packageSubpath,
+                                  StringPrototypeSlice(key, 0, patternIndex))) {
+      // When this reaches EOL, this can throw at the top of the whole function:
+      //
+      // if (StringPrototypeEndsWith(packageSubpath, '/'))
+      //   throwInvalidSubpath(packageSubpath)
+      //
+      // To match "imports" and the spec.
+      if (StringPrototypeEndsWith(packageSubpath, '/')) {
+        emitTrailingSlashPatternDeprecation(packageSubpath, packageJSONUrl,
+                                            base);
+      }
+      const patternTrailer = StringPrototypeSlice(key, patternIndex + 1);
+      if (packageSubpath.length >= key.length &&
+          StringPrototypeEndsWith(packageSubpath, patternTrailer) &&
+          patternKeyCompare(bestMatch, key) === 1 &&
+          StringPrototypeLastIndexOf(key, '*') === patternIndex) {
+        bestMatch = key;
+        bestMatchSubpath = StringPrototypeSlice(
+          packageSubpath, patternIndex,
+          packageSubpath.length - patternTrailer.length);
+      }
+    }
+  }
+
+  if (bestMatch) {
+    const target = exports[bestMatch];
+    const resolveResult = resolvePackageTarget(
+      packageJSONUrl,
+      target,
+      bestMatchSubpath,
+      bestMatch,
+      base,
+      true,
+      false,
+      StringPrototypeEndsWith(packageSubpath, '/'),
+      conditions);
+
+    if (resolveResult == null) {
+      throw exportsNotFound(packageSubpath, packageJSONUrl, base);
+    }
+    return resolveResult;
+  }
+
+  throw exportsNotFound(packageSubpath, packageJSONUrl, base);
+}
+
+/**
+ * Compares two strings that may contain a wildcard character ('*') and returns a value indicating their order.
+ * @param {string} a - The first string to compare.
+ * @param {string} b - The second string to compare.
+ * @returns {number} - A negative number if `a` should come before `b`, a positive number if `a` should come after `b`,
+ *   or 0 if they are equal.
+ */
+function patternKeyCompare(a, b) {
+  const aPatternIndex = StringPrototypeIndexOf(a, '*');
+  const bPatternIndex = StringPrototypeIndexOf(b, '*');
+  const baseLenA = aPatternIndex === -1 ? a.length : aPatternIndex + 1;
+  const baseLenB = bPatternIndex === -1 ? b.length : bPatternIndex + 1;
+  if (baseLenA > baseLenB) { return -1; }
+  if (baseLenB > baseLenA) { return 1; }
+  if (aPatternIndex === -1) { return 1; }
+  if (bPatternIndex === -1) { return -1; }
+  if (a.length > b.length) { return -1; }
+  if (b.length > a.length) { return 1; }
+  return 0;
+}
+
+/**
+ * Resolves the given import name for a package.
+ * @param {string} name - The name of the import to resolve.
+ * @param {string | URL | undefined} base - The base URL to resolve the import from.
+ * @param {Set<string>} conditions - An object containing the import conditions.
+ * @throws {ERR_INVALID_MODULE_SPECIFIER} If the import name is not valid.
+ * @throws {ERR_PACKAGE_IMPORT_NOT_DEFINED} If the import name cannot be resolved.
+ * @returns {URL} The resolved import URL.
+ */
+function packageImportsResolve(name, base, conditions) {
+  if (name === '#' || StringPrototypeEndsWith(name, '/')) {
+    const reason = 'is not a valid internal imports specifier name';
+    throw new ERR_INVALID_MODULE_SPECIFIER(name, reason, fileURLToPath(base));
+  }
+  let packageJSONUrl;
+  const packageConfig = packageJsonReader.getPackageScopeConfig(base);
+  if (packageConfig.exists) {
+    packageJSONUrl = pathToFileURL(packageConfig.pjsonPath);
+    const imports = packageConfig.imports;
+    if (imports) {
+      if (ObjectPrototypeHasOwnProperty(imports, name) &&
+          !StringPrototypeIncludes(name, '*')) {
+        const resolveResult = resolvePackageTarget(
+          packageJSONUrl, imports[name], '', name, base, false, true, false,
+          conditions,
+        );
+        if (resolveResult != null) {
+          return resolveResult;
+        }
+      } else {
+        let bestMatch = '';
+        let bestMatchSubpath;
+        const keys = ObjectGetOwnPropertyNames(imports);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          const patternIndex = StringPrototypeIndexOf(key, '*');
+          if (patternIndex !== -1 &&
+              StringPrototypeStartsWith(name,
+                                        StringPrototypeSlice(key, 0,
+                                                             patternIndex))) {
+            const patternTrailer = StringPrototypeSlice(key, patternIndex + 1);
+            if (name.length >= key.length &&
+                StringPrototypeEndsWith(name, patternTrailer) &&
+                patternKeyCompare(bestMatch, key) === 1 &&
+                StringPrototypeLastIndexOf(key, '*') === patternIndex) {
+              bestMatch = key;
+              bestMatchSubpath = StringPrototypeSlice(
+                name, patternIndex, name.length - patternTrailer.length);
+            }
+          }
+        }
+
+        if (bestMatch) {
+          const target = imports[bestMatch];
+          const resolveResult = resolvePackageTarget(packageJSONUrl, target,
+                                                     bestMatchSubpath,
+                                                     bestMatch, base, true,
+                                                     true, false, conditions);
+          if (resolveResult != null) {
+            return resolveResult;
+          }
+        }
+      }
+    }
+  }
+  throw importNotDefined(name, packageJSONUrl, base);
+}
+
+/**
+ * Resolves a package specifier to a URL.
+ * @param {string} specifier - The package specifier to resolve.
+ * @param {string | URL | undefined} base - The base URL to use for resolution.
+ * @param {Set<string>} conditions - An object containing the conditions for resolution.
+ * @returns {URL} - The resolved URL.
+ */
+function packageResolve(specifier, base, conditions) {
+  // TODO(@anonrig): Move this to a C++ function.
+  if (BuiltinModule.canBeRequiredWithoutScheme(specifier)) {
+    return new URL('node:' + specifier);
+  }
+
+  let packageJSONUrl, packageJSONPath, packageSubpath;
+
+  if (hasPackageMap()) {
+    // Package map is enabled - use it exclusively
+    const parentPath = fileURLToPath(base);
+    const mapped = packageMapResolve(specifier, parentPath);
+    if (mapped === undefined) {
+      throw new ERR_MODULE_NOT_FOUND(specifier, fileURLToPath(base), null);
+    }
+    const { packagePath, subpath } = mapped;
+    packageJSONPath = join(packagePath, 'package.json');
+    packageJSONUrl = pathToFileURL(packageJSONPath);
+    packageSubpath = subpath;
+  } else {
+    // Standard node_modules resolution
+    ({ packageJSONUrl, packageJSONPath, packageSubpath } =
+      packageJsonReader.getPackageJSONURL(specifier, base));
+  }
+
+  const packageConfig = packageJsonReader.read(packageJSONPath, {
+    __proto__: null, specifier, base, isESM: true,
+  });
+
+  if (packageConfig.exports != null) {
+    return packageExportsResolve(
+      packageJSONUrl, packageSubpath, packageConfig, base, conditions);
+  }
+  if (packageSubpath === '.') {
+    return legacyMainResolve(packageJSONUrl, packageConfig, base);
+  }
+
+  return new URL(packageSubpath, packageJSONUrl);
+}
+
+/**
+ * Checks if a specifier is a bare specifier.
+ * @param {string} specifier - The specifier to check.
+ * @returns {boolean}
+ */
+function isBareSpecifier(specifier) {
+  return specifier[0] && specifier[0] !== '/' && specifier[0] !== '.';
+}
+
+/**
+ * Determines whether a specifier is a relative path.
+ * @param {string} specifier - The specifier to check.
+ * @returns {boolean}
+ */
+function isRelativeSpecifier(specifier) {
+  if (specifier[0] === '.') {
+    if (specifier.length === 1 || specifier[1] === '/') { return true; }
+    if (specifier[1] === '.') {
+      if (specifier.length === 2 || specifier[2] === '/') { return true; }
+    }
+  }
+  return false;
+}
+
+/**
+ * Determines whether a specifier should be treated as a relative or absolute path.
+ * @param {string} specifier - The specifier to check.
+ * @returns {boolean}
+ */
+function shouldBeTreatedAsRelativeOrAbsolutePath(specifier) {
+  if (specifier === '') { return false; }
+  if (specifier[0] === '/') { return true; }
+  return isRelativeSpecifier(specifier);
+}
+
+/**
+ * Resolves a module specifier to a URL.
+ * @param {string} specifier - The module specifier to resolve.
+ * @param {string | URL | undefined} base - The base URL to resolve against.
+ * @param {Set<string>} conditions - An object containing environment conditions.
+ * @param {boolean} preserveSymlinks - Whether to preserve symlinks in the resolved URL.
+ * @returns {URL}
+ */
+function moduleResolve(specifier, base, conditions, preserveSymlinks) {
+  const protocol = typeof base === 'string' ?
+    StringPrototypeSlice(base, 0, StringPrototypeIndexOf(base, ':') + 1) :
+    base.protocol;
+  const isData = protocol === 'data:';
+  // Order swapped from spec for minor perf gain.
+  // Ok since relative URLs cannot parse as URLs.
+  let resolved;
+  if (shouldBeTreatedAsRelativeOrAbsolutePath(specifier)) {
+    try {
+      resolved = new URL(specifier, base);
+    } catch (cause) {
+      const error = new ERR_UNSUPPORTED_RESOLVE_REQUEST(specifier, base);
+      setOwnProperty(error, 'cause', cause);
+      throw error;
+    }
+  } else if (protocol === 'file:' && specifier[0] === '#') {
+    resolved = packageImportsResolve(specifier, base, conditions);
+  } else {
+    const url = URLParse(specifier);
+    if (url !== null) {
+      resolved = url;
+    } else {
+      if (isData && !BuiltinModule.canBeRequiredWithoutScheme(specifier)) {
+        const error = new ERR_UNSUPPORTED_RESOLVE_REQUEST(specifier, base);
+        setOwnProperty(error, 'cause', new ERR_INVALID_URL(specifier));
+        throw error;
+      }
+      resolved = packageResolve(specifier, base, conditions);
+    }
+  }
+  if (resolved.protocol !== 'file:') {
+    return resolved;
+  }
+  return finalizeResolution(resolved, base, preserveSymlinks);
+}
+
+/**
+ * Try to resolve an import as a CommonJS module.
+ * @param {string} specifier - The specifier to resolve.
+ * @param {string} parentURL - The base URL.
+ * @returns {string | Buffer | false}
+ */
+function resolveAsCommonJS(specifier, parentURL) {
+  try {
+    const { Module: CJSModule } = require('internal/modules/cjs/loader');
+    const parent = fileURLToPath(parentURL);
+    const tmpModule = new CJSModule(parent, null);
+    tmpModule.paths = CJSModule._nodeModulePaths(parent);
+
+    let found = CJSModule._resolveFilename(specifier, tmpModule, false);
+
+    // If it is a relative specifier return the relative path
+    // to the parent
+    if (isRelativeSpecifier(specifier)) {
+      const foundURL = pathToFileURL(found).pathname;
+      found = relativePosixPath(
+        StringPrototypeSlice(parentURL, 'file://'.length, StringPrototypeLastIndexOf(parentURL, '/')),
+        foundURL);
+
+      // Add './' if the path does not start with '../'
+      // This should be a safe assumption because when loading
+      // esm modules there should be always a file specified so
+      // there should not be a specifier like '..' or '.'
+      if (!StringPrototypeStartsWith(found, '../')) {
+        found = `./${found}`;
+      }
+    } else if (isBareSpecifier(specifier)) {
+      // If it is a bare specifier return the relative path within the
+      // module
+      const i = StringPrototypeIndexOf(specifier, '/');
+      const pkg = i === -1 ? specifier : StringPrototypeSlice(specifier, 0, i);
+      const needle = `${sep}node_modules${sep}${pkg}${sep}`;
+      const index = StringPrototypeLastIndexOf(found, needle);
+      if (index !== -1) {
+        found = pkg + '/' + ArrayPrototypeJoin(
+          ArrayPrototypeMap(
+            StringPrototypeSplit(StringPrototypeSlice(found, index + needle.length), sep),
+            // Escape URL-special characters to avoid generating a incorrect suggestion
+            encodeURIComponent,
+          ),
+          '/',
+        );
+      } else {
+        found = `${pathToFileURL(found)}`;
+      }
+    }
+    return found;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate user-input in `context` supplied by a custom loader.
+ * @param {string | URL | undefined} parentURL - The parent URL.
+ * @returns {void}
+ */
+function throwIfInvalidParentURL(parentURL) {
+  if (parentURL === undefined) {
+    return; // Main entry point, so no parent
+  }
+  if (typeof parentURL !== 'string' && !isURL(parentURL)) {
+    throw new ERR_INVALID_ARG_TYPE('parentURL', ['string', 'URL'], parentURL);
+  }
+}
+
+/**
+ * Resolves the given specifier using the provided context, which includes the parent URL and conditions.
+ * Attempts to resolve the specifier and returns the resulting URL and format.
+ * @param {string} specifier - The specifier to resolve.
+ * @param {object} [context] - The context object containing the parent URL and conditions.
+ * @param {string} [context.parentURL] - The URL of the parent module.
+ * @param {string[]} [context.conditions] - The conditions for resolving the specifier.
+ * @returns {{url: string, format?: string}}
+ */
+function defaultResolve(specifier, context = {}) {
+  let { parentURL, conditions } = context;
+  throwIfInvalidParentURL(parentURL);
+
+  let parsedParentURL;
+  if (parentURL) {
+    parsedParentURL = URLParse(parentURL);
+  }
+
+  let parsed, protocol;
+  if (shouldBeTreatedAsRelativeOrAbsolutePath(specifier)) {
+    parsed = URLParse(specifier, parsedParentURL);
+  } else {
+    parsed = URLParse(specifier);
+  }
+
+  if (parsed != null) {
+    // Avoid accessing the `protocol` property due to the lazy getters.
+    protocol = parsed.protocol;
+
+    if (protocol === 'data:') {
+      return { __proto__: null, url: parsed.href };
+    }
+  }
+
+  protocol ??= parsed?.protocol;
+  if (protocol === 'node:') { return { __proto__: null, url: specifier }; }
+
+
+  const isMain = parentURL === undefined;
+  if (isMain) {
+    parentURL = getCWDURL().href;
+
+    // This is the initial entry point to the program, and --input-type has
+    // been passed as an option; but --input-type can only be used with
+    // --eval, --print or STDIN string input. It is not allowed with file
+    // input, to avoid user confusion over how expansive the effect of the
+    // flag should be (i.e. entry point only, package scope surrounding the
+    // entry point, etc.).
+    if (getOptionValue('--input-type')) { throw new ERR_INPUT_TYPE_NOT_ALLOWED(); }
+  }
+
+  conditions = getConditionsSet(conditions);
+  let url;
+  try {
+    url = moduleResolve(
+      specifier,
+      parentURL,
+      conditions,
+      isMain ? getOptionValue('--preserve-symlinks-main') : getOptionValue('--preserve-symlinks'),
+    );
+  } catch (error) {
+    // Try to give the user a hint of what would have been the
+    // resolved CommonJS module
+    if (error.code === 'ERR_MODULE_NOT_FOUND' ||
+        error.code === 'ERR_UNSUPPORTED_DIR_IMPORT') {
+      if (StringPrototypeStartsWith(specifier, 'file://')) {
+        specifier = fileURLToPath(specifier);
+      }
+      decorateErrorWithCommonJSHints(error, specifier, parentURL);
+    }
+    throw error;
+  }
+
+  return {
+    __proto__: null,
+    // Do NOT cast `url` to a string: that will work even when there are real
+    // problems, silencing them
+    url: url.href,
+    format: defaultGetFormatWithoutErrors(url, context),
+  };
+}
+
+/**
+ * Decorates the given error with a hint for CommonJS modules.
+ * @param {Error} error - The error to decorate.
+ * @param {string} specifier - The specifier that was attempted to be imported.
+ * @param {string} parentURL - The URL of the parent module.
+ */
+function decorateErrorWithCommonJSHints(error, specifier, parentURL) {
+  const found = resolveAsCommonJS(specifier, parentURL);
+  if (found && found !== specifier) { // Don't suggest the same input the user provided.
+    // Modify the stack and message string to include the hint
+    const endOfFirstLine = StringPrototypeIndexOf(error.stack, '\n');
+    const hint = `Did you mean to import ${JSONStringify(found)}?`;
+    error.stack =
+      StringPrototypeSlice(error.stack, 0, endOfFirstLine) + '\n' +
+      hint +
+      StringPrototypeSlice(error.stack, endOfFirstLine);
+    error.message += `\n${hint}`;
+  }
+}
+
+module.exports = {
+  decorateErrorWithCommonJSHints,
+  defaultResolve,
+  encodedSepRegEx,
+  legacyMainResolve,
+  packageExportsResolve,
+  packageImportsResolve,
+  packageResolve,
+  throwIfInvalidParentURL,
+};
+     // This file contains the definition for the constant values that must be
+// available to both the main thread and the loader thread.
+
+'use strict';
+
+/*
+The shared memory area is divided in 1 32-bit long section. It has to be 32-bit long as
+`Atomics.notify` only works with `Int32Array` objects.
+
+--32-bits--
+    ^
+    |
+    |
+WORKER_TO_MAIN_THREAD_NOTIFICATION
+
+WORKER_TO_MAIN_THREAD_NOTIFICATION is only used to send notifications, its value is going to
+increase every time the worker sends a notification to the main thread.
+
+*/
+
+module.exports = {
+  WORKER_TO_MAIN_THREAD_NOTIFICATION: 0,
+
+  SHARED_MEMORY_BYTE_LENGTH: 1 * 4,
+};
+              'use strict';
+
+const {
+  ArrayPrototypePush,
+  FunctionPrototypeCall,
+  JSONParse,
+  ObjectAssign,
+  ObjectPrototypeHasOwnProperty,
+  ReflectApply,
+  SafeMap,
+  SafeSet,
+  SafeWeakMap,
+  StringPrototypeIncludes,
+  StringPrototypeReplaceAll,
+  StringPrototypeSlice,
+  StringPrototypeStartsWith,
+  globalThis,
+} = primordials;
+
+const {
+  compileFunctionForCJSLoader,
+} = internalBinding('contextify');
+
+const { BuiltinModule } = require('internal/bootstrap/realm');
+const assert = require('internal/assert');
+const { dirname, extname } = require('path');
+const {
+  assertBufferSource,
+  loadBuiltinModule,
+  stringify,
+  stripBOM,
+  urlToFilename,
+} = require('internal/modules/helpers');
+const { stripTypeScriptModuleTypes } = require('internal/modules/typescript');
+const {
+  kIsCachedByESMLoader,
+  Module: CJSModule,
+  wrapModuleLoad,
+  kModuleSource,
+  kModuleExport,
+  kModuleExportNames,
+  findLongestRegisteredExtension,
+  resolveForCJSWithHooks,
+  loadSourceForCJSWithHooks,
+  populateCJSExportsFromESM,
+} = require('internal/modules/cjs/loader');
+const { fileURLToPath, pathToFileURL, URL } = require('internal/url');
+let debug = require('internal/util/debuglog').debuglog('esm', (fn) => {
+  debug = fn;
+});
+const { emitExperimentalWarning, kEmptyObject, setOwnProperty, isWindows } = require('internal/util');
+const {
+  ERR_INVALID_RETURN_PROPERTY_VALUE,
+  ERR_UNKNOWN_BUILTIN_MODULE,
+} = require('internal/errors').codes;
+const { maybeCacheSourceMap } = require('internal/source_map/source_map_cache');
+const moduleWrap = internalBinding('module_wrap');
+const { ModuleWrap, kEvaluationPhase } = moduleWrap;
+
+const { getSourceSync } = require('internal/modules/esm/load');
+
+const { parse: cjsParse } = internalBinding('cjs_lexer');
+
+const translators = new SafeMap();
+exports.translators = translators;
+
+/**
+ * Converts a URL to a file path if the URL protocol is 'file:'.
+ * @param {string} url - The URL to convert.
+ * @returns {string|URL}
+ */
+function errPath(url) {
+  const parsed = new URL(url);
+  if (parsed.protocol === 'file:') {
+    return fileURLToPath(parsed);
+  }
+  return url;
+}
+
+// Strategy for loading a standard JavaScript module.
+translators.set('module', function moduleStrategy(url, translateContext, parentURL) {
+  let { source } = translateContext;
+  const isMain = (parentURL === undefined);
+  assertBufferSource(source, true, 'load');
+  source = stringify(source);
+  debug(`Translating StandardModule ${url}`, translateContext);
+  const { compileSourceTextModule } = require('internal/modules/esm/utils');
+  const context = isMain ? { isMain } : undefined;
+  const module = compileSourceTextModule(url, source, this, context);
+  return module;
+});
+
+const { requestTypes: { kRequireInImportedCJS } } = require('internal/modules/esm/utils');
+const kShouldSkipModuleHooks = { __proto__: null, shouldSkipModuleHooks: true };
+const kShouldNotSkipModuleHooks = { __proto__: null, shouldSkipModuleHooks: false };
+
+/**
+ * This may be eventually removed when module.register() reaches end-of-life.
+ *
+ * Loads a CommonJS module via the ESM Loader sync CommonJS translator.
+ * This translator creates its own version of the `require` function passed into CommonJS modules.
+ * Any monkey patches applied to the CommonJS Loader will not affect this module.
+ * Any `require` calls in this module will load all children in the same way.
+ * @param {import('internal/modules/cjs/loader').Module} module - The module to load.
+ * @param {string} source - The source code of the module.
+ * @param {string} url - The URL of the module.
+ * @param {string} filename - The filename of the module.
+ * @param {boolean} isMain - Whether the module is the entrypoint
+ * @param {TranslateContext} translateContext Context for the translator
+ */
+function loadCJSModuleWithSpecialRequire(module, source, url, filename, isMain, translateContext) {
+  // Use the full URL as the V8 resource name so that any search params
+  // (e.g. ?node-test-mock) are preserved in coverage reports.
+  const compileResult = compileFunctionForCJSLoader(source, url, false /* is_sea_main */, false);
+
+  const { function: compiledWrapper, sourceMapURL, sourceURL } = compileResult;
+  // Cache the source map for the cjs module if present.
+  if (sourceMapURL) {
+    maybeCacheSourceMap(url, source, module, false, sourceURL, sourceMapURL);
+  }
+  const cascadedLoader = require('internal/modules/esm/loader').getOrInitializeCascadedLoader();
+  const __dirname = dirname(filename);
+  // eslint-disable-next-line node-core/func-name-matching,func-style
+  const requireFn = function require(specifier) {
+    let importAttributes = kEmptyObject;
+    if (!StringPrototypeStartsWith(specifier, 'node:') && !BuiltinModule.normalizeRequirableId(specifier)) {
+      // TODO: do not depend on the monkey-patchable CJS loader here.
+      const path = CJSModule._resolveFilename(specifier, module);
+      switch (extname(path)) {
+        case '.json':
+          importAttributes = { __proto__: null, type: 'json' };
+          break;
+        case '.node':
+          // If it gets here in the translators, the hooks must have already been invoked
+          // in the loader. Skip them in the synthetic module evaluation step.
+          return wrapModuleLoad(specifier, module, false, kShouldSkipModuleHooks);
+        default:
+            // fall through
+      }
+      specifier = `${pathToFileURL(path)}`;
+    }
+
+    // NOTE: This re-invented require() is only used on the loader-hook worker thread.
+    // On the main thread, the authentic require() is used instead (fixed by #60380).
+    const request = { specifier, attributes: importAttributes, phase: kEvaluationPhase, __proto__: null };
+    const job = cascadedLoader.getOrCreateModuleJob(url, request, kRequireInImportedCJS);
+    job.runSync(module);
+    let mod = cjsCache.get(job.url);
+    assert(job.module, `Imported CJS module ${url} failed to load module ${job.url} using require() due to race condition`);
+
+    if (job.module.synthetic) {
+      assert(mod, `Imported CJS module ${url} failed to load module ${job.url} using require() due to missed cache`);
+      return mod.exports;
+    }
+
+    // The module being required is a source text module.
+    if (!mod) {
+      mod = cjsEmplaceModuleCacheEntry(job.url);
+      cjsCache.set(job.url, mod);
+    }
+    // The module has been cached by the re-invented require. Update the exports object
+    // from the namespace object and return the evaluated exports.
+    if (!mod.loaded) {
+      debug('populateCJSExportsFromESM from require(esm) in imported CJS', url, mod, job.module);
+      populateCJSExportsFromESM(mod, job.module, job.module.getNamespace());
+      mod.loaded = true;
+    }
+    return mod.exports;
+  };
+  setOwnProperty(requireFn, 'resolve', function resolve(specifier) {
+    if (!StringPrototypeStartsWith(specifier, 'node:')) {
+      const {
+        filename, url: resolvedURL,
+      } = resolveForCJSWithHooks(specifier, module, false, kShouldNotSkipModuleHooks);
+      if (specifier !== filename) {
+        specifier = resolvedURL ?? `${pathToFileURL(filename)}`;
+      }
+    }
+
+    const request = { specifier, __proto__: null, attributes: kEmptyObject };
+    // Skip sync hooks in resolveSync since resolveForCJSWithHooks already ran them above.
+    const { url: resolvedURL } = cascadedLoader.resolveSync(url, request, /* shouldSkipSyncHooks */ true);
+    return urlToFilename(resolvedURL);
+  });
+  setOwnProperty(requireFn, 'main', process.mainModule);
+
+  ReflectApply(compiledWrapper, module.exports,
+               [module.exports, requireFn, module, filename, __dirname]);
+  setOwnProperty(module, 'loaded', true);
+}
+
+// TODO: can we use a weak map instead?
+const cjsCache = new SafeMap();
+
+/**
+ * Creates a ModuleWrap object for a CommonJS module.
+ * @param {string} url - The URL of the module.
+ * @param {import('./loader').TranslateContext} translateContext Context for the translator
+ * @param {string|undefined} parentURL URL of the module initiating the module loading for the first time.
+ *   Undefined if it's the entry point.
+ * @returns {ModuleWrap} The ModuleWrap object for the CommonJS module.
+ */
+function createCJSModuleWrap(url, translateContext, parentURL) {
+  debug(`Translating CJSModule ${url}`, translateContext);
+
+  const { format: sourceFormat } = translateContext;
+  let { source } = translateContext;
+  const isMain = (parentURL === undefined);
+  const filename = urlToFilename(url);
+  try {
+    // In case the source was not provided by the `load` step, we need fetch it now.
+    source = stringify(source ?? getSourceSync(new URL(url)).source);
+  } catch {
+    // Continue regardless of error.
+  }
+
+  const { exportNames, module } = cjsPreparseModuleExports(filename, source, sourceFormat);
+  cjsCache.set(url, module);
+
+  const wrapperNames = [...exportNames];
+  if (!exportNames.has('default')) {
+    ArrayPrototypePush(wrapperNames, 'default');
+  }
+  if (!exportNames.has('module.exports')) {
+    ArrayPrototypePush(wrapperNames, 'module.exports');
+  }
+
+  if (isMain) {
+    setOwnProperty(process, 'mainModule', module);
+  }
+
+  return new ModuleWrap(url, undefined, wrapperNames, function() {
+    debug(`Loading CJSModule ${url}`);
+
+    if (!module.loaded) {
+      // For backward-compatibility, it's possible for async hooks to return a nullish value for
+      // CJS source associated with a `file:` URL - that usually means the source is not
+      // customized (is loaded by default load) or the hook author wants it to be reloaded
+      // through CJS routine. In this case, the source is obtained by calling the
+      // Module._load().
+      if (translateContext.translatorKey === 'commonjs-sync' ||
+          translateContext.isSourceLoadedSynchronously ||
+          translateContext.source == null) {
+        loadCJSModuleWithModuleLoad(module, source, url, filename, !!isMain, translateContext);
+      } else {  // CommonJS with source customized by async hooks
+        // This may be eventually removed when module.register() reaches end-of-life.
+        loadCJSModuleWithSpecialRequire(module, source, url, filename, !!isMain, translateContext);
+      }
+    }
+
+    let exports;
+    if (module[kModuleExport] !== undefined) {
+      exports = module[kModuleExport];
+      module[kModuleExport] = undefined;
+    } else {
+      ({ exports } = module);
+    }
+    for (const exportName of exportNames) {
+      if (exportName === 'default' || exportName === 'module.exports' ||
+          !ObjectPrototypeHasOwnProperty(exports, exportName)) {
+        continue;
+      }
+      // We might trigger a getter -> dont fail.
+      let value;
+      try {
+        value = exports[exportName];
+      } catch {
+        // Continue regardless of error.
+      }
+      this.setExport(exportName, value);
+    }
+    this.setExport('default', exports);
+    this.setExport('module.exports', exports);
+  }, module);
+}
+
+/**
+ * Creates a ModuleWrap object for a CommonJS module without source texts.
+ * @param {string} url - The URL of the module.
+ * @param {string|undefined} parentURL - URL of the parent module, if any.
+ * @returns {ModuleWrap} The ModuleWrap object for the CommonJS module.
+ */
+function createCJSNoSourceModuleWrap(url, parentURL) {
+  debug(`Translating CJSModule without source ${url}`);
+  const isMain = (parentURL === undefined);
+
+  const filename = urlToFilename(url);
+
+  const module = cjsEmplaceModuleCacheEntry(filename);
+  cjsCache.set(url, module);
+
+  if (isMain) {
+    setOwnProperty(process, 'mainModule', module);
+  }
+
+  // Addon export names are not known until the addon is loaded.
+  const exportNames = ['default', 'module.exports'];
+  return new ModuleWrap(url, undefined, exportNames, function evaluationCallback() {
+    debug(`Loading CJSModule ${url}`);
+
+    if (!module.loaded) {
+      // If it gets here in the translators, the hooks must have already been invoked
+      // in the loader. Skip them in the synthetic module evaluation step.
+      wrapModuleLoad(filename, null, isMain, kShouldSkipModuleHooks);
+    }
+
+    /** @type {import('./loader').ModuleExports} */
+    let exports;
+    if (module[kModuleExport] !== undefined) {
+      exports = module[kModuleExport];
+      module[kModuleExport] = undefined;
+    } else {
+      ({ exports } = module);
+    }
+
+    this.setExport('default', exports);
+    this.setExport('module.exports', exports);
+  }, module);
+}
+
+translators.set('commonjs-sync', function requireCommonJS(url, translateContext, parentURL) {
+  return createCJSModuleWrap(url, translateContext, parentURL);
+});
+
+// Handle CommonJS modules referenced by `require` calls using re-invented require.
+// This path is only used by require() from imported CJS customized by the *async*
+// loader hooks.
+translators.set('require-commonjs', (url, translateContext, parentURL) => {
+  return createCJSModuleWrap(url, translateContext, parentURL);
+});
+
+// Handle TypeScript CommonJS modules referenced by `require` calls using re-invented require.
+// This path is only used by require() from imported CJS customized by the *async*
+// loader hooks.
+translators.set('require-commonjs-typescript', (url, translateContext, parentURL) => {
+  translateContext.source = stripTypeScriptModuleTypes(stringify(translateContext.source), url);
+  return createCJSModuleWrap(url, translateContext, parentURL);
+});
+
+// This goes through Module._load to accommodate monkey-patchers.
+/**
+ * Loads a CommonJS module through Module._load to accommodate monkey-patchers.
+ * If the module was resolved by synchronous hooks (i.e. not by the default resolver),
+ * passes the pre-resolved information and source to Module._load to avoid
+ * re-resolving and re-loading.
+ * @param {import('internal/modules/cjs/loader').Module} module - The module to load.
+ * @param {string} source - The source code of the module.
+ * @param {string} url - The URL of the module.
+ * @param {string} filename - The filename of the module.
+ * @param {boolean} isMain - Whether the module is the entrypoint
+ * @param {import('./loader').TranslateContext} translateContext Context for the translator
+ */
+function loadCJSModuleWithModuleLoad(module, source, url, filename, isMain, translateContext) {
+  assert(module === CJSModule._cache[filename]);
+  debug(`loadCJSModuleWithModuleLoad ${url}`);
+  let exports;
+  if (translateContext.isResolvedBySyncHooks) {
+    exports = wrapModuleLoad(filename, undefined, isMain, {
+      __proto__: null,
+      resolved: {
+        __proto__: null,
+        filename,
+        format: translateContext.format,
+        url,
+      },
+      shouldSkipModuleHooks: true,
+      source,
+    });
+  } else {
+    // If it gets here in the translators, the hooks must have already been invoked
+    // in the loader. Skip them in the synthetic module evaluation step.
+    exports = wrapModuleLoad(filename, undefined, isMain, kShouldSkipModuleHooks);
+  }
+
+  // Patched Module._load implementations may return exports without updating the
+  // ESM-created cache entry. Mirror the returned value into the translator-owned
+  // module so the synthetic module namespace observes the loaded exports.
+  if (!module.loaded) {
+    module.exports = exports;
+    module.loaded = true;
+  }
+  module[kModuleExport] = exports;
+}
+
+// Handle CommonJS modules referenced by `import` statements or expressions,
+// or as the initial entry point when the ESM loader handles a CommonJS entry.
+translators.set('commonjs', function commonjsStrategy(url, translateContext, parentURL) {
+  return createCJSModuleWrap(url, translateContext, parentURL);
+});
+
+/**
+ * Get or create an entry in the CJS module cache for the given filename.
+ * @param {string} filename CJS module filename
+ * @param {CJSModule} parent The parent CJS module
+ * @returns {CJSModule} the cached CJS module entry
+ */
+function cjsEmplaceModuleCacheEntry(filename, parent) {
+  // TODO: Do we want to keep hitting the user mutable CJS loader here?
+  let cjsMod = CJSModule._cache[filename];
+  if (cjsMod) {
+    return cjsMod;
+  }
+
+  cjsMod = new CJSModule(filename, parent);
+  cjsMod.filename = filename;
+  cjsMod.paths = CJSModule._nodeModulePaths(cjsMod.path);
+  cjsMod[kIsCachedByESMLoader] = true;
+  CJSModule._cache[filename] = cjsMod;
+
+  return cjsMod;
+}
+
+/**
+ * Pre-parses a CommonJS module's exports and re-exports.
+ * @param {string} filename - The filename of the module.
+ * @param {string} [source] - The source code of the module.
+ * @param {string} [format]
+ * @returns {{module: CJSModule, exportNames: string[]}}
+ */
+function cjsPreparseModuleExports(filename, source, format) {
+  const module = cjsEmplaceModuleCacheEntry(filename);
+  if (module[kModuleExportNames] !== undefined) {
+    return { module, exportNames: module[kModuleExportNames] };
+  }
+
+  if (source === undefined) {
+    ({ source } = loadSourceForCJSWithHooks(module, filename, format));
+  }
+  module[kModuleSource] = source;
+
+  debug(`Preparsing exports of ${filename}`);
+  const { 0: exportNames, 1: reexports } = cjsParse(source);
+
+  // Set first for cycles.
+  module[kModuleExportNames] = exportNames;
+
+  // If there are any re-exports e.g. `module.exports = { ...require(...) }`,
+  // pre-parse the dependencies to find transitively exported names.
+  if (reexports.length) {
+    module.filename ??= filename;
+    module.paths ??= CJSModule._nodeModulePaths(dirname(filename));
+
+    for (let i = 0; i < reexports.length; i++) {
+      debug(`Preparsing re-exports of '${filename}'`);
+      const reexport = reexports[i];
+      let resolved;
+      let format;
+      try {
+        ({ format, filename: resolved } = resolveForCJSWithHooks(reexport, module, false, kShouldNotSkipModuleHooks));
+      } catch (e) {
+        debug(`Failed to resolve '${reexport}', skipping`, e);
+        continue;
+      }
+
+      if (format === 'commonjs' ||
+        (!BuiltinModule.normalizeRequirableId(resolved) && findLongestRegisteredExtension(resolved) === '.js')) {
+        const { exportNames: reexportNames } = cjsPreparseModuleExports(resolved, undefined, format);
+        for (const name of reexportNames) {
+          exportNames.add(name);
+        }
+      }
+    }
+  }
+
+  return { module, exportNames };
+}
+
+// Strategy for loading a node builtin CommonJS module that isn't
+// through normal resolution
+translators.set('builtin', function builtinStrategy(url, translateContext) {
+  debug(`Translating BuiltinModule ${url}`, translateContext);
+  // Slice 'node:' scheme
+  const id = StringPrototypeSlice(url, 5);
+  const module = loadBuiltinModule(id, url);
+  cjsCache.set(url, module);
+  if (!StringPrototypeStartsWith(url, 'node:') || !module) {
+    throw new ERR_UNKNOWN_BUILTIN_MODULE(url);
+  }
+  debug(`Loading BuiltinModule ${url}`);
+  return module.getESMFacade();
+});
+
+// Strategy for loading a JSON file
+translators.set('json', function jsonStrategy(url, translateContext) {
+  let { source } = translateContext;
+  assertBufferSource(source, true, 'load');
+  debug(`Loading JSONModule ${url}`);
+  const pathname = StringPrototypeStartsWith(url, 'file:') ?
+    fileURLToPath(url) : null;
+  const shouldCheckAndPopulateCJSModuleCache =
+    // We want to involve the CJS loader cache only for `file:` URL with no search query and no hash.
+    pathname && !StringPrototypeIncludes(url, '?') && !StringPrototypeIncludes(url, '#');
+  let modulePath;
+  let module;
+  if (shouldCheckAndPopulateCJSModuleCache) {
+    modulePath = isWindows ?
+      StringPrototypeReplaceAll(pathname, '/', '\\') : pathname;
+    module = CJSModule._cache[modulePath];
+    if (module?.loaded) {
+      const exports = module.exports;
+      return new ModuleWrap(url, undefined, ['default'], function() {
+        this.setExport('default', exports);
+      });
+    }
+  }
+  source = stringify(source);
+  if (shouldCheckAndPopulateCJSModuleCache) {
+    // A require call could have been called on the same file during loading and
+    // that resolves synchronously. To make sure we always return the identical
+    // export, we have to check again if the module already exists or not.
+    // TODO: remove CJS loader from here as well.
+    module = CJSModule._cache[modulePath];
+    if (module?.loaded) {
+      const exports = module.exports;
+      return new ModuleWrap(url, undefined, ['default'], function() {
+        this.setExport('default', exports);
+      });
+    }
+  }
+  try {
+    const exports = JSONParse(stripBOM(source));
+    module = {
+      exports,
+      loaded: true,
+    };
+  } catch (err) {
+    // TODO (BridgeAR): We could add a NodeCore error that wraps the JSON
+    // parse error instead of just manipulating the original error message.
+    // That would allow to add further properties and maybe additional
+    // debugging information.
+    err.message = errPath(url) + ': ' + err.message;
+    throw err;
+  }
+  if (shouldCheckAndPopulateCJSModuleCache) {
+    CJSModule._cache[modulePath] = module;
+  }
+  cjsCache.set(url, module);
+  return new ModuleWrap(url, undefined, ['default'], function() {
+    debug(`Parsing JSONModule ${url}`);
+    this.setExport('default', module.exports);
+  });
+});
+
+// Strategy for loading a wasm module
+// This logic should collapse into WebAssembly Module Record in future.
+/**
+ * @type {WeakMap<
+ *   import('internal/modules/esm/utils').ModuleNamespaceObject,
+ *   WebAssembly.Instance
+ * >} [[Instance]] slot proxy for WebAssembly Module Record
+ */
+const wasmInstances = new SafeWeakMap();
+translators.set('wasm', function(url, translateContext) {
+  const { source } = translateContext;
+  // WebAssembly global is not available during snapshot building, so we need to get it lazily.
+  const { WebAssembly } = globalThis;
+  assertBufferSource(source, false, 'load');
+
+  debug(`Translating WASMModule ${url}`, translateContext);
+
+  let compiled;
+  try {
+    compiled = new WebAssembly.Module(source, {
+      builtins: ['js-string'],
+      importedStringConstants: 'wasm:js/string-constants',
+    });
+  } catch (err) {
+    err.message = errPath(url) + ': ' + err.message;
+    throw err;
+  }
+
+  const importsList = new SafeSet();
+  const wasmGlobalImports = [];
+  for (const impt of WebAssembly.Module.imports(compiled)) {
+    if (impt.kind === 'global') {
+      ArrayPrototypePush(wasmGlobalImports, impt);
+    }
+    // Prefix reservations per https://webassembly.github.io/esm-integration/js-api/index.html#parse-a-webassembly-module.
+    if (impt.module.startsWith('wasm-js:')) {
+      throw new WebAssembly.LinkError(`Invalid Wasm import "${impt.module}" in ${url}`);
+    }
+    if (impt.name.startsWith('wasm:') || impt.name.startsWith('wasm-js:')) {
+      throw new WebAssembly.LinkError(`Invalid Wasm import name "${impt.name}" in ${url}`);
+    }
+    importsList.add(impt.module);
+  }
+
+  const exportsList = new SafeSet();
+  const wasmGlobalExports = new SafeSet();
+  for (const expt of WebAssembly.Module.exports(compiled)) {
+    if (expt.kind === 'global') {
+      wasmGlobalExports.add(expt.name);
+    }
+    if (expt.name.startsWith('wasm:') || expt.name.startsWith('wasm-js:')) {
+      throw new WebAssembly.LinkError(`Invalid Wasm export name "${expt.name}" in ${url}`);
+    }
+    exportsList.add(expt.name);
+  }
+
+  const createDynamicModule = require('internal/modules/esm/create_dynamic_module');
+
+  const { module } = createDynamicModule([...importsList], [...exportsList], url, (reflect) => {
+    emitExperimentalWarning('Importing WebAssembly module instances');
+    for (const impt of importsList) {
+      const importNs = reflect.imports[impt];
+      const wasmInstance = wasmInstances.get(importNs);
+      if (wasmInstance) {
+        const wrappedModule = ObjectAssign({ __proto__: null }, reflect.imports[impt]);
+        for (const { module, name } of wasmGlobalImports) {
+          if (module !== impt) {
+            continue;
+          }
+          // Import of Wasm module global -> get direct WebAssembly.Global wrapped value.
+          // JS API validations otherwise remain the same.
+          wrappedModule[name] = wasmInstance[name];
+        }
+        reflect.imports[impt] = wrappedModule;
+      }
+    }
+    // In cycles importing unexecuted Wasm, wasmInstance will be undefined, which will fail during
+    // instantiation, since all bindings will be in the Temporal Deadzone (TDZ).
+    const { exports } = new WebAssembly.Instance(compiled, reflect.imports);
+    wasmInstances.set(module.getNamespace(), exports);
+    for (const expt of exportsList) {
+      let val = exports[expt];
+      // Unwrap WebAssembly.Global for JS bindings
+      if (wasmGlobalExports.has(expt)) {
+        try {
+          // v128 will throw in GetGlobalValue, see:
+          // https://webassembly.github.io/esm-integration/js-api/index.html#getglobalvalue
+          val = val.value;
+        } catch {
+          // v128 doesn't support ToJsValue() -> use undefined (ideally should stay in TDZ)
+          continue;
+        }
+      }
+      reflect.exports[expt].set(val);
+    }
+  });
+  // WebAssembly modules support source phase imports, to import the compiled module
+  // separate from the linked instance.
+  module.setModuleSourceObject(compiled);
+  return module;
+});
+
+// Strategy for loading a addon
+translators.set('addon', function translateAddon(url, translateContext, parentURL) {
+  emitExperimentalWarning('Importing addons');
+
+  const { source } = translateContext;
+  // The addon must be loaded from file system with dlopen. Assert
+  // the source is null.
+  if (source !== null) {
+    throw new ERR_INVALID_RETURN_PROPERTY_VALUE(
+      'null',
+      'load',
+      'source',
+      source);
+  }
+
+  debug(`Translating addon ${url}`, translateContext);
+
+  return createCJSNoSourceModuleWrap(url, parentURL);
+});
+
+// Strategy for loading a commonjs TypeScript module
+translators.set('commonjs-typescript', function(url, translateContext, parentURL) {
+  const { source } = translateContext;
+  assertBufferSource(source, true, 'load');
+  debug(`Translating TypeScript ${url}`, translateContext);
+  translateContext.source = stripTypeScriptModuleTypes(stringify(source), url);
+  return FunctionPrototypeCall(translators.get('commonjs'), this, url, translateContext, parentURL);
+});
+
+// Strategy for loading an esm TypeScript module
+translators.set('module-typescript', function(url, translateContext, parentURL) {
+  const { source } = translateContext;
+  assertBufferSource(source, true, 'load');
+  debug(`Translating TypeScript ${url}`, translateContext);
+  translateContext.source = stripTypeScriptModuleTypes(stringify(source), url);
+  return FunctionPrototypeCall(translators.get('module'), this, url, translateContext, parentURL);
+});
+
+// Strategy for loading source as text.
+translators.set('text', function textStrategy(url, translateContext) {
+  emitExperimentalWarning('Text import');
+  let { source } = translateContext;
+  assertBufferSource(source, true, 'load');
+  source = stringify(source);
+  return new ModuleWrap(url, undefined, ['default'], function() {
+    this.setExport('default', source);
+  });
+});
+            'use strict';
+
+const {
+  ArrayIsArray,
+  ObjectFreeze,
+  SafeSet,
+  SafeWeakMap,
+  Symbol,
+} = primordials;
+
+const {
+  privateSymbols: {
+    host_defined_option_symbol,
+    module_source_private_symbol: kModuleSource,
+  },
+} = internalBinding('util');
+const {
+  source_text_module_default_hdo,
+  vm_dynamic_import_default_internal,
+  vm_dynamic_import_main_context_default,
+  vm_dynamic_import_missing_flag,
+  vm_dynamic_import_no_callback,
+} = internalBinding('symbols');
+
+const {
+  ModuleWrap,
+  setImportModuleDynamicallyCallback,
+  setInitializeImportMetaObjectCallback,
+} = internalBinding('module_wrap');
+const {
+  maybeCacheSourceMap,
+} = require('internal/source_map/source_map_cache');
+
+const {
+  ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG,
+  ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING,
+  ERR_INVALID_ARG_VALUE,
+} = require('internal/errors').codes;
+const { getOptionValue } = require('internal/options');
+const {
+  emitExperimentalWarning,
+  kEmptyObject,
+} = require('internal/util');
+const assert = require('internal/assert');
+const {
+  normalizeReferrerURL,
+} = require('internal/modules/helpers');
+
+let defaultConditions;
+/**
+ * Returns the default conditions for ES module loading.
+ * @returns {object}
+ */
+function getDefaultConditions() {
+  assert(defaultConditions !== undefined);
+  return defaultConditions;
+}
+
+/** @type {Set<string>} */
+let defaultConditionsSet;
+/**
+ * Returns the default conditions for ES module loading, as a Set.
+ * @returns {Set<any>}
+ */
+function getDefaultConditionsSet() {
+  assert(defaultConditionsSet !== undefined);
+  return defaultConditionsSet;
+}
+
+/**
+ * Initializes the default conditions for ESM module loading.
+ * This function is called during pre-execution, before any user code is run.
+ * @returns {void}
+ */
+function initializeDefaultConditions() {
+  const userConditions = getOptionValue('--conditions');
+  const noAddons = getOptionValue('--no-addons');
+  const addonConditions = noAddons ? [] : ['node-addons'];
+  const moduleConditions = getOptionValue('--require-module') ? ['module-sync'] : [];
+  defaultConditions = ObjectFreeze([
+    'node',
+    'import',
+    ...moduleConditions,
+    ...addonConditions,
+    ...userConditions,
+  ]);
+  defaultConditionsSet = new SafeSet(defaultConditions);
+}
+
+/**
+ * @param {string[]} [conditions]
+ * @returns {Set<string>}
+ */
+function getConditionsSet(conditions) {
+  if (conditions !== undefined && conditions !== getDefaultConditions()) {
+    if (!ArrayIsArray(conditions)) {
+      throw new ERR_INVALID_ARG_VALUE('conditions', conditions,
+                                      'expected an array');
+    }
+    return new SafeSet(conditions);
+  }
+  return getDefaultConditionsSet();
+}
+
+/* eslint-disable jsdoc/valid-types */
+/**
+ * @typedef {{
+ *   [Symbol.toStringTag]: () => 'Module'
+ * }} ModuleNamespaceObject
+ */
+
+/**
+ * @callback ImportModuleDynamicallyCallback
+ * @param {string} specifier
+ * @param {ModuleWrap|ContextifyScript|Function|vm.Module} callbackReferrer
+ * @param {Record<string, string>} attributes
+ * @param {number} phase
+ * @returns {Promise<ModuleNamespaceObject>}
+ */
+
+/**
+ * @callback InitializeImportMetaCallback
+ * @param {object} meta
+ * @param {ModuleWrap|ContextifyScript|Function|vm.Module} callbackReferrer
+ */
+
+/**
+ * @typedef {{
+ *   callbackReferrer: ModuleWrap|ContextifyScript|Function|vm.Module
+ *   initializeImportMeta? : InitializeImportMetaCallback,
+ *   importModuleDynamically? : ImportModuleDynamicallyCallback
+ * }} ModuleRegistry
+ */
+
+/**
+ * @type {WeakMap<symbol, ModuleRegistry>}
+ */
+const moduleRegistries = new SafeWeakMap();
+
+/**
+ * @typedef {ContextifyScript|Function|ModuleWrap|ContextifiedObject} Referrer
+ * A referrer can be a Script Record, a Cyclic Module Record, or a Realm Record
+ * as defined in https://tc39.es/ecma262/#sec-HostLoadImportedModule.
+ *
+ * In Node.js, a referrer is represented by a wrapper object of these records.
+ * A referrer object has a field |host_defined_option_symbol| initialized with
+ * a symbol.
+ */
+
+/**
+ * V8 would make sure that as long as import() can still be initiated from
+ * the referrer, the symbol referenced by |host_defined_option_symbol| should
+ * be alive, which in term would keep the settings object alive through the
+ * WeakMap, and in turn that keeps the referrer object alive, which would be
+ * passed into the callbacks.
+ * The reference goes like this:
+ * [v8::internal::Script] (via host defined options) ----1--> [idSymbol]
+ * [callbackReferrer] (via host_defined_option_symbol) ------2------^  |
+ *                                 ^----------3---- (via WeakMap)------
+ * 1+3 makes sure that as long as import() can still be initiated, the
+ * referrer wrap is still around and can be passed into the callbacks.
+ * 2 is only there so that we can get the id symbol to configure the
+ * weak map.
+ * @param {Referrer} referrer The referrer to
+ *   get the id symbol from. This is different from callbackReferrer which
+ *   could be set by the caller.
+ * @param {ModuleRegistry} registry
+ */
+function registerModule(referrer, registry) {
+  const idSymbol = referrer[host_defined_option_symbol];
+  if (idSymbol === vm_dynamic_import_no_callback ||
+      idSymbol === vm_dynamic_import_missing_flag ||
+      idSymbol === vm_dynamic_import_main_context_default ||
+      idSymbol === vm_dynamic_import_default_internal) {
+    // The referrer is compiled without custom callbacks, so there is
+    // no registry to hold on to. We'll throw
+    // ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING when a callback is
+    // needed.
+    return;
+  }
+  // To prevent it from being GC'ed.
+  registry.callbackReferrer ??= referrer;
+  moduleRegistries.set(idSymbol, registry);
+}
+
+/**
+ * Proxy the import meta handling to the default loader for source text modules.
+ * @param {Record<string, string | Function>} meta - The import.meta object to initialize.
+ * @param {ModuleWrap} wrap - The ModuleWrap of the SourceTextModule where `import.meta` is referenced.
+ * @returns {object}
+ */
+function defaultInitializeImportMetaForModule(meta, wrap) {
+  const cascadedLoader = require('internal/modules/esm/loader').getOrInitializeCascadedLoader();
+  return cascadedLoader.importMetaInitialize(meta, { url: wrap.url, isMain: wrap.isMain });
+}
+
+/**
+ * Defines the `import.meta` object for a given module.
+ * @param {symbol} symbol - Reference to the module.
+ * @param {Record<string, string | Function>} meta - The import.meta object to initialize.
+ * @param {ModuleWrap} wrap - The ModuleWrap of the SourceTextModule where `import.meta` is referenced.
+ */
+function initializeImportMetaObject(symbol, meta, wrap) {
+  if (symbol === source_text_module_default_hdo) {
+    defaultInitializeImportMetaForModule(meta, wrap);
+    return;
+  }
+  const data = moduleRegistries.get(symbol);
+  assert(data, `import.meta registry not found for ${wrap.url}`);
+  const { initializeImportMeta, callbackReferrer } = data;
+  if (initializeImportMeta !== undefined) {
+    meta = initializeImportMeta(meta, callbackReferrer);
+  }
+}
+
+/**
+ * Proxy the dynamic import handling to the default loader for source text modules.
+ * @param {string} specifier - The module specifier string.
+ * @param {number} phase - The module import phase.
+ * @param {Record<string, string>} attributes - The import attributes object.
+ * @param {string|null|undefined} referrerName - name of the referrer.
+ * @returns {Promise<import('internal/modules/esm/loader.js').ModuleExports>} - The imported module object.
+ */
+function defaultImportModuleDynamicallyForModule(specifier, phase, attributes, referrerName) {
+  const cascadedLoader = require('internal/modules/esm/loader').getOrInitializeCascadedLoader();
+  return cascadedLoader.import(specifier, referrerName, attributes, phase);
+}
+
+/**
+ * Proxy the dynamic import to the default loader for classic scripts.
+ * @param {string} specifier - The module specifier string.
+ * @param {number} phase - The module import phase.
+ * @param {Record<string, string>} attributes - The import attributes object.
+ * @param {string|null|undefined} referrerName - name of the referrer.
+ * @returns {Promise<import('internal/modules/esm/loader.js').ModuleExports>} - The imported module object.
+ */
+function defaultImportModuleDynamicallyForScript(specifier, phase, attributes, referrerName) {
+  const parentURL = normalizeReferrerURL(referrerName);
+  const cascadedLoader = require('internal/modules/esm/loader').getOrInitializeCascadedLoader();
+  return cascadedLoader.import(specifier, parentURL, attributes, phase);
+}
+
+/**
+ * Asynchronously imports a module dynamically using a callback function. The native callback.
+ * @param {symbol} referrerSymbol - Referrer symbol of the registered script, function, module, or contextified object.
+ * @param {string} specifier - The module specifier string.
+ * @param {number} phase - The module import phase.
+ * @param {Record<string, string>} attributes - The import attributes object.
+ * @param {string|null|undefined} referrerName - name of the referrer.
+ * @returns {Promise<import('internal/modules/esm/loader.js').ModuleExports>} - The imported module object.
+ * @throws {ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING} - If the callback function is missing.
+ */
+async function importModuleDynamicallyCallback(referrerSymbol, specifier, phase, attributes,
+                                               referrerName) {
+  // For user-provided vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER, emit the warning
+  // and fall back to the default loader.
+  if (referrerSymbol === vm_dynamic_import_main_context_default) {
+    emitExperimentalWarning('vm.USE_MAIN_CONTEXT_DEFAULT_LOADER');
+    return defaultImportModuleDynamicallyForScript(specifier, phase, attributes, referrerName);
+  }
+  // For script compiled internally that should use the default loader to handle dynamic
+  // import, proxy the request to the default loader without the warning.
+  if (referrerSymbol === vm_dynamic_import_default_internal) {
+    return defaultImportModuleDynamicallyForScript(specifier, phase, attributes, referrerName);
+  }
+  // For SourceTextModules compiled internally, proxy the request to the default loader.
+  if (referrerSymbol === source_text_module_default_hdo) {
+    return defaultImportModuleDynamicallyForModule(specifier, phase, attributes, referrerName);
+  }
+
+  if (moduleRegistries.has(referrerSymbol)) {
+    const { importModuleDynamically, callbackReferrer } = moduleRegistries.get(referrerSymbol);
+    if (importModuleDynamically !== undefined) {
+      return importModuleDynamically(specifier, callbackReferrer, attributes, phase);
+    }
+  }
+  if (referrerSymbol === vm_dynamic_import_missing_flag) {
+    throw new ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING_FLAG();
+  }
+  throw new ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING();
+}
+
+let _shouldSpawnLoaderHookWorker = true;
+/**
+ * Initializes handling of ES modules.
+ * @param {boolean} [shouldSpawnLoaderHookWorker] Whether the custom loader worker
+ *   should be spawned later.
+ */
+function initializeESM(shouldSpawnLoaderHookWorker = true) {
+  _shouldSpawnLoaderHookWorker = shouldSpawnLoaderHookWorker;
+  initializeDefaultConditions();
+  // Setup per-realm callbacks that locate data or callbacks that we keep
+  // track of for different ESM modules.
+  setInitializeImportMetaObjectCallback(initializeImportMetaObject);
+  setImportModuleDynamicallyCallback(importModuleDynamicallyCallback);
+}
+
+/**
+ * Determine whether the custom loader worker should be spawned when initializing
+ * the singleton ESM loader.
+ * @returns {boolean}
+ */
+function shouldSpawnLoaderHookWorker() {
+  return _shouldSpawnLoaderHookWorker;
+}
+
+/**
+ * Compile a SourceTextModule for the built-in ESM loader. Register it for default
+ * source map and import.meta and dynamic import() handling if cascadedLoader is provided.
+ * @param {string} url URL of the module.
+ * @param {string} source Source code of the module.
+ * @param {typeof import('./loader.js').ModuleLoader|undefined} cascadedLoader If provided,
+ *   register the module for default handling.
+ * @param {{ isMain?: boolean }|undefined} context - context object containing module metadata.
+ * @returns {ModuleWrap}
+ */
+function compileSourceTextModule(url, source, cascadedLoader, context = kEmptyObject) {
+  const hostDefinedOption = cascadedLoader ? source_text_module_default_hdo : undefined;
+  const wrap = new ModuleWrap(url, undefined, source, 0, 0, hostDefinedOption);
+
+  if (!cascadedLoader) {
+    return wrap;
+  }
+
+  const { isMain } = context;
+  if (isMain) {
+    wrap.isMain = true;
+  }
+
+  // Add an extra reference to the source of modules containing top-level await so that if the
+  // module ends up being require()'d, we can parse the location of the top-level awaits to print
+  // better errors. There will be other references to the same source in the module in V8 so this
+  // only serves as a shortcut.
+  if (wrap.hasTopLevelAwait &&
+      getOptionValue('--experimental-print-required-tla')) {
+    wrap[kModuleSource] = source;
+  }
+
+  // Cache the source map for the module if present.
+  if (wrap.sourceMapURL) {
+    maybeCacheSourceMap(url, source, wrap, false, wrap.sourceURL, wrap.sourceMapURL);
+  }
+  return wrap;
+}
+
+
+const kImportInImportedESM = Symbol('kImportInImportedESM');
+const kImportInRequiredESM = Symbol('kImportInRequiredESM');
+const kRequireInImportedCJS = Symbol('kRequireInImportedCJS');
+
+/**
+ * @typedef {kImportInImportedESM | kImportInRequiredESM | kRequireInImportedCJS} ModuleRequestType
+ */
+const requestTypes = { kImportInImportedESM, kImportInRequiredESM, kRequireInImportedCJS };
+
+module.exports = {
+  registerModule,
+  initializeESM,
+  getDefaultConditions,
+  getConditionsSet,
+  shouldSpawnLoaderHookWorker,
+  compileSourceTextModule,
+  requestTypes,
+};
+  'use strict';
+
+const {
+  AtomicsAdd,
+  AtomicsNotify,
+  DataViewPrototypeGetBuffer,
+  Int32Array,
+  PromisePrototypeThen,
+  ReflectApply,
+  SafeSet,
+  TypedArrayPrototypeGetBuffer,
+} = primordials;
+const assert = require('internal/assert');
+const { clearImmediate, setImmediate } = require('timers');
+const {
+  hasUncaughtExceptionCaptureCallback,
+} = require('internal/process/execution');
+const {
+  isArrayBuffer,
+  isDataView,
+  isTypedArray,
+} = require('util/types');
+
+const { getOptionValue } = require('internal/options');
+const {
+  loadPreloadModules,
+  initializeModuleLoaders,
+  initializeFrozenIntrinsics,
+} = require('internal/process/pre_execution');
+const { receiveMessageOnPort } = require('internal/worker/io');
+const {
+  WORKER_TO_MAIN_THREAD_NOTIFICATION,
+} = require('internal/modules/esm/shared_constants');
+const { isMarkedAsUntransferable } = require('internal/buffer');
+const { getCWDURL } = require('internal/util');
+const { isCascadedLoaderInitialized, getOrInitializeCascadedLoader } = require('internal/modules/esm/loader');
+const { AsyncLoaderHooksOnLoaderHookWorker } = require('internal/modules/esm/hooks');
+
+/**
+ * Register asynchronous module loader customization hooks. This should only be run in the loader
+ * hooks worker. In a non-loader-hooks thread, if any asynchronous loader hook is registered, the
+ * ModuleLoader#asyncLoaderHooks are initialized to be AsyncLoaderHooksProxiedToLoaderHookWorker
+ * which posts the messages to the async loader hook worker thread.
+ * When no asynchronous loader hook is registered, the loader hook worker is not spawned and module
+ * loading is entiredly done in-thread.
+ * @returns {Promise<AsyncLoaderHooksOnLoaderHookWorker>}
+ */
+async function initializeAsyncLoaderHooksOnLoaderHookWorker() {
+  const customLoaderURLs = getOptionValue('--experimental-loader');
+
+  // The worker thread spawned for handling asynchronous loader hooks should not
+  // further spawn other hook threads or there will be an infinite recursion.
+  const shouldSpawnLoaderHookWorker = false;
+  // The worker thread for async loader hooks will preload user modules itself in
+  // initializeAsyncLoaderHooksOnLoaderHookWorker().
+  const shouldPreloadModules = false;
+  initializeModuleLoaders({ shouldSpawnLoaderHookWorker, shouldPreloadModules });
+
+  assert(!isCascadedLoaderInitialized(),
+         'ModuleLoader should be initialized in initializeAsyncLoaderHooksOnLoaderHookWorker()');
+  const asyncLoaderHooks = new AsyncLoaderHooksOnLoaderHookWorker();
+  getOrInitializeCascadedLoader(asyncLoaderHooks);
+
+  // We need the async loader hooks to be set _before_ we start invoking
+  // `--require`, otherwise loops can happen because a `--require` script
+  // might call `register(...)` before we've installed ourselves. These
+  // global values are magically set in `initializeModuleLoaders` just for us and
+  // we call them in the correct order.
+  // N.B.  This block appears here specifically in order to ensure that
+  // `--require` calls occur before `--loader` ones do.
+  loadPreloadModules();
+  initializeFrozenIntrinsics();
+
+  const parentURL = getCWDURL().href;
+  for (let i = 0; i < customLoaderURLs.length; i++) {
+    await asyncLoaderHooks.register(customLoaderURLs[i], parentURL);
+  }
+
+  return asyncLoaderHooks;
+}
+
+/**
+ * Transfers an ArrayBuffer, TypedArray, or DataView to a worker thread.
+ * @param {boolean} hasError - Whether an error occurred during transfer.
+ * @param {ArrayBuffer[] | TypedArray | DataView} source - The data to transfer.
+ * @returns {ArrayBuffer[]|undefined}
+ */
+function transferArrayBuffer(hasError, source) {
+  if (hasError || source == null) { return; }
+  let arrayBuffer;
+  if (isArrayBuffer(source)) {
+    arrayBuffer = source;
+  } else if (isTypedArray(source)) {
+    arrayBuffer = TypedArrayPrototypeGetBuffer(source);
+  } else if (isDataView(source)) {
+    arrayBuffer = DataViewPrototypeGetBuffer(source);
+  }
+  if (arrayBuffer && !isMarkedAsUntransferable(arrayBuffer)) {
+    return [arrayBuffer];
+  }
+}
+
+/**
+ * Wraps a message with a status and body, and serializes the body if necessary.
+ * @param {string} status - The status of the message.
+ * @param {any} body - The body of the message.
+ * @returns {{status: string, body: any}}
+ */
+function wrapMessage(status, body) {
+  if (status === 'success' || body === null ||
+     (typeof body !== 'object' &&
+      typeof body !== 'function' &&
+      typeof body !== 'symbol')) {
+    return { status, body };
+  }
+
+  let serialized;
+  let serializationFailed;
+  try {
+    const { serializeError } = require('internal/error_serdes');
+    serialized = serializeError(body);
+  } catch {
+    serializationFailed = true;
+  }
+
+  return {
+    status,
+    body: {
+      serialized,
+      serializationFailed,
+    },
+  };
+}
+
+/**
+ * Initializes the loader hooks worker thread with customized asynchronous module loading hooks.
+ * @param {SharedArrayBuffer} lock - The lock used to synchronize communication between the worker and the main thread.
+ * @param {MessagePort} syncCommPort - The message port used for synchronous communication between the worker and the
+ *   main thread.
+ * @param {(err: Error, origin?: string) => void} errorHandler - The function to use for uncaught exceptions.
+ * @returns {Promise<void>} A promise that resolves when the worker thread has been initialized.
+ */
+async function customizedModuleWorker(lock, syncCommPort, errorHandler) {
+  let asyncLoaderHooks;
+  let initializationError;
+  let hasInitializationError = false;
+
+  {
+    // If a custom hook is calling `process.exit`, we should wake up the main thread
+    // so it can detect the exit event.
+    const { exit } = process;
+    process.exit = function(code) {
+      syncCommPort.postMessage(wrapMessage('exit', code ?? process.exitCode));
+      AtomicsAdd(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION, 1);
+      AtomicsNotify(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION);
+      return ReflectApply(exit, this, arguments);
+    };
+  }
+
+  try {
+    asyncLoaderHooks = await initializeAsyncLoaderHooksOnLoaderHookWorker();
+  } catch (exception) {
+    // If there was an error while parsing and executing a user loader, for example if because a
+    // loader contained a syntax error, then we need to send the error to the main thread so it can
+    // be thrown and printed.
+    hasInitializationError = true;
+    initializationError = exception;
+  }
+
+  syncCommPort.on('message', handleMessage);
+
+  if (hasInitializationError) {
+    syncCommPort.postMessage(wrapMessage('error', initializationError));
+  } else {
+    syncCommPort.postMessage(wrapMessage('success'));
+  }
+
+  // We're ready, so unlock the main thread.
+  AtomicsAdd(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION, 1);
+  AtomicsNotify(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION);
+
+  let immediate;
+  /**
+   * Checks for messages on the syncCommPort and handles them asynchronously.
+   */
+  function checkForMessages() {
+    immediate = setImmediate(checkForMessages).unref();
+    // We need to let the event loop tick a few times to give the main thread a chance to send
+    // follow-up messages.
+    const response = receiveMessageOnPort(syncCommPort);
+
+    if (response !== undefined) {
+      PromisePrototypeThen(handleMessage(response.message), undefined, errorHandler);
+    }
+  }
+
+  const unsettledResponsePorts = new SafeSet();
+
+  process.on('beforeExit', () => {
+    for (const port of unsettledResponsePorts) {
+      port.postMessage(wrapMessage('never-settle'));
+    }
+    unsettledResponsePorts.clear();
+
+    AtomicsAdd(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION, 1);
+    AtomicsNotify(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION);
+
+    // Attach back the event handler.
+    syncCommPort.on('message', handleMessage);
+    // Also check synchronously for a message, in case it's already there.
+    clearImmediate(immediate);
+    checkForMessages();
+    // We don't need the sync check after this tick, as we already have added the event handler.
+    clearImmediate(immediate);
+    // Add some work for next tick so the worker cannot exit.
+    setImmediate(() => {});
+  });
+
+  /**
+   * Handles incoming messages from the main thread or other workers.
+   * @param {object} options - The options object.
+   * @param {string} options.method - The name of the hook.
+   * @param {Array} options.args - The arguments to pass to the method.
+   * @param {MessagePort} options.port - The message port to use for communication.
+   */
+  async function handleMessage({ method, args, port }) {
+    // Each potential exception needs to be caught individually so that the correct error is sent to
+    // the main thread.
+    let hasError = false;
+    let shouldRemoveGlobalErrorHandler = false;
+    assert(typeof asyncLoaderHooks[method] === 'function', `${method} is not implemented in the loader worker`);
+    if (port == null && !hasUncaughtExceptionCaptureCallback()) {
+      // When receiving sync messages, we want to unlock the main thread when there's an exception.
+      process.on('uncaughtException', errorHandler);
+      shouldRemoveGlobalErrorHandler = true;
+    }
+
+    // We are about to yield the execution with `await ReflectApply` below. In case the code
+    // following the `await` never runs, we remove the message handler so the `beforeExit` event
+    // can be triggered.
+    syncCommPort.off('message', handleMessage);
+
+    // We keep checking for new messages to not miss any.
+    clearImmediate(immediate);
+    immediate = setImmediate(checkForMessages).unref();
+
+    unsettledResponsePorts.add(port ?? syncCommPort);
+
+    let response;
+    try {
+      response = await ReflectApply(asyncLoaderHooks[method], asyncLoaderHooks, args);
+    } catch (exception) {
+      hasError = true;
+      response = exception;
+    }
+
+    unsettledResponsePorts.delete(port ?? syncCommPort);
+
+    // Send the method response (or exception) to the main thread.
+    try {
+      (port ?? syncCommPort).postMessage(
+        wrapMessage(hasError ? 'error' : 'success', response),
+        transferArrayBuffer(hasError, response?.source),
+      );
+    } catch (exception) {
+      // Or send the exception thrown when trying to send the response.
+      (port ?? syncCommPort).postMessage(wrapMessage('error', exception));
+    }
+
+    if (shouldRemoveGlobalErrorHandler) {
+      process.off('uncaughtException', errorHandler);
+    }
+
+    syncCommPort.off('message', handleMessage);
+    // We keep checking for new messages to not miss any.
+    clearImmediate(immediate);
+    immediate = setImmediate(checkForMessages).unref();
+    // To prevent the main thread from terminating before this function completes after unlocking,
+    // the following process is executed at the end of the function.
+    AtomicsAdd(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION, 1);
+    AtomicsNotify(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION);
+  }
+}
+
+/**
+ * Initializes a worker thread for a module with customized hooks.
+ * ! Run everything possible within this function so errors get reported.
+ * @param {{lock: SharedArrayBuffer}} workerData - The lock used to synchronize with the main thread.
+ * @param {MessagePort} syncCommPort - The communication port used to communicate with the main thread.
+ * @returns {object}
+ */
+module.exports = function setupModuleWorker(workerData, syncCommPort) {
+  const lock = new Int32Array(workerData.lock);
+
+  /**
+   * Handles errors that occur in the worker thread.
+   * @param {Error} err - The error that occurred.
+   * @param {string} [origin] - The origin of the error.
+   */
+  function errorHandler(err, origin = 'unhandledRejection') {
+    AtomicsAdd(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION, 1);
+    AtomicsNotify(lock, WORKER_TO_MAIN_THREAD_NOTIFICATION);
+    process.off('uncaughtException', errorHandler);
+    if (hasUncaughtExceptionCaptureCallback()) {
+      process._fatalException(err);
+      return;
+    }
+    internalBinding('errors').triggerUncaughtException(
+      err,
+      origin === 'unhandledRejection',
+    );
+  }
+
+  return PromisePrototypeThen(
+    customizedModuleWorker(lock, syncCommPort, errorHandler),
+    undefined,
+    errorHandler,
+  );
+};
+              'use strict';
+
+const {
+  ArrayPrototypeForEach,
+  ArrayPrototypePush,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  ObjectPrototypeHasOwnProperty,
+  SafeMap,
+  SafeSet,
+  StringPrototypeCharCodeAt,
+  StringPrototypeIncludes,
+  StringPrototypeSlice,
+  StringPrototypeStartsWith,
+} = primordials;
+const {
+  ERR_INVALID_ARG_TYPE,
+  ERR_INVALID_RETURN_PROPERTY_VALUE,
+} = require('internal/errors').codes;
+const { BuiltinModule } = require('internal/bootstrap/realm');
+
+const { validateString } = require('internal/validators');
+const fs = require('fs'); // Import all of `fs` so that it can be monkey-patched.
+const internalFS = require('internal/fs/utils');
+const path = require('path');
+const { pathToFileURL, fileURLToPath, URL } = require('internal/url');
+const assert = require('internal/assert');
+
+const { getOptionValue } = require('internal/options');
+const { setOwnProperty, getLazy } = require('internal/util');
+const { inspect } = require('internal/util/inspect');
+const lazyTmpdir = getLazy(() => require('os').tmpdir());
+const { join } = path;
+const {
+  privateSymbols: {
+    module_first_parent_private_symbol: kFirstModuleParent,
+  },
+} = internalBinding('util');
+const { canParse: URLCanParse } = internalBinding('url');
+const {
+  enableCompileCache: _enableCompileCache,
+  getCompileCacheDir: _getCompileCacheDir,
+  compileCacheStatus: _compileCacheStatus,
+  flushCompileCache,
+} = internalBinding('modules');
+
+const lazyCJSLoader = getLazy(() => require('internal/modules/cjs/loader'));
+let debug = require('internal/util/debuglog').debuglog('module', (fn) => {
+  debug = fn;
+});
+
+/** @typedef {import('internal/modules/cjs/loader.js').Module} Module */
+
+/**
+ * Cache for storing resolved real paths of modules.
+ * In order to minimize unnecessary lstat() calls, this cache is a list of known-real paths.
+ * Set to an empty Map to reset.
+ * @type {Map<string, string>}
+ */
+const realpathCache = new SafeMap();
+/**
+ * Resolves the path of a given `require` specifier, following symlinks.
+ * @param {string} requestPath The `require` specifier
+ * @returns {string}
+ */
+function toRealPath(requestPath) {
+  return fs.realpathSync(requestPath, {
+    [internalFS.realpathCacheKey]: realpathCache,
+  });
+}
+
+/** @type {Set<string>} */
+let cjsConditions;
+/** @type {string[]} */
+let cjsConditionsArray;
+
+/**
+ * Define the conditions that apply to the CommonJS loader.
+ * @returns {void}
+ */
+function initializeCjsConditions() {
+  const userConditions = getOptionValue('--conditions');
+  const noAddons = getOptionValue('--no-addons');
+  const addonConditions = noAddons ? [] : ['node-addons'];
+  // TODO: Use this set when resolving pkg#exports conditions in loader.js.
+  cjsConditionsArray = [
+    'require',
+    'node',
+    ...addonConditions,
+    ...userConditions,
+  ];
+  if (getOptionValue('--require-module')) {
+    cjsConditionsArray.push('module-sync');
+  }
+  ObjectFreeze(cjsConditionsArray);
+  cjsConditions = new SafeSet(cjsConditionsArray);
+}
+
+/**
+ * Get the conditions that apply to the CommonJS loader.
+ * @returns {Set<string>}
+ */
+function getCjsConditions() {
+  if (cjsConditions === undefined) {
+    initializeCjsConditions();
+  }
+  return cjsConditions;
+}
+
+function getCjsConditionsArray() {
+  if (cjsConditionsArray === undefined) {
+    initializeCjsConditions();
+  }
+  return cjsConditionsArray;
+}
+
+/**
+ * Provide one of Node.js' public modules to user code.
+ * @param {string} id - The identifier/specifier of the builtin module to load
+ * @returns {object|undefined}
+ */
+function loadBuiltinModule(id) {
+  if (!BuiltinModule.canBeRequiredByUsers(id)) {
+    return;
+  }
+  /** @type {import('internal/bootstrap/realm.js').BuiltinModule} */
+  const mod = BuiltinModule.map.get(id);
+  debug('load built-in module %s', id);
+  // compileForPublicLoader() throws if canBeRequiredByUsers is false:
+  mod.compileForPublicLoader();
+  return mod;
+}
+
+/** @type {Module} */
+let $Module = null;
+/**
+ * Import the Module class on first use.
+ * @returns {object}
+ */
+function lazyModule() {
+  return $Module ??= require('internal/modules/cjs/loader').Module;
+}
+
+/**
+ * Create the module-scoped `require` function to pass into CommonJS modules.
+ * @param {Module} mod - The module to create the `require` function for.
+ * @returns {function(string): unknown}
+ */
+function makeRequireFunction(mod) {
+  // lazy due to cycle
+  const Module = lazyModule();
+  if (mod instanceof Module !== true) {
+    throw new ERR_INVALID_ARG_TYPE('mod', 'Module', mod);
+  }
+
+  function require(path) {
+    return mod.require(path);
+  }
+
+  /**
+   * The `resolve` method that gets attached to module-scope `require`.
+   * @param {string} request
+   * @param {Parameters<Module['_resolveFilename']>[3]} options
+   * @returns {string}
+   */
+  function resolve(request, options) {
+    validateString(request, 'request');
+    const { resolveForCJSWithHooks } = lazyCJSLoader();
+    // require.resolve() has different behaviors from the internal resolution used by
+    // Module._load:
+    // 1. When the request resolves to a non-existent built-in, it throws MODULE_NOT_FOUND
+    //   instead of UNKNOWN_BUILTIN_MODULE. This is handled by resolveForCJSWithHooks.
+    // 2. If the request is a prefixed built-in, the returned value is also prefixed. This
+    //   is handled below.
+    const { filename, url } = resolveForCJSWithHooks(
+      request, mod, /* isMain */ false, {
+        __proto__: null,
+        shouldSkipModuleHooks: false,
+        requireResolveOptions: options ?? {},
+      });
+    if (url === request && StringPrototypeStartsWith(request, 'node:')) {
+      return url;
+    }
+    return filename;
+  }
+
+  require.resolve = resolve;
+
+  /**
+   * The `paths` method that gets attached to module-scope `require`.
+   * @param {string} request
+   * @returns {object}
+   */
+  function paths(request) {
+    validateString(request, 'request');
+    return Module._resolveLookupPaths(request, mod);
+  }
+
+  resolve.paths = paths;
+
+  setOwnProperty(require, 'main', process.mainModule);
+
+  // Enable support to add extra extension types.
+  require.extensions = Module._extensions;
+
+  require.cache = Module._cache;
+
+  return require;
+}
+
+/**
+ * Remove byte order marker. This catches EF BB BF (the UTF-8 BOM)
+ * because the buffer-to-string conversion in `fs.readFileSync()`
+ * translates it to FEFF, the UTF-16 BOM.
+ * @param {string} content
+ * @returns {string}
+ */
+function stripBOM(content) {
+  if (StringPrototypeCharCodeAt(content) === 0xFEFF) {
+    content = StringPrototypeSlice(content, 1);
+  }
+  return content;
+}
+
+/**
+ * Add built-in modules to a global or REPL scope object.
+ * @param {Record<string, unknown>} object - The object such as `globalThis` to add the built-in modules to.
+ * @param {string} dummyModuleName - The label representing the set of built-in modules to add.
+ */
+function addBuiltinLibsToObject(object, dummyModuleName) {
+  // Make built-in modules available directly (loaded lazily).
+  const Module = require('internal/modules/cjs/loader').Module;
+  const { builtinModules } = Module;
+
+  // To require built-in modules in user-land and ignore modules whose
+  // `canBeRequiredByUsers` is false. So we create a dummy module object and not
+  // use `require()` directly.
+  const dummyModule = new Module(dummyModuleName);
+
+  ArrayPrototypeForEach(builtinModules, (name) => {
+    // Neither add underscored modules, nor ones that contain slashes (e.g.,
+    // 'fs/promises') or ones that are already defined.
+    if (name[0] === '_' ||
+        StringPrototypeIncludes(name, '/') ||
+        ObjectPrototypeHasOwnProperty(object, name)) {
+      return;
+    }
+    // Goals of this mechanism are:
+    // - Lazy loading of built-in modules
+    // - Having all built-in modules available as non-enumerable properties
+    // - Allowing the user to re-assign these variables as if there were no
+    //   pre-existing globals with the same name.
+
+    const setReal = (val) => {
+      // Deleting the property before re-assigning it disables the
+      // getter/setter mechanism.
+      delete object[name];
+      object[name] = val;
+    };
+
+    ObjectDefineProperty(object, name, {
+      __proto__: null,
+      get: () => {
+        const lib = dummyModule.require(name);
+
+        try {
+          // Override the current getter/setter and set up a new
+          // non-enumerable property.
+          ObjectDefineProperty(object, name, {
+            __proto__: null,
+            get: () => lib,
+            set: setReal,
+            configurable: true,
+            enumerable: false,
+          });
+        } catch {
+          // If the property is no longer configurable, ignore the error.
+        }
+
+        return lib;
+      },
+      set: setReal,
+      configurable: true,
+      enumerable: false,
+    });
+  });
+}
+
+/**
+ * Normalize the referrer name as a URL.
+ * If it's a string containing an absolute path or a URL it's normalized as
+ * a URL string.
+ * Otherwise it's returned as undefined.
+ * @param {string | null | undefined} referrerName
+ * @returns {string | undefined}
+ */
+function normalizeReferrerURL(referrerName) {
+  if (referrerName === null || referrerName === undefined) {
+    return undefined;
+  }
+
+  if (typeof referrerName === 'string') {
+    if (path.isAbsolute(referrerName)) {
+      return pathToFileURL(referrerName).href;
+    }
+
+    if (StringPrototypeStartsWith(referrerName, 'file://') ||
+    URLCanParse(referrerName)) {
+      return referrerName;
+    }
+
+    return undefined;
+  }
+
+  assert.fail('Unreachable code reached by ' + inspect(referrerName));
+}
+
+/**
+ * Coerce a URL string to a filename. This is used by the ESM loader
+ * to map ESM URLs to entries in the CJS module cache on a best-effort basis.
+ * TODO(joyeecheung): this can be rather expensive, cache the result on the
+ * ModuleWrap wherever we can.
+ * @param {string|undefined} url URL to convert to filename
+ * @returns {string|undefined}
+ */
+function urlToFilename(url) {
+  if (url && StringPrototypeStartsWith(url, 'file://')) {
+    let urlObj;
+    try {
+      urlObj = new URL(url);
+    } catch {
+      // Not a proper URL, return as-is as the cache key.
+      return url;
+    }
+    try {
+      return fileURLToPath(urlObj);
+    } catch {
+      // This is generally only possible when the URL is provided by a custom loader.
+      // Just use the path and ignore whether it's absolute or not as there's no such
+      // requirement for CJS cache.
+      return urlObj.pathname;
+    }
+  }
+  // Not a file URL, return as-is.
+  return url;
+}
+
+// Whether we have started executing any user-provided CJS code.
+// This is set right before we call the wrapped CJS code (not after,
+// in case we are half-way in the execution when internals check this).
+// Used for internal assertions.
+let _hasStartedUserCJSExecution = false;
+// Similar to _hasStartedUserCJSExecution but for ESM. This is set
+// right before ESM evaluation in the default ESM loader. We do not
+// update this during vm SourceTextModule execution because at that point
+// some user code must already have been run to execute code via vm
+// there is little value checking whether any user JS code is run anyway.
+let _hasStartedUserESMExecution = false;
+
+/**
+ * Load a public built-in module. ID may or may not be prefixed by `node:` and
+ * will be normalized.
+ * @param {string} id ID of the built-in to be loaded.
+ * @returns {object|undefined} exports of the built-in. Undefined if the built-in
+ *   does not exist.
+ */
+function getBuiltinModule(id) {
+  validateString(id, 'id');
+  const normalizedId = BuiltinModule.normalizeRequirableId(id);
+  return normalizedId ? require(normalizedId) : undefined;
+}
+
+/** @type {import('internal/util/types')} */
+let _TYPES = null;
+/**
+ * Lazily loads and returns the internal/util/types module.
+ * @returns {object}
+ */
+function lazyTypes() {
+  if (_TYPES !== null) { return _TYPES; }
+  return _TYPES = require('internal/util/types');
+}
+
+
+/**
+ * Asserts that the given body is a buffer source (either a string, array buffer, or typed array).
+ * Throws an error if the body is not a buffer source.
+ * @param {string | ArrayBufferView | ArrayBuffer} body - The body to check.
+ * @param {boolean} allowString - Whether or not to allow a string as a valid buffer source.
+ * @param {string} hookName - The name of the hook being called.
+ * @throws {ERR_INVALID_RETURN_PROPERTY_VALUE} If the body is not a buffer source.
+ * @returns {void}
+ */
+function assertBufferSource(body, allowString, hookName) {
+  if (allowString && typeof body === 'string') {
+    return;
+  }
+  const { isArrayBufferView, isAnyArrayBuffer } = lazyTypes();
+  if (isArrayBufferView(body) || isAnyArrayBuffer(body)) {
+    return;
+  }
+  throw new ERR_INVALID_RETURN_PROPERTY_VALUE(
+    `${allowString ? 'string, ' : ''}array buffer, or typed array`,
+    hookName,
+    'source',
+    body,
+  );
+}
+
+let DECODER = null;
+
+/**
+ * Converts a buffer or buffer-like object to a string.
+ * @param {string | ArrayBuffer | ArrayBufferView} body - The buffer or buffer-like object to convert to a string.
+ * @returns {string} The resulting string.
+ */
+function stringify(body) {
+  if (typeof body === 'string') { return body; }
+  assertBufferSource(body, false, 'load');
+  const { TextDecoder } = require('internal/encoding');
+  DECODER = DECODER === null ? new TextDecoder() : DECODER;
+  return DECODER.decode(body);
+}
+
+/**
+ * Enable on-disk compiled cache for all user modules being compiled in the current Node.js instance
+ * after this method is called.
+ * This method accepts either:
+ * - A string: path to the cache directory.
+ * - An options object `{directory?: string, portable?: boolean}`:
+ *   - `directory`: A string path to the cache directory.
+ *   - `portable`: If `portable` is true, the cache directory will be considered relative.
+ *     Defaults to `NODE_COMPILE_CACHE_PORTABLE === '1'`.
+ * If cache directory is undefined, it defaults to the `NODE_COMPILE_CACHE` environment variable.
+ * If `NODE_COMPILE_CACHE` isn't set, it defaults to `path.join(os.tmpdir(), 'node-compile-cache')`.
+ * @param {string | { directory?: string, portable?: boolean } | undefined} options
+ * @returns {{status: number, message?: string, directory?: string}}
+ */
+function enableCompileCache(options) {
+  let portable;
+  let directory;
+
+  if (typeof options === 'object' && options !== null) {
+    ({ directory, portable } = options);
+  } else {
+    directory = options;
+  }
+  if (directory === undefined) {
+    directory = process.env.NODE_COMPILE_CACHE || join(lazyTmpdir(), 'node-compile-cache');
+  }
+  if (portable === undefined) {
+    portable = process.env.NODE_COMPILE_CACHE_PORTABLE === '1';
+  }
+  const nativeResult = _enableCompileCache(directory, portable);
+  const result = { status: nativeResult[0] };
+  if (nativeResult[1]) {
+    result.message = nativeResult[1];
+  }
+  if (nativeResult[2]) {
+    result.directory = nativeResult[2];
+  }
+  return result;
+}
+
+const compileCacheStatus = { __proto__: null };
+for (let i = 0; i < _compileCacheStatus.length; ++i) {
+  compileCacheStatus[_compileCacheStatus[i]] = i;
+}
+ObjectFreeze(compileCacheStatus);
+const constants = { __proto__: null, compileCacheStatus };
+ObjectFreeze(constants);
+
+/**
+ * Get the compile cache directory if on-disk compile cache is enabled.
+ * @returns {string|undefined} Path to the module compile cache directory if it is enabled,
+ *   or undefined otherwise.
+ */
+function getCompileCacheDir() {
+  return _getCompileCacheDir() || undefined;
+}
+
+function getRequireStack(parent) {
+  const requireStack = [];
+  for (let cursor = parent;
+    cursor;
+    // TODO(joyeecheung): it makes more sense to use kLastModuleParent here.
+    cursor = cursor[kFirstModuleParent]) {
+    ArrayPrototypePush(requireStack, cursor.filename || cursor.id);
+  }
+  return requireStack;
+}
+
+module.exports = {
+  addBuiltinLibsToObject,
+  assertBufferSource,
+  constants,
+  enableCompileCache,
+  flushCompileCache,
+  getBuiltinModule,
+  getCjsConditions,
+  getCjsConditionsArray,
+  getCompileCacheDir,
+  initializeCjsConditions,
+  loadBuiltinModule,
+  makeRequireFunction,
+  normalizeReferrerURL,
+  stringify,
+  stripBOM,
+  toRealPath,
+  hasStartedUserCJSExecution() {
+    return _hasStartedUserCJSExecution;
+  },
+  setHasStartedUserCJSExecution() {
+    _hasStartedUserCJSExecution = true;
+  },
+  hasStartedUserESMExecution() {
+    return _hasStartedUserESMExecution;
+  },
+  setHasStartedUserESMExecution() {
+    _hasStartedUserESMExecution = true;
+  },
+  urlToFilename,
+  getRequireStack,
+};
+ 'use strict';
+
+const {
+  ArrayIsArray,
+  JSONParse,
+  ObjectDefineProperty,
+  RegExpPrototypeExec,
+  SafeMap,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
+} = primordials;
+const {
+  fileURLToPath,
+  isURL,
+  pathToFileURL,
+  URL,
+} = require('internal/url');
+const { canParse: URLCanParse } = internalBinding('url');
+const {
+  codes: {
+    ERR_INVALID_MODULE_SPECIFIER,
+    ERR_MISSING_ARGS,
+    ERR_MODULE_NOT_FOUND,
+  },
+} = require('internal/errors');
+const { kEmptyObject, isWindows } = require('internal/util');
+const permission = require('internal/process/permission');
+const modulesBinding = internalBinding('modules');
+const path = require('path');
+const { validateString } = require('internal/validators');
+const internalFsBinding = internalBinding('fs');
+
+
+/**
+ * @typedef {import('typings/internalBinding/modules').DeserializedPackageConfig} DeserializedPackageConfig
+ * @typedef {import('typings/internalBinding/modules').PackageConfig} PackageConfig
+ * @typedef {import('typings/internalBinding/modules').SerializedPackageConfig} SerializedPackageConfig
+ */
+
+/**
+ * @param {URL['pathname']} path
+ * @param {SerializedPackageConfig} contents
+ * @returns {DeserializedPackageConfig}
+ */
+function deserializePackageJSON(path, contents) {
+  if (contents === undefined) {
+    return {
+      data: {
+        __proto__: null,
+        type: 'none', // Ignore unknown types for forwards compatibility
+      },
+      exists: false,
+      path,
+    };
+  }
+
+  const {
+    0: name,
+    1: main,
+    2: type,
+    3: plainImports,
+    4: plainExports,
+    5: optionalFilePath,
+  } = contents;
+
+  const pjsonPath = optionalFilePath ?? path;
+
+  const data = {
+    __proto__: null,
+    ...(name != null && { name }),
+    ...(main != null && { main }),
+    ...(type != null && { type }),
+  };
+
+  if (plainExports !== null) {
+    ObjectDefineProperty(data, 'exports', {
+      __proto__: null,
+      configurable: true,
+      enumerable: true,
+      get() {
+        const value = requiresJSONParse(plainExports) ? JSONParse(plainExports) : plainExports;
+        ObjectDefineProperty(data, 'exports', { __proto__: null, enumerable: true, value });
+        return value;
+      },
+    });
+  }
+
+  if (plainImports !== null) {
+    ObjectDefineProperty(data, 'imports', {
+      __proto__: null,
+      configurable: true,
+      enumerable: true,
+      get() {
+        const value = requiresJSONParse(plainImports) ? JSONParse(plainImports) : plainImports;
+        ObjectDefineProperty(data, 'imports', { __proto__: null, enumerable: true, value });
+        return value;
+      },
+    });
+  }
+
+  return {
+    data,
+    exists: true,
+    path: pjsonPath,
+  };
+}
+
+// The imports and exports fields can be either undefined or a string.
+// - If it's a string, it's either plain string or a stringified JSON string.
+// - If it's a stringified JSON string, it starts with either '[' or '{'.
+const requiresJSONParse = (value) => (value !== undefined && (value[0] === '[' || value[0] === '{'));
+
+/**
+ * Reads a package.json file and returns the parsed contents.
+ * @param {string} jsonPath
+ * @param {{
+ *   base?: URL | string,
+ *   specifier?: URL | string,
+ *   isESM?: boolean,
+ * }} options
+ * @returns {PackageConfig}
+ */
+function read(jsonPath, { base, specifier, isESM } = kEmptyObject) {
+  // This function will be called by both CJS and ESM, so we need to make sure
+  // non-null attributes are converted to strings.
+  const parsed = modulesBinding.readPackageJSON(
+    jsonPath,
+    isESM,
+    base == null ? undefined : `${base}`,
+    specifier == null ? undefined : `${specifier}`,
+  );
+
+  const result = deserializePackageJSON(jsonPath, parsed);
+
+  return {
+    __proto__: null,
+    ...result.data,
+    exists: result.exists,
+    pjsonPath: result.path,
+  };
+}
+
+/**
+ * A cache mapping a directory to the path of the nearest `package.json` at or
+ * above it (`null` when there is none). The native traversal for a module
+ * starts at the module's directory, so every module in a directory shares one
+ * entry and one native call. Used in concert with
+ * `deserializedPackageJSONCache`.
+ */
+const directoryToParentPackageJSONPathCache = new SafeMap();
+
+/**
+ * When the permission model is enabled the native traversal also depends on
+ * the read permissions in effect at the time of the call, so results are only
+ * remembered per exact module path, as before.
+ */
+const moduleToParentPackageJSONCache = new SafeMap();
+
+/**
+ * A cache mapping the path of a `package.json` file to its
+ * {@link DeserializedPackageConfig deserialized representation},
+ * as produced by {@link deserializedPackageJSONCache}. The purpose of this
+ * cache is to ensure that we always return the same
+ * {@link DeserializedPackageConfig} instance for a given `package.json`,
+ * which is necessary to ensure that we don't re-parse `imports` and
+ * `exports` redundantly.
+ */
+const deserializedPackageJSONCache = new SafeMap();
+
+/**
+ * The directory the native nearest-parent traversal starts from for `checkPath`
+ * (see BindingData::NormalizePath/TraverseParent): the path itself when it has
+ * a trailing separator, its dirname otherwise.
+ * @param {string} checkPath
+ * @returns {string}
+ */
+function getTraversalStartDirectory(checkPath) {
+  const last = checkPath[checkPath.length - 1];
+  if (last === '/' || (isWindows && last === '\\')) {
+    return StringPrototypeSlice(checkPath, 0, -1);
+  }
+  return path.dirname(checkPath);
+}
+
+/**
+ * Get the nearest parent package.json file from a given path.
+ * Return the package.json data and the path to the package.json file, or undefined.
+ * @param {string} checkPath The path to start searching from.
+ * @returns {undefined | DeserializedPackageConfig}
+ */
+function getNearestParentPackageJSON(checkPath) {
+  const permissionEnabled = permission.isEnabled();
+  const cache = permissionEnabled ? moduleToParentPackageJSONCache : directoryToParentPackageJSONPathCache;
+  const key = permissionEnabled ? checkPath : getTraversalStartDirectory(checkPath);
+  let parentPackageJSONPath = cache.get(key);
+  if (parentPackageJSONPath === undefined) {
+    const result = modulesBinding.getNearestParentPackageJSON(checkPath);
+    if (result === undefined) {
+      parentPackageJSONPath = null;
+    } else {
+      const packageConfig = deserializePackageJSON(checkPath, result);
+      parentPackageJSONPath = packageConfig.path;
+      if (!deserializedPackageJSONCache.has(parentPackageJSONPath)) {
+        deserializedPackageJSONCache.set(parentPackageJSONPath, packageConfig);
+      }
+    }
+    cache.set(key, parentPackageJSONPath);
+  }
+
+  if (parentPackageJSONPath === null) {
+    // No package.json above this path: same shape as before, carrying the queried path.
+    return deserializePackageJSON(checkPath, undefined);
+  }
+  return deserializedPackageJSONCache.get(parentPackageJSONPath);
+}
+
+/**
+ * Returns the package configuration for the given resolved URL.
+ * @param {URL | string} resolved - The resolved URL.
+ * @returns {import('typings/internalBinding/modules').PackageConfig} - The package configuration.
+ */
+function getPackageScopeConfig(resolved) {
+  const result = modulesBinding.getPackageScopeConfig(`${resolved}`);
+
+  if (ArrayIsArray(result)) {
+    const { data, exists, path } = deserializePackageJSON(`${resolved}`, result);
+
+    return {
+      __proto__: null,
+      ...data,
+      exists,
+      pjsonPath: path,
+    };
+  }
+
+  // This means that the response is a string
+  // and it is the path to the package.json file
+  return {
+    __proto__: null,
+    pjsonPath: result,
+    exists: false,
+    type: 'none',
+  };
+}
+
+/**
+ * Returns the package type for a given URL.
+ * @param {URL} url - The URL to get the package type for.
+ * @returns {string}
+ */
+function getPackageType(url) {
+  const type = modulesBinding.getPackageType(`${url}`);
+  return type ?? 'none';
+}
+
+const invalidPackageNameRegEx = /^\.|%|\\/;
+/**
+ * Parse a package name from a specifier.
+ * @param {string} specifier - The import specifier.
+ * @param {string | URL | undefined} base - The parent URL.
+ * @returns {object}
+ */
+function parsePackageName(specifier, base) {
+  let separatorIndex = StringPrototypeIndexOf(specifier, '/');
+  let validPackageName = true;
+  let isScoped = false;
+  if (specifier[0] === '@') {
+    isScoped = true;
+    if (separatorIndex === -1 || specifier.length === 0) {
+      validPackageName = false;
+    } else {
+      separatorIndex = StringPrototypeIndexOf(
+        specifier, '/', separatorIndex + 1);
+    }
+  }
+
+  const packageName = separatorIndex === -1 ?
+    specifier : StringPrototypeSlice(specifier, 0, separatorIndex);
+
+  // Package name cannot have leading . and cannot have percent-encoding or
+  // \\ separators.
+  if (RegExpPrototypeExec(invalidPackageNameRegEx, packageName) !== null) {
+    validPackageName = false;
+  }
+
+  if (!validPackageName) {
+    throw new ERR_INVALID_MODULE_SPECIFIER(
+      specifier, 'is not a valid package name', fileURLToPath(base));
+  }
+
+  const packageSubpath = '.' + (separatorIndex === -1 ? '' :
+    StringPrototypeSlice(specifier, separatorIndex));
+
+  return { packageName, packageSubpath, isScoped };
+}
+
+function getPackageJSONURL(specifier, base) {
+  const { packageName, packageSubpath, isScoped } = parsePackageName(specifier, base);
+
+  // ResolveSelf
+  const packageConfig = getPackageScopeConfig(base);
+  if (packageConfig.exists) {
+    if (packageConfig.exports != null && packageConfig.name === packageName) {
+      const packageJSONPath = packageConfig.pjsonPath;
+      return { packageJSONUrl: pathToFileURL(packageJSONPath), packageJSONPath, packageSubpath };
+    }
+  }
+
+  let packageJSONUrl = new URL(`./node_modules/${packageName}/package.json`, base);
+  let packageJSONPath = fileURLToPath(packageJSONUrl);
+  let lastPath;
+  do {
+    const stat = internalFsBinding.internalModuleStat(
+      StringPrototypeSlice(packageJSONPath, 0, packageJSONPath.length - 13),
+    );
+    // Check for !stat.isDirectory()
+    if (stat !== 1) {
+      lastPath = packageJSONPath;
+      packageJSONUrl = new URL(
+        `${isScoped ? '../' : ''}../../../node_modules/${packageName}/package.json`,
+        packageJSONUrl,
+      );
+      packageJSONPath = fileURLToPath(packageJSONUrl);
+      continue;
+    }
+
+    // Package match.
+    return { packageJSONUrl, packageJSONPath, packageSubpath };
+  } while (packageJSONPath.length !== lastPath.length);
+
+  throw new ERR_MODULE_NOT_FOUND(packageName, fileURLToPath(base), null);
+}
+
+/** @type {import('./esm/resolve.js').defaultResolve} */
+let defaultResolve;
+/**
+ * @param {string | URL} specifier The location for which to get the "root" package.json
+ * @param {string | URL} [base] The location of the current module (ex file://tmp/foo.js).
+ * @returns {string}
+ */
+function findPackageJSON(specifier, base = 'data:') {
+  if (arguments.length === 0) {
+    throw new ERR_MISSING_ARGS('specifier');
+  }
+  try {
+    specifier = `${specifier}`;
+  } catch {
+    validateString(specifier, 'specifier');
+  }
+
+  let parentURL = base;
+  if (!isURL(base)) {
+    validateString(base, 'base');
+    parentURL = path.isAbsolute(base) ? pathToFileURL(base) : new URL(base);
+  }
+
+  if (specifier && specifier[0] !== '.' && specifier[0] !== '/' && !URLCanParse(specifier)) {
+    // If `specifier` is a bare specifier.
+    const { packageJSONPath } = getPackageJSONURL(specifier, parentURL);
+    return packageJSONPath;
+  }
+
+  let resolvedTarget;
+  defaultResolve ??= require('internal/modules/esm/resolve').defaultResolve;
+
+  try {
+    // TODO(@JakobJingleheimer): Detect whether findPackageJSON is being used within a loader
+    // (possibly piggyback on `allowImportMetaResolve`)
+    // - When inside, use the default resolve
+    //   - (I think it's impossible to use the chain because of re-entry & a deadlock from atomics).
+    // - When outside, use cascadedLoader.resolveSync (not implemented yet, but the pieces exist).
+    resolvedTarget = defaultResolve(specifier, { parentURL: `${parentURL}` }).url;
+  } catch (err) {
+    if (err.code === 'ERR_UNSUPPORTED_DIR_IMPORT') {
+      resolvedTarget = err.url;
+    } else {
+      throw err;
+    }
+  }
+
+  const pkg = getNearestParentPackageJSON(fileURLToPath(resolvedTarget));
+
+  return pkg?.path;
+}
+
+module.exports = {
+  read,
+  getNearestParentPackageJSON,
+  getPackageScopeConfig,
+  getPackageType,
+  getPackageJSONURL,
+  findPackageJSON,
+};
+            'use strict';
+
+const {
+  JSONParse,
+  ObjectEntries,
+  SafeMap,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
+} = primordials;
+
+const assert = require('internal/assert');
+const { emitExperimentalWarning, getLazy, setOwnProperty } = require('internal/util');
+const { dirname, resolve: pathResolve } = require('path');
+const { fileURLToPath, pathToFileURL, URL } = require('internal/url');
+
+const getPackageMapPath = getLazy(() =>
+  require('internal/options').getOptionValue('--experimental-package-map'),
+);
+const fs = require('fs');
+
+const {
+  ERR_PACKAGE_MAP_EXTERNAL_FILE,
+  ERR_PACKAGE_MAP_INVALID,
+  ERR_PACKAGE_MAP_KEY_NOT_FOUND,
+} = require('internal/errors').codes;
+
+// Singleton - initialized once on first call
+let packageMap;
+let packageMapPath;
+
+/**
+ * @typedef {object} PackageMapEntry
+ * @property {string} path - Absolute decoded path to package on disk
+ * @property {Map<string, string>} dependencies - Map from bare specifier to package key
+ */
+
+class PackageMap {
+  /** @type {string} */
+  #configPath;
+  /** @type {URL} */
+  #baseURL;
+  /** @type {Map<string, PackageMapEntry>} */
+  #packages;
+  /** @type {Map<string, string>} */
+  #pathToKey;
+  /** @type {Map<string, string|null>} */
+  #pathToKeyCache;
+
+  /**
+   * @param {string} configPath
+   * @param {object} data
+   */
+  constructor(configPath, data) {
+    this.#configPath = configPath;
+    this.#baseURL = new URL('./', pathToFileURL(configPath));
+    this.#packages = new SafeMap();
+    this.#pathToKey = new SafeMap();
+    this.#pathToKeyCache = new SafeMap();
+
+    this.#parse(data);
+  }
+
+  /**
+   * @param {object} data
+   */
+  #parse(data) {
+    if (!data.packages || typeof data.packages !== 'object') {
+      throw new ERR_PACKAGE_MAP_INVALID(this.#configPath, 'missing "packages" object');
+    }
+
+    const entries = ObjectEntries(data.packages);
+    for (let i = 0; i < entries.length; i++) {
+      const { 0: key, 1: entry } = entries[i];
+
+      const { url } = entry;
+      switch (typeof url) {
+        case 'string':
+          if (url === '') {
+            throw new ERR_PACKAGE_MAP_INVALID(this.#configPath, `package "${key}" has an empty "url" field`);
+          }
+          break;
+        case 'undefined':
+          throw new ERR_PACKAGE_MAP_INVALID(this.#configPath, `package "${key}" is missing "url" field`);
+        default:
+          throw new ERR_PACKAGE_MAP_INVALID(this.#configPath, `package "${key}" has invalid "url" field: expected string, got ${typeof url}`);
+      }
+      let packageURL;
+      try {
+        packageURL = new URL(entry.url, this.#baseURL);
+      } catch (err) {
+        const error = new ERR_PACKAGE_MAP_INVALID(
+          this.#configPath,
+          `package "${key}" has invalid url "${entry.url}"`,
+        );
+        setOwnProperty(error, 'cause', err);
+        throw error;
+      }
+
+      if (packageURL.protocol !== 'file:') {
+        throw new ERR_PACKAGE_MAP_INVALID(
+          this.#configPath,
+          `package "${key}" has unsupported URL scheme in url "${entry.url}"; only file: URLs and relative URLs are currently supported`,
+        );
+      }
+
+      let absolutePath;
+      try {
+        absolutePath = fileURLToPath(packageURL);
+      } catch (err) {
+        const error = new ERR_PACKAGE_MAP_INVALID(
+          this.#configPath,
+          `package "${key}" has invalid file url "${entry.url}"`,
+        );
+        setOwnProperty(error, 'cause', err);
+        throw error;
+      }
+
+      this.#packages.set(key, {
+        path: absolutePath,
+        dependencies: new SafeMap(ObjectEntries(entry.dependencies ?? {})),
+      });
+
+      // TODO(arcanis): Duplicates should be tolerated, but it requires changing module IDs
+      // to include the package ID whenever a package map is used.
+      const existingKey = this.#pathToKey.get(absolutePath);
+      if (existingKey != null) {
+        throw new ERR_PACKAGE_MAP_INVALID(
+          this.#configPath,
+          `packages "${existingKey}" and "${key}" have the same url "${entry.url}"; this will be supported in the future`,
+        );
+      }
+
+      this.#pathToKey.set(absolutePath, key);
+    }
+  }
+
+  /**
+   * Find which package key contains the given file path.
+   * @param {string} filePath
+   * @returns {string|null}
+   */
+  #getKeyForPath(filePath) {
+    filePath = pathResolve(filePath);
+
+    const cached = this.#pathToKeyCache.get(filePath);
+    if (cached !== undefined) { return cached; }
+
+    // Walk up to find containing package
+    let checkPath = filePath;
+    while (true) {
+      const key = this.#pathToKey.get(checkPath);
+      if (key !== undefined) {
+        this.#pathToKeyCache.set(filePath, key);
+        return key;
+      }
+      const parent = dirname(checkPath);
+      if (parent === checkPath) { break; }
+      checkPath = parent;
+    }
+
+    this.#pathToKeyCache.set(filePath, null);
+    return null;
+  }
+
+  /**
+   * Main resolution method.
+   * Returns the package path and subpath for the specifier, or undefined if
+   * the specifier is not in the parent package's dependencies.
+   * Throws ERR_PACKAGE_MAP_EXTERNAL_FILE if parentPath is not within any
+   * mapped package.
+   * @param {string} specifier
+   * @param {string} parentPath - File path of the importing module
+   * @returns {{packagePath: string, subpath: string}|undefined}
+   */
+  resolve(specifier, parentPath) {
+    const parentKey = this.#getKeyForPath(parentPath);
+
+    if (parentKey === null) {
+      throw new ERR_PACKAGE_MAP_EXTERNAL_FILE(specifier, parentPath, this.#configPath);
+    }
+
+    const { packageName, subpath } = parsePackageName(specifier);
+    const parentEntry = this.#packages.get(parentKey);
+
+    const targetKey = parentEntry.dependencies.get(packageName);
+    if (targetKey === undefined) {
+      // Package not in parent's dependencies - let the caller throw the appropriate error
+      return undefined;
+    }
+
+    const targetEntry = this.#packages.get(targetKey);
+    if (!targetEntry) {
+      throw new ERR_PACKAGE_MAP_KEY_NOT_FOUND(targetKey, this.#configPath);
+    }
+
+    return { packagePath: targetEntry.path, subpath };
+  }
+}
+
+/**
+ * Parse a package specifier into name and subpath.
+ * @param {string} specifier
+ * @returns {{packageName: string, subpath: string}}
+ */
+function parsePackageName(specifier) {
+  const isScoped = specifier[0] === '@';
+  let slashIndex = StringPrototypeIndexOf(specifier, '/');
+
+  if (isScoped) {
+    if (slashIndex === -1) {
+      // Invalid: @scope without package name, treat whole thing as name
+      return { packageName: specifier, subpath: '.' };
+    }
+    slashIndex = StringPrototypeIndexOf(specifier, '/', slashIndex + 1);
+  }
+
+  if (slashIndex === -1) {
+    return { packageName: specifier, subpath: '.' };
+  }
+
+  return {
+    packageName: StringPrototypeSlice(specifier, 0, slashIndex),
+    subpath: '.' + StringPrototypeSlice(specifier, slashIndex),
+  };
+}
+
+/**
+ * Load and parse the package map from a config path.
+ * @param {string} configPath
+ * @returns {PackageMap}
+ */
+function loadPackageMap(configPath) {
+  let content;
+  try {
+    content = fs.readFileSync(configPath);
+  } catch (err) {
+    const error = new ERR_PACKAGE_MAP_INVALID(configPath, 'failed to read');
+    setOwnProperty(error, 'cause', err);
+    throw error;
+  }
+
+  // Resolve symlinks so that stored paths match the realpath'd module paths
+  // that Node.js uses during resolution.
+  configPath = fs.realpathSync(configPath);
+
+  let data;
+  try {
+    data = JSONParse(content);
+  } catch (err) {
+    const error = new ERR_PACKAGE_MAP_INVALID(configPath, `invalid JSON`);
+    setOwnProperty(error, 'cause', err);
+    throw error;
+  }
+
+  return new PackageMap(configPath, data);
+}
+
+/**
+ * Get the singleton package map, initializing on first call.
+ * @returns {PackageMap|null}
+ */
+function getPackageMap() {
+  if (packageMap !== undefined) { return packageMap; }
+
+  packageMapPath = getPackageMapPath();
+  if (!packageMapPath) {
+    packageMap = null;
+    return null;
+  }
+
+  emitExperimentalWarning('Package maps');
+
+  try {
+    packageMap = loadPackageMap(pathResolve(packageMapPath));
+  } catch (err) {
+    // Fallback to an empty package map to avoid repeatedly trying
+    // to load the broken package map file. Subsequent resolutions
+    // will still fail to resolve due to the package map being empty.
+    packageMap = new PackageMap(packageMapPath, { packages: {} });
+    throw err;
+  }
+
+  return packageMap;
+}
+
+/**
+ * Check if the package map is enabled.
+ * @returns {boolean}
+ */
+function hasPackageMap() {
+  return !!getPackageMapPath();
+}
+
+/**
+ * Resolve a package specifier using the package map.
+ * Returns the package path and subpath, or undefined if resolution should
+ * fall back to standard resolution.
+ * @param {string} specifier - The bare specifier (e.g., "lodash", "react/jsx-runtime")
+ * @param {string} parentPath - File path of the importing module
+ * @returns {{packagePath: string, subpath: string}|undefined}
+ */
+function packageMapResolve(specifier, parentPath) {
+  const map = getPackageMap();
+  assert(map !== null, 'Package map is not enabled');
+  return map.resolve(specifier, parentPath);
+}
+
+module.exports = {
+  hasPackageMap,
+  packageMapResolve,
+};
+     'use strict';
+
+const {
+  StringPrototypeEndsWith,
+  globalThis,
+} = primordials;
+
+const { getNearestParentPackageJSONType } = internalBinding('modules');
+const { getOptionValue } = require('internal/options');
+const path = require('path');
+const { pathToFileURL, URL } = require('internal/url');
+const { kEmptyObject, getCWDURL } = require('internal/util');
+const {
+  hasUncaughtExceptionCaptureCallback,
+} = require('internal/process/execution');
+const {
+  triggerUncaughtException,
+} = internalBinding('errors');
+const {
+  privateSymbols: {
+    entry_point_promise_private_symbol,
+  },
+} = internalBinding('util');
+/**
+ * Get the absolute path to the main entry point.
+ * @param {string} main - Entry point path
+ * @returns {string|undefined}
+ */
+function resolveMainPath(main) {
+  /** @type {string} */
+  let mainPath;
+  // Extension searching for the main entry point is supported for backward compatibility.
+  // Module._findPath is monkey-patchable here.
+  const { Module } = require('internal/modules/cjs/loader');
+  mainPath = Module._findPath(path.resolve(main), null, true);
+  if (!mainPath) { return; }
+
+  const preserveSymlinksMain = getOptionValue('--preserve-symlinks-main');
+  if (!preserveSymlinksMain) {
+    const { toRealPath } = require('internal/modules/helpers');
+    mainPath = toRealPath(mainPath);
+  }
+
+  return mainPath;
+}
+
+/**
+ * Determine whether the main entry point should be loaded through the ESM Loader.
+ * @param {string} mainPath - Absolute path to the main entry point
+ * @returns {boolean}
+ */
+function shouldUseESMLoader(mainPath) {
+  /**
+   * @type {string[]} userLoaders A list of custom loaders registered by the user
+   * (or an empty list when none have been registered).
+   */
+  const userLoaders = getOptionValue('--experimental-loader');
+  /**
+   * @type {string[]} userImports A list of preloaded modules registered by the user
+   * (or an empty list when none have been registered).
+   */
+  const userImports = getOptionValue('--import');
+  if (userLoaders.length > 0 || userImports.length > 0) { return true; }
+
+  // Determine the module format of the entry point.
+  if (mainPath && StringPrototypeEndsWith(mainPath, '.mjs')) { return true; }
+  if (mainPath && StringPrototypeEndsWith(mainPath, '.wasm')) { return true; }
+  if (!mainPath || StringPrototypeEndsWith(mainPath, '.cjs')) { return false; }
+
+  if (getOptionValue('--strip-types')) {
+    if (!mainPath || StringPrototypeEndsWith(mainPath, '.cts')) { return false; }
+    // This will likely change in the future to start with commonjs loader by default
+    if (mainPath && StringPrototypeEndsWith(mainPath, '.mts')) { return true; }
+  }
+
+  const type = getNearestParentPackageJSONType(mainPath);
+
+  // No package.json or no `type` field.
+  if (type === undefined || type === 'none') {
+    return false;
+  }
+
+  return type === 'module';
+}
+
+/**
+ * @param {function(ModuleLoader):ModuleWrap|undefined} callback
+ */
+async function asyncRunEntryPointWithESMLoader(callback) {
+  const cascadedLoader = require('internal/modules/esm/loader').getOrInitializeCascadedLoader();
+  try {
+    const userImports = getOptionValue('--import');
+    if (userImports.length > 0) {
+      const parentURL = getCWDURL().href;
+      for (let i = 0; i < userImports.length; i++) {
+        await cascadedLoader.import(userImports[i], parentURL, kEmptyObject);
+      }
+    } else {
+      cascadedLoader.waitForAsyncLoaderHookInitialization();
+    }
+    await callback(cascadedLoader);
+  } catch (err) {
+    if (hasUncaughtExceptionCaptureCallback()) {
+      process._fatalException(err);
+      return;
+    }
+    triggerUncaughtException(
+      err,
+      true, /* fromPromise */
+    );
+  }
+}
+
+/**
+ * This initializes the ESM loader and runs --import (if any) before executing the
+ * callback to run the entry point.
+ * If the callback intends to evaluate a ESM module as entry point, it should return
+ * the corresponding ModuleWrap so that stalled TLA can be checked a process exit.
+ * @param {function(ModuleLoader):ModuleWrap|undefined} callback
+ * @returns {Promise}
+ */
+function runEntryPointWithESMLoader(callback) {
+  const promise = asyncRunEntryPointWithESMLoader(callback);
+  // Register the promise - if by the time the event loop finishes running, this is
+  // still unsettled, we'll search the graph from the entry point module and print
+  // the location of any unsettled top-level await found.
+  globalThis[entry_point_promise_private_symbol] = promise;
+  return promise;
+}
+
+/**
+ * Parse the CLI main entry point string and run it.
+ * For backwards compatibility, we have to run a bunch of monkey-patchable code that belongs to the CJS loader (exposed
+ * by `require('module')`) even when the entry point is ESM.
+ * Because of backwards compatibility, this function is exposed publicly via `import { runMain } from 'node:module'`.
+ * Because of module detection, this function will attempt to run ambiguous (no explicit extension, no
+ * `package.json` type field) entry points as CommonJS first; under certain conditions, it will retry running as ESM.
+ * @param {string} main - First positional CLI argument, such as `'entry.js'` from `node entry.js`
+ */
+function executeUserEntryPoint(main = process.argv[1]) {
+  let useESMLoader;
+  let resolvedMain;
+  if (getOptionValue('--entry-url')) {
+    useESMLoader = true;
+  } else {
+    resolvedMain = resolveMainPath(main);
+    useESMLoader = shouldUseESMLoader(resolvedMain);
+  }
+  // Unless we know we should use the ESM loader to handle the entry point per the checks in `shouldUseESMLoader`, first
+  // try to run the entry point via the CommonJS loader; and if that fails under certain conditions, retry as ESM.
+  if (!useESMLoader) {
+    const cjsLoader = require('internal/modules/cjs/loader');
+    const { wrapModuleLoad } = cjsLoader;
+    wrapModuleLoad(main, null, true);
+  } else {
+    const mainPath = resolvedMain || main;
+    const mainURL = getOptionValue('--entry-url') ? new URL(mainPath, getCWDURL()) : pathToFileURL(mainPath);
+
+    runEntryPointWithESMLoader((cascadedLoader) => {
+      // Note that if the graph contains unsettled TLA, this may never resolve
+      // even after the event loop stops running.
+      return cascadedLoader.import(mainURL, undefined, { __proto__: null }, undefined, true);
+    });
+  }
+}
+
+module.exports = {
+  executeUserEntryPoint,
+  runEntryPointWithESMLoader,
+};
+  'use strict';
+
+const {
+  ObjectPrototypeHasOwnProperty,
+} = primordials;
+const {
+  validateBoolean,
+  validateOneOf,
+  validateObject,
+  validateString,
+} = require('internal/validators');
+const { assertTypeScript,
+        emitExperimentalWarning,
+        getLazy,
+        isUnderNodeModules,
+        kEmptyObject } = require('internal/util');
+const {
+  ERR_INVALID_TYPESCRIPT_SYNTAX,
+  ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING,
+  ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX,
+} = require('internal/errors').codes;
+const { getOptionValue } = require('internal/options');
+const assert = require('internal/assert');
+const { Buffer } = require('buffer');
+const {
+  getCompileCacheEntry,
+  saveCompileCacheEntry,
+  cachedCodeTypes: { kStrippedTypeScript, kTransformedTypeScript, kTransformedTypeScriptWithSourceMaps },
+} = internalBinding('modules');
+
+/**
+ * The TypeScript parsing mode, either 'strip-only' or 'transform'.
+ * @type {function(): TypeScriptMode}
+ */
+const getTypeScriptParsingMode = getLazy(() =>
+  (getOptionValue('--experimental-transform-types') ?
+    (emitExperimentalWarning('Transform Types'), 'transform') : 'strip-only'),
+);
+
+/**
+ * Load the TypeScript parser.
+ * and returns an object with a `code` property.
+ * @returns {Function} The TypeScript parser function.
+ */
+const loadTypeScriptParser = getLazy(() => {
+  assertTypeScript();
+  const amaro = require('internal/deps/amaro/dist/index');
+  return amaro.transformSync;
+});
+
+/**
+ *
+ * @param {string} source the source code
+ * @param {object} options the options to pass to the parser
+ * @returns {TransformOutput} an object with a `code` property.
+ */
+function parseTypeScript(source, options) {
+  const parse = loadTypeScriptParser();
+  try {
+    return parse(source, options);
+  } catch (error) {
+    /**
+     * Amaro v0.3.0 (from SWC v1.10.7) throws an object with `message` and `code` properties.
+     * It allows us to distinguish between invalid syntax and unsupported syntax.
+     */
+    switch (error?.code) {
+      case 'UnsupportedSyntax': {
+        const unsupportedSyntaxError = new ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX(error.message);
+        throw decorateErrorWithSnippet(unsupportedSyntaxError, error); /* node-do-not-add-exception-line */
+      }
+      case 'InvalidSyntax': {
+        const invalidSyntaxError = new ERR_INVALID_TYPESCRIPT_SYNTAX(error.message);
+        throw decorateErrorWithSnippet(invalidSyntaxError, error); /* node-do-not-add-exception-line */
+      }
+      default:
+        // SWC may throw strings when something goes wrong.
+        if (typeof error === 'string') { assert.fail(error); }
+        assert(error != null && ObjectPrototypeHasOwnProperty(error, 'message'));
+        assert.fail(error.message);
+    }
+  }
+}
+
+/**
+ *
+ * @param {Error} error the error to decorate: ERR_INVALID_TYPESCRIPT_SYNTAX, ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX
+ * @param {object} amaroError the error object from amaro
+ * @returns {Error} the decorated error
+ */
+function decorateErrorWithSnippet(error, amaroError) {
+  const errorHints = `${amaroError.filename}:${amaroError.startLine}\n${amaroError.snippet}`;
+  error.stack = `${errorHints}\n${error.stack}`;
+  return error;
+}
+
+/**
+ * Performs type-stripping to TypeScript source code.
+ * @param {string} code TypeScript code to parse.
+ * @param {TransformOptions} options The configuration for type stripping.
+ * @returns {string} The stripped TypeScript code.
+ */
+function stripTypeScriptTypes(code, options = kEmptyObject) {
+  emitExperimentalWarning('stripTypeScriptTypes');
+  validateString(code, 'code');
+  validateObject(options, 'options');
+
+  const {
+    sourceMap = false,
+    sourceUrl = '',
+  } = options;
+  let { mode = 'strip' } = options;
+  validateOneOf(mode, 'options.mode', ['strip', 'transform']);
+  validateBoolean(sourceMap, 'options.sourceMap');
+  validateString(sourceUrl, 'options.sourceUrl');
+  if (mode === 'strip') {
+    validateOneOf(sourceMap, 'options.sourceMap', [false, undefined]);
+    // Rename mode from 'strip' to 'strip-only'.
+    // The reason is to match `process.features.typescript` which returns `strip`,
+    // but the parser expects `strip-only`.
+    mode = 'strip-only';
+  }
+
+  return processTypeScriptCode(code, {
+    mode,
+    sourceMap,
+    filename: sourceUrl,
+  });
+}
+
+/**
+ * @typedef {'strip-only' | 'transform'} TypeScriptMode
+ * @typedef {object} TypeScriptOptions
+ * @property {TypeScriptMode} mode Mode.
+ * @property {boolean} sourceMap Whether to generate source maps.
+ * @property {string|undefined} filename Filename.
+ */
+
+/**
+ * Processes TypeScript code by stripping types or transforming.
+ * Handles source maps if needed.
+ * @param {string} code TypeScript code to process.
+ * @param {TypeScriptOptions} options The configuration object.
+ * @returns {string} The processed code.
+ */
+function processTypeScriptCode(code, options) {
+  const { code: transformedCode, map } = parseTypeScript(code, options);
+
+  if (map) {
+    return addSourceMap(transformedCode, map);
+  }
+
+  if (options.filename) {
+    return `${transformedCode}\n\n//# sourceURL=${options.filename}`;
+  }
+
+  return transformedCode;
+}
+
+/**
+ * Get the type enum used for compile cache.
+ * @param {TypeScriptMode} mode Mode of transpilation.
+ * @param {boolean} sourceMap Whether source maps are enabled.
+ * @returns {number}
+ */
+function getCachedCodeType(mode, sourceMap) {
+  if (mode === 'transform') {
+    if (sourceMap) { return kTransformedTypeScriptWithSourceMaps; }
+    return kTransformedTypeScript;
+  }
+  return kStrippedTypeScript;
+}
+
+function stripTypeScriptTypesForCoverage(code) {
+  validateString(code, 'code');
+  return processTypeScriptCode(code, { mode: 'strip-only' });
+}
+
+/**
+ * Performs type-stripping to TypeScript source code internally.
+ * It is used by internal loaders.
+ * @param {string} source TypeScript code to parse.
+ * @param {string} filename The filename of the source code.
+ * @param {string} [sourceURL] The source URL of the source code. If not specified, use filename.
+ * @returns {TransformOutput} The stripped TypeScript code.
+ */
+function stripTypeScriptModuleTypes(source, filename, sourceURL) {
+  assert(typeof source === 'string');
+  if (isUnderNodeModules(filename)) {
+    throw new ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING(filename);
+  }
+  const sourceMap = getOptionValue('--enable-source-maps');
+
+  const mode = getTypeScriptParsingMode();
+
+  // Instead of caching the compile cache status, just go into C++ to fetch it,
+  // as checking process.env equally involves calling into C++ anyway, and
+  // the compile cache can be enabled dynamically.
+  const type = getCachedCodeType(mode, sourceMap);
+  // Get a compile cache entry into the native compile cache store,
+  // keyed by the filename. If the cache can already be loaded on disk,
+  // cached.transpiled contains the cached string. Otherwise we should do
+  // the transpilation and save it in the native store later using
+  // saveCompileCacheEntry().
+  const cached = (filename ? getCompileCacheEntry(source, filename, type) : undefined);
+  if (cached?.transpiled) {  // TODO(joyeecheung): return Buffer here.
+    return cached.transpiled;
+  }
+
+  const options = {
+    mode,
+    sourceMap,
+    filename: sourceURL ?? filename,
+  };
+
+  const transpiled = processTypeScriptCode(source, options);
+  if (cached) {
+    // cached.external contains a pointer to the native cache entry.
+    // The cached object would be unreachable once it's out of scope,
+    // but the pointer inside cached.external would stay around for reuse until
+    // environment shutdown or when the cache is manually flushed
+    // to disk. Unwrap it in JS before passing into C++ since it's faster.
+    saveCompileCacheEntry(cached.external, transpiled);
+  }
+  return transpiled;
+}
+
+/**
+ *
+ * @param {string} code The compiled code.
+ * @param {string} sourceMap The source map.
+ * @returns {string} The code with the source map attached.
+ */
+function addSourceMap(code, sourceMap) {
+  // The base64 encoding should be https://datatracker.ietf.org/doc/html/rfc4648#section-4,
+  // not base64url https://datatracker.ietf.org/doc/html/rfc4648#section-5. See data url
+  // spec https://tools.ietf.org/html/rfc2397#section-2.
+  const base64SourceMap = Buffer.from(sourceMap).toString('base64');
+  return `${code}\n\n//# sourceMappingURL=data:application/json;base64,${base64SourceMap}`;
+}
+
+module.exports = {
+  stripTypeScriptModuleTypes,
+  stripTypeScriptTypes,
+  stripTypeScriptTypesForCoverage,
+};
+        'use strict';
+
+const {
+  ObjectDefineProperties,
+  ObjectFreeze,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
+  StringPrototypeToUpperCase,
+  Symbol,
+} = primordials;
+
+const {
+  ERR_ILLEGAL_CONSTRUCTOR,
+} = require('internal/errors').codes;
+
+const {
+  kEnumerableProperty,
+} = require('internal/util');
+
+const {
+  getAvailableParallelism,
+} = internalBinding('os');
+
+const kInitialize = Symbol('kInitialize');
+
+const {
+  platform,
+  arch,
+  version: nodeVersion,
+} = require('internal/process/per_thread');
+
+const {
+  getDefaultLocale,
+} = internalBinding('config');
+
+/**
+ * @param {string} arch
+ * @param {string} platform
+ * @returns {string}
+ */
+function getNavigatorPlatform(arch, platform) {
+  if (platform === 'darwin') {
+    // On macOS, modern browsers return 'MacIntel' even if running on Apple Silicon.
+    return 'MacIntel';
+  } else if (platform === 'win32') {
+    // On Windows, modern browsers return 'Win32' even if running on a 64-bit version of Windows.
+    // https://developer.mozilla.org/en-US/docs/Web/API/Navigator/platform#usage_notes
+    return 'Win32';
+  } else if (platform === 'linux') {
+    if (arch === 'ia32') {
+      return 'Linux i686';
+    } else if (arch === 'x64') {
+      return 'Linux x86_64';
+    }
+    return `Linux ${arch}`;
+  } else if (platform === 'freebsd') {
+    if (arch === 'ia32') {
+      return 'FreeBSD i386';
+    } else if (arch === 'x64') {
+      return 'FreeBSD amd64';
+    }
+    return `FreeBSD ${arch}`;
+  } else if (platform === 'openbsd') {
+    if (arch === 'ia32') {
+      return 'OpenBSD i386';
+    } else if (arch === 'x64') {
+      return 'OpenBSD amd64';
+    }
+    return `OpenBSD ${arch}`;
+  } else if (platform === 'sunos') {
+    if (arch === 'ia32') {
+      return 'SunOS i86pc';
+    }
+    return `SunOS ${arch}`;
+  } else if (platform === 'aix') {
+    return 'AIX';
+  }
+  return `${StringPrototypeToUpperCase(platform[0])}${StringPrototypeSlice(platform, 1)} ${arch}`;
+}
+
+class Navigator {
+  // Private properties are used to avoid brand validations: reading a private
+  // field from a non-Navigator receiver throws a TypeError on its own.
+  #availableParallelism;
+  #locks;
+  #userAgent;
+  #platform;
+  #languages;
+
+  constructor() {
+    if (arguments[0] === kInitialize) {
+      return;
+    }
+    throw new ERR_ILLEGAL_CONSTRUCTOR();
+  }
+
+  /**
+   * @returns {number}
+   */
+  get hardwareConcurrency() {
+    this.#availableParallelism ??= getAvailableParallelism();
+    return this.#availableParallelism;
+  }
+
+  /**
+   * @returns {LockManager}
+   */
+  get locks() {
+    this.#locks ??= require('internal/locks').locks;
+    return this.#locks;
+  }
+
+  /**
+   * @returns {string}
+   */
+  get language() {
+    // `language` does not read a private field, so brand-check explicitly
+    // to keep parity with the other getters when called on a non-Navigator
+    // receiver (e.g. `Navigator.prototype.language`).
+    this.#languages; // eslint-disable-line no-unused-expressions
+    // The default locale might be changed dynamically, so always invoke the
+    // binding.
+    return getDefaultLocale() || 'en-US';
+  }
+
+  /**
+   * @returns {Array<string>}
+   */
+  get languages() {
+    this.#languages ??= ObjectFreeze([this.language]);
+    return this.#languages;
+  }
+
+  /**
+   * @returns {string}
+   */
+  get userAgent() {
+    this.#userAgent ??= `Node.js/${StringPrototypeSlice(nodeVersion, 1, StringPrototypeIndexOf(nodeVersion, '.'))}`;
+    return this.#userAgent;
+  }
+
+  /**
+   * @returns {string}
+   */
+  get platform() {
+    this.#platform ??= getNavigatorPlatform(arch, platform);
+    return this.#platform;
+  }
+}
+
+ObjectDefineProperties(Navigator.prototype, {
+  hardwareConcurrency: kEnumerableProperty,
+  language: kEnumerableProperty,
+  languages: kEnumerableProperty,
+  userAgent: kEnumerableProperty,
+  platform: kEnumerableProperty,
+  locks: kEnumerableProperty,
+});
+
+module.exports = {
+  getNavigatorPlatform,
+  navigator: new Navigator(kInitialize),
+  Navigator,
+};
+             'use strict';
+
+const {
+  RegExp,
+  RegExpPrototypeTest,
+  Symbol,
+} = primordials;
+
+const Buffer = require('buffer').Buffer;
+const { writeBuffer } = internalBinding('fs');
+const {
+  UVException,
+} = require('internal/errors');
+
+// IPv4 Segment
+const v4Seg = '(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])';
+const v4Str = `(?:${v4Seg}\\.){3}${v4Seg}`;
+const IPv4Reg = new RegExp(`^${v4Str}$`);
+
+// IPv6 Segment
+const v6Seg = '(?:[0-9a-fA-F]{1,4})';
+const IPv6Reg = new RegExp('^(?:' +
+  `(?:${v6Seg}:){7}(?:${v6Seg}|:)|` +
+  `(?:${v6Seg}:){6}(?:${v4Str}|:${v6Seg}|:)|` +
+  `(?:${v6Seg}:){5}(?::${v4Str}|(?::${v6Seg}){1,2}|:)|` +
+  `(?:${v6Seg}:){4}(?:(?::${v6Seg}){0,1}:${v4Str}|(?::${v6Seg}){1,3}|:)|` +
+  `(?:${v6Seg}:){3}(?:(?::${v6Seg}){0,2}:${v4Str}|(?::${v6Seg}){1,4}|:)|` +
+  `(?:${v6Seg}:){2}(?:(?::${v6Seg}){0,3}:${v4Str}|(?::${v6Seg}){1,5}|:)|` +
+  `(?:${v6Seg}:){1}(?:(?::${v6Seg}){0,4}:${v4Str}|(?::${v6Seg}){1,6}|:)|` +
+  `(?::(?:(?::${v6Seg}){0,5}:${v4Str}|(?::${v6Seg}){1,7}|:))` +
+')(?:%[0-9a-zA-Z-.:]{1,})?$');
+
+/**
+ * @param {string} s
+ * @returns {boolean}
+ */
+function isIPv4(s) {
+  // TODO(aduh95): Replace RegExpPrototypeTest with RegExpPrototypeExec when it
+  // no longer creates a perf regression in the dns benchmark.
+  // eslint-disable-next-line node-core/avoid-prototype-pollution
+  return RegExpPrototypeTest(IPv4Reg, s);
+}
+
+/**
+ * @param {string} s
+ * @returns {boolean}
+ */
+function isIPv6(s) {
+  // TODO(aduh95): Replace RegExpPrototypeTest with RegExpPrototypeExec when it
+  // no longer creates a perf regression in the dns benchmark.
+  // eslint-disable-next-line node-core/avoid-prototype-pollution
+  return RegExpPrototypeTest(IPv6Reg, s);
+}
+
+/**
+ * @param {string} s
+ * @returns {4|6|0}
+ */
+function isIP(s) {
+  if (isIPv4(s)) return 4;
+  if (isIPv6(s)) return 6;
+  return 0;
+}
+
+function makeSyncWrite(fd) {
+  return function(chunk, enc, cb) {
+    if (enc !== 'buffer')
+      chunk = Buffer.from(chunk, enc);
+
+    this._handle.bytesWritten += chunk.length;
+
+    const ctx = {};
+    writeBuffer(fd, chunk, 0, chunk.length, null, undefined, ctx);
+    if (ctx.errno !== undefined) {
+      const ex = new UVException(ctx);
+      ex.errno = ctx.errno;
+      return cb(ex);
+    }
+    cb();
+  };
+}
+
+/**
+ * https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml
+ * https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml
+ * https://www.iana.org/assignments/special-use-domain-names/special-use-domain-names.xhtml
+ * @param {string} host
+ * @returns {boolean}
+ */
+function isLoopback(host) {
+  const hostLower = host.toLowerCase();
+
+  return (
+    hostLower === 'localhost' ||
+    hostLower.startsWith('127.') ||
+    hostLower === '[::1]' ||
+    hostLower === '::1' ||
+    hostLower === '[0:0:0:0:0:0:0:1]' ||
+    hostLower === '0:0:0:0:0:0:0:1'
+  );
+}
+
+module.exports = {
+  kReinitializeHandle: Symbol('kReinitializeHandle'),
+  kSetNoDelay: Symbol('kSetNoDelay'),
+  kSetKeepAlive: Symbol('kSetKeepAlive'),
+  kSetKeepAliveInitialDelay: Symbol('kSetKeepAliveInitialDelay'),
+  kSetKeepAliveInterval: Symbol('kSetKeepAliveInterval'),
+  kSetKeepAliveCount: Symbol('kSetKeepAliveCount'),
+  isIP,
+  isIPv4,
+  isIPv6,
+  makeSyncWrite,
+  normalizedArgsSymbol: Symbol('normalizedArgs'),
+  isLoopback,
+};
+  'use strict';
+
+const {
+  ArrayPrototypeMap,
+  ArrayPrototypeSort,
+  ObjectEntries,
+  ObjectFromEntries,
+  ObjectKeys,
+  StringPrototypeReplace,
+} = primordials;
+
+const {
+  getCLIOptionsValues,
+  getCLIOptionsInfo,
+  getOptionsAsFlags,
+  getEmbedderOptions: getEmbedderOptionsFromBinding,
+  getEnvOptionsInputType,
+  getNamespaceOptionsInputType,
+} = internalBinding('options');
+
+let warnOnAllowUnauthorized = true;
+
+let optionsDict;
+let cliInfo;
+let embedderOptions;
+let optionsFlags;
+
+// getCLIOptionsValues() would serialize the option values from C++ land.
+// It would error if the values are queried before bootstrap is
+// complete so that we don't accidentally include runtime-dependent
+// states into a runtime-independent snapshot.
+function getCLIOptionsFromBinding() {
+  return optionsDict ??= getCLIOptionsValues();
+}
+
+function getCLIOptionsInfoFromBinding() {
+  return cliInfo ??= getCLIOptionsInfo();
+}
+
+function getOptionsAsFlagsFromBinding() {
+  return optionsFlags ??= getOptionsAsFlags();
+}
+
+function getEmbedderOptions() {
+  return embedderOptions ??= getEmbedderOptionsFromBinding();
+}
+
+function generateConfigJsonSchema() {
+  const envOptionsMap = getEnvOptionsInputType();
+  const namespaceOptionsMap = getNamespaceOptionsInputType();
+
+  function createPropertyForOptionDetail(detail) {
+    const { type, description } = detail;
+    if (type === 'array') {
+      return {
+        __proto__: null,
+        oneOf: [
+          { __proto__: null, type: 'string' },
+          { __proto__: null, type: 'array', minItems: 1, items: { __proto__: null, type: 'string' } },
+        ],
+        description,
+      };
+    }
+
+    return { __proto__: null, type, description };
+  }
+
+  const schema = {
+    __proto__: null,
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    additionalProperties: false,
+    required: [],
+    properties: {
+      $schema: {
+        __proto__: null,
+        type: 'string',
+      },
+      nodeOptions: {
+        __proto__: null,
+        additionalProperties: false,
+        required: [],
+        properties: { __proto__: null },
+        type: 'object',
+      },
+      __proto__: null,
+    },
+    type: 'object',
+  };
+
+  // Get the root properties object for adding namespaces
+  const rootProperties = schema.properties;
+  const nodeOptions = rootProperties.nodeOptions.properties;
+
+  // Add env options to nodeOptions (backward compatibility)
+  for (const { 0: key, 1: type } of ObjectEntries(envOptionsMap)) {
+    const keyWithoutPrefix = StringPrototypeReplace(key, '--', '');
+    nodeOptions[keyWithoutPrefix] = createPropertyForOptionDetail(type);
+  }
+
+  // Add namespace properties at the root level
+  for (const { 0: namespace, 1: optionsMap } of namespaceOptionsMap) {
+    // Create namespace object at the root level
+    rootProperties[namespace] = {
+      __proto__: null,
+      type: 'object',
+      additionalProperties: false,
+      required: [],
+      properties: { __proto__: null },
+    };
+
+    const namespaceProperties = rootProperties[namespace].properties;
+
+    // Add all options for this namespace
+    for (const { 0: optionName, 1: optionType } of ObjectEntries(optionsMap)) {
+      const keyWithoutPrefix = StringPrototypeReplace(optionName, '--', '');
+      namespaceProperties[keyWithoutPrefix] = createPropertyForOptionDetail(optionType);
+    }
+
+    // Sort the namespace properties alphabetically
+    const sortedNamespaceKeys = ArrayPrototypeSort(ObjectKeys(namespaceProperties));
+    const sortedNamespaceProperties = ObjectFromEntries(
+      ArrayPrototypeMap(sortedNamespaceKeys, (key) => [key, namespaceProperties[key]]),
+    );
+    rootProperties[namespace].properties = sortedNamespaceProperties;
+  }
+
+  // Sort the top-level properties by key alphabetically
+  const sortedKeys = ArrayPrototypeSort(ObjectKeys(nodeOptions));
+  const sortedProperties = ObjectFromEntries(
+    ArrayPrototypeMap(sortedKeys, (key) => [key, nodeOptions[key]]),
+  );
+
+  schema.properties.nodeOptions.properties = sortedProperties;
+
+  // Also sort the root level properties
+  const sortedRootKeys = ArrayPrototypeSort(ObjectKeys(rootProperties));
+  const sortedRootProperties = ObjectFromEntries(
+    ArrayPrototypeMap(sortedRootKeys, (key) => [key, rootProperties[key]]),
+  );
+
+  schema.properties = sortedRootProperties;
+
+  return schema;
+}
+
+function refreshOptions() {
+  optionsDict = undefined;
+}
+
+function getOptionValue(optionName) {
+  return getCLIOptionsFromBinding()[optionName];
+}
+
+function getAllowUnauthorized() {
+  const allowUnauthorized = process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0';
+
+  if (allowUnauthorized && warnOnAllowUnauthorized) {
+    warnOnAllowUnauthorized = false;
+    process.emitWarning(
+      'Setting the NODE_TLS_REJECT_UNAUTHORIZED ' +
+      'environment variable to \'0\' makes TLS connections ' +
+      'and HTTPS requests insecure by disabling ' +
+      'certificate verification.');
+  }
+  return allowUnauthorized;
+}
+
+module.exports = {
+  getCLIOptionsInfo: getCLIOptionsInfoFromBinding,
+  getOptionValue,
+  getOptionsAsFlagsFromBinding,
+  getAllowUnauthorized,
+  getEmbedderOptions,
+  generateConfigJsonSchema,
+  refreshOptions,
+};
+  'use strict';
+
+const {
+  Error,
+  ErrorPrototype,
+  ObjectDefineProperties,
+  ObjectDefineProperty,
+  ObjectSetPrototypeOf,
+  SafeMap,
+  SafeSet,
+  SafeWeakMap,
+  SymbolToStringTag,
+  TypeError,
+} = primordials;
+const {
+  transfer_mode_private_symbol,
+} = privateSymbols;
+const {
+  messaging_clone_symbol,
+  messaging_deserialize_symbol,
+} = perIsolateSymbols;
+
+/**
+ * Maps to BaseObject::TransferMode::kCloneable
+ */
+const kCloneable = 2;
+
+function throwInvalidThisError(Base, type) {
+  const err = new Base();
+  const key = 'ERR_INVALID_THIS';
+  ObjectDefineProperties(err, {
+    message: {
+      __proto__: null,
+      value: `Value of "this" must be of ${type}`,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    },
+    toString: {
+      __proto__: null,
+      value: function toString() {
+        return `${this.name} [${key}]: ${this.message}`;
+      },
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    },
+  });
+  err.code = key;
+  throw err;
+}
+
+const internalsMap = new SafeWeakMap();
+const nameToCodeMap = new SafeMap();
+
+// These were removed from the error names table.
+// See https://github.com/heycam/webidl/pull/946.
+const disusedNamesSet = new SafeSet()
+  .add('DOMStringSizeError')
+  .add('NoDataAllowedError')
+  .add('ValidationError');
+
+// The DOMException WebIDL interface defines that:
+// - ObjectGetPrototypeOf(DOMException) === Function.
+// - ObjectGetPrototypeOf(DOMException.prototype) === Error.prototype.
+// Thus, we can not simply use the pattern of `class DOMException extends Error` and call
+// `super()` to construct an object. The `super` in `super()` call in the constructor will
+// be resolved to `Function`, instead of `Error`. Use the trick of return overriding to
+// create an object with the `[[ErrorData]]` internal slot.
+// Ref: https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-getsuperconstructor
+class DOMException {
+  constructor(message = '', options = 'Error') {
+    // Invokes the Error constructor to create an object with the [[ErrorData]]
+    // internal slot.
+    // eslint-disable-next-line no-restricted-syntax
+    const self = new Error();
+    // Use `new.target.prototype` to support DOMException subclasses.
+    ObjectSetPrototypeOf(self, new.target.prototype);
+    self[transfer_mode_private_symbol] = kCloneable;
+
+    if (options && typeof options === 'object') {
+      const { name } = options;
+      internalsMap.set(self, {
+        message: `${message}`,
+        name: `${name}`,
+      });
+
+      if ('cause' in options) {
+        ObjectDefineProperty(self, 'cause', {
+          __proto__: null,
+          value: options.cause,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        });
+      }
+    } else {
+      internalsMap.set(self, {
+        message: `${message}`,
+        name: `${options}`,
+      });
+    }
+    // Return the error object as the return overriding of the constructor.
+    // eslint-disable-next-line no-constructor-return
+    return self;
+  }
+
+  [messaging_clone_symbol]() {
+    // See serialization steps in https://webidl.spec.whatwg.org/#dom-domexception-domexception
+    const internals = internalsMap.get(this);
+    return {
+      data: {
+        message: internals.message,
+        name: internals.name,
+        stack: this.stack,
+      },
+      deserializeInfo: 'internal/worker/clone_dom_exception:DOMException',
+    };
+  }
+
+  [messaging_deserialize_symbol](data) {
+    // See deserialization steps in https://webidl.spec.whatwg.org/#dom-domexception-domexception
+    internalsMap.set(this, {
+      message: data.message,
+      name: data.name,
+    });
+    this.stack = data.stack;
+  }
+
+  get name() {
+    const internals = internalsMap.get(this);
+    if (internals === undefined) {
+      throwInvalidThisError(TypeError, 'DOMException');
+    }
+    return internals.name;
+  }
+
+  get message() {
+    const internals = internalsMap.get(this);
+    if (internals === undefined) {
+      throwInvalidThisError(TypeError, 'DOMException');
+    }
+    return internals.message;
+  }
+
+  get code() {
+    const internals = internalsMap.get(this);
+    if (internals === undefined) {
+      throwInvalidThisError(TypeError, 'DOMException');
+    }
+
+    if (disusedNamesSet.has(internals.name)) {
+      return 0;
+    }
+
+    const code = nameToCodeMap.get(internals.name);
+    return code === undefined ? 0 : code;
+  }
+}
+
+const DOMExceptionPrototype = DOMException.prototype;
+ObjectSetPrototypeOf(DOMExceptionPrototype, ErrorPrototype);
+ObjectDefineProperties(DOMExceptionPrototype, {
+  [SymbolToStringTag]: { __proto__: null, configurable: true, value: 'DOMException' },
+  name: { __proto__: null, enumerable: true, configurable: true },
+  message: { __proto__: null, enumerable: true, configurable: true },
+  code: { __proto__: null, enumerable: true, configurable: true },
+});
+
+for (const { 0: name, 1: codeName, 2: value } of [
+  ['IndexSizeError', 'INDEX_SIZE_ERR', 1],
+  ['DOMStringSizeError', 'DOMSTRING_SIZE_ERR', 2],
+  ['HierarchyRequestError', 'HIERARCHY_REQUEST_ERR', 3],
+  ['WrongDocumentError', 'WRONG_DOCUMENT_ERR', 4],
+  ['InvalidCharacterError', 'INVALID_CHARACTER_ERR', 5],
+  ['NoDataAllowedError', 'NO_DATA_ALLOWED_ERR', 6],
+  ['NoModificationAllowedError', 'NO_MODIFICATION_ALLOWED_ERR', 7],
+  ['NotFoundError', 'NOT_FOUND_ERR', 8],
+  ['NotSupportedError', 'NOT_SUPPORTED_ERR', 9],
+  ['InUseAttributeError', 'INUSE_ATTRIBUTE_ERR', 10],
+  ['InvalidStateError', 'INVALID_STATE_ERR', 11],
+  ['SyntaxError', 'SYNTAX_ERR', 12],
+  ['InvalidModificationError', 'INVALID_MODIFICATION_ERR', 13],
+  ['NamespaceError', 'NAMESPACE_ERR', 14],
+  ['InvalidAccessError', 'INVALID_ACCESS_ERR', 15],
+  ['ValidationError', 'VALIDATION_ERR', 16],
+  ['TypeMismatchError', 'TYPE_MISMATCH_ERR', 17],
+  ['SecurityError', 'SECURITY_ERR', 18],
+  ['NetworkError', 'NETWORK_ERR', 19],
+  ['AbortError', 'ABORT_ERR', 20],
+  ['URLMismatchError', 'URL_MISMATCH_ERR', 21],
+  ['QuotaExceededError', 'QUOTA_EXCEEDED_ERR', 22],
+  ['TimeoutError', 'TIMEOUT_ERR', 23],
+  ['InvalidNodeTypeError', 'INVALID_NODE_TYPE_ERR', 24],
+  ['DataCloneError', 'DATA_CLONE_ERR', 25],
+  // There are some more error names, but since they don't have codes assigned,
+  // we don't need to care about them.
+]) {
+  const desc = { __proto__: null, enumerable: true, value };
+  ObjectDefineProperty(DOMException, codeName, desc);
+  ObjectDefineProperty(DOMExceptionPrototype, codeName, desc);
+  nameToCodeMap.set(name, value);
+}
+
+exports.DOMException = DOMException;
+'use strict';
+const {
+  SymbolFor,
+} = primordials;
+
+class MessageEvent {
+  constructor(data, target, type, ports) {
+    this.data = data;
+    this.target = target;
+    this.type = type;
+    this.ports = ports ?? [];
+  }
+}
+
+const kHybridDispatch = SymbolFor('nodejs.internal.kHybridDispatch');
+const kCurrentlyReceivingPorts =
+  SymbolFor('nodejs.internal.kCurrentlyReceivingPorts');
+
+exports.emitMessage = function(data, ports, type) {
+  if (typeof this[kHybridDispatch] === 'function') {
+    this[kCurrentlyReceivingPorts] = ports;
+    try {
+      this[kHybridDispatch](data, type, undefined);
+    } finally {
+      this[kCurrentlyReceivingPorts] = undefined;
+    }
+    return;
+  }
+
+  const event = new MessageEvent(data, this, type, ports);
+  if (type === 'message') {
+    if (typeof this.onmessage === 'function')
+      this.onmessage(event);
+  } else {
+    // eslint-disable-next-line no-lonely-if
+    if (typeof this.onmessageerror === 'function')
+      this.onmessageerror(event);
+  }
+};
+      'use strict';
+
+/* eslint-disable node-core/prefer-primordials */
+
+// This file subclasses and stores the JS builtins that come from the VM
+// so that Node.js's builtin modules do not need to later look these up from
+// the global proxy, which can be mutated by users.
+
+// Use of primordials have sometimes a dramatic impact on performance, please
+// benchmark all changes made in performance-sensitive areas of the codebase.
+// See: https://github.com/nodejs/node/pull/38248
+
+const {
+  defineProperty: ReflectDefineProperty,
+  getOwnPropertyDescriptor: ReflectGetOwnPropertyDescriptor,
+  ownKeys: ReflectOwnKeys,
+} = Reflect;
+
+// `uncurryThis` is equivalent to `func => Function.prototype.call.bind(func)`.
+// It is using `bind.bind(call)` to avoid using `Function.prototype.bind`
+// and `Function.prototype.call` after it may have been mutated by users.
+const { apply, bind, call } = Function.prototype;
+const uncurryThis = bind.bind(call);
+primordials.uncurryThis = uncurryThis;
+
+// `applyBind` is equivalent to `func => Function.prototype.apply.bind(func)`.
+// It is using `bind.bind(apply)` to avoid using `Function.prototype.bind`
+// and `Function.prototype.apply` after it may have been mutated by users.
+const applyBind = bind.bind(apply);
+primordials.applyBind = applyBind;
+
+// Methods that accept a variable number of arguments, and thus it's useful to
+// also create `${prefix}${key}Apply`, which uses `Function.prototype.apply`,
+// instead of `Function.prototype.call`, and thus doesn't require iterator
+// destructuring.
+const varargsMethods = [
+  // 'ArrayPrototypeConcat' is omitted, because it performs the spread
+  // on its own for arrays and array-likes with a truthy
+  // @@isConcatSpreadable symbol property.
+  'ArrayOf',
+  'ArrayPrototypePush',
+  'ArrayPrototypeUnshift',
+  // 'FunctionPrototypeCall' is omitted, since there's 'ReflectApply'
+  // and 'FunctionPrototypeApply'.
+  'MathHypot',
+  'MathMax',
+  'MathMin',
+  'StringFromCharCode',
+  'StringFromCodePoint',
+  'StringPrototypeConcat',
+  'TypedArrayOf',
+];
+
+function getNewKey(key) {
+  return typeof key === 'symbol' ?
+    `Symbol${key.description[7].toUpperCase()}${key.description.slice(8)}` :
+    `${key[0].toUpperCase()}${key.slice(1)}`;
+}
+
+function copyAccessor(dest, prefix, key, { enumerable, get, set }) {
+  ReflectDefineProperty(dest, `${prefix}Get${key}`, {
+    __proto__: null,
+    value: uncurryThis(get),
+    enumerable,
+  });
+  if (set !== undefined) {
+    ReflectDefineProperty(dest, `${prefix}Set${key}`, {
+      __proto__: null,
+      value: uncurryThis(set),
+      enumerable,
+    });
+  }
+}
+
+function copyPropsRenamed(src, dest, prefix) {
+  for (const key of ReflectOwnKeys(src)) {
+    const newKey = getNewKey(key);
+    const desc = ReflectGetOwnPropertyDescriptor(src, key);
+    if ('get' in desc) {
+      copyAccessor(dest, prefix, newKey, desc);
+    } else {
+      const name = `${prefix}${newKey}`;
+      ReflectDefineProperty(dest, name, { __proto__: null, ...desc });
+      if (varargsMethods.includes(name)) {
+        ReflectDefineProperty(dest, `${name}Apply`, {
+          __proto__: null,
+          // `src` is bound as the `this` so that the static `this` points
+          // to the object it was defined on,
+          // e.g.: `ArrayOfApply` gets a `this` of `Array`:
+          value: applyBind(desc.value, src),
+        });
+      }
+    }
+  }
+}
+
+function copyPropsRenamedBound(src, dest, prefix) {
+  for (const key of ReflectOwnKeys(src)) {
+    const newKey = getNewKey(key);
+    const desc = ReflectGetOwnPropertyDescriptor(src, key);
+    if ('get' in desc) {
+      copyAccessor(dest, prefix, newKey, desc);
+    } else {
+      const { value } = desc;
+      if (typeof value === 'function') {
+        desc.value = value.bind(src);
+      }
+
+      const name = `${prefix}${newKey}`;
+      ReflectDefineProperty(dest, name, { __proto__: null, ...desc });
+      if (varargsMethods.includes(name)) {
+        ReflectDefineProperty(dest, `${name}Apply`, {
+          __proto__: null,
+          value: applyBind(value, src),
+        });
+      }
+    }
+  }
+}
+
+function copyPrototype(src, dest, prefix) {
+  for (const key of ReflectOwnKeys(src)) {
+    const newKey = getNewKey(key);
+    const desc = ReflectGetOwnPropertyDescriptor(src, key);
+    if ('get' in desc) {
+      copyAccessor(dest, prefix, newKey, desc);
+    } else {
+      const { value } = desc;
+      if (typeof value === 'function') {
+        desc.value = uncurryThis(value);
+      }
+
+      const name = `${prefix}${newKey}`;
+      ReflectDefineProperty(dest, name, { __proto__: null, ...desc });
+      if (varargsMethods.includes(name)) {
+        ReflectDefineProperty(dest, `${name}Apply`, {
+          __proto__: null,
+          value: applyBind(value),
+        });
+      }
+    }
+  }
+}
+
+// Create copies of configurable value properties of the global object
+[
+  'Proxy',
+  'globalThis',
+].forEach((name) => {
+  // eslint-disable-next-line no-restricted-globals
+  primordials[name] = globalThis[name];
+});
+
+// Create copies of URI handling functions
+[
+  decodeURI,
+  decodeURIComponent,
+  encodeURI,
+  encodeURIComponent,
+].forEach((fn) => {
+  primordials[fn.name] = fn;
+});
+
+// Create copies of legacy functions
+[
+  escape,
+  eval,
+  unescape,
+].forEach((fn) => {
+  primordials[fn.name] = fn;
+});
+
+// Create copies of the namespace objects
+[
+  'Atomics',
+  'JSON',
+  'Math',
+  'Proxy',
+  'Reflect',
+].forEach((name) => {
+  // eslint-disable-next-line no-restricted-globals
+  copyPropsRenamed(globalThis[name], primordials, name);
+});
+
+// Create copies of intrinsic objects
+[
+  'AggregateError',
+  'Array',
+  'ArrayBuffer',
+  'BigInt',
+  'BigInt64Array',
+  'BigUint64Array',
+  'Boolean',
+  'DataView',
+  'Date',
+  'Error',
+  'EvalError',
+  'FinalizationRegistry',
+  'Float32Array',
+  'Float64Array',
+  'Function',
+  'Int16Array',
+  'Int32Array',
+  'Int8Array',
+  'Iterator',
+  'Map',
+  'Number',
+  'Object',
+  'RangeError',
+  'ReferenceError',
+  'RegExp',
+  'Set',
+  'String',
+  'Symbol',
+  'SyntaxError',
+  'TypeError',
+  'URIError',
+  'Uint16Array',
+  'Uint32Array',
+  'Uint8Array',
+  'Uint8ClampedArray',
+  'WeakMap',
+  'WeakRef',
+  'WeakSet',
+].forEach((name) => {
+  // eslint-disable-next-line no-restricted-globals
+  const original = globalThis[name];
+  primordials[name] = original;
+  copyPropsRenamed(original, primordials, name);
+  copyPrototype(original.prototype, primordials, `${name}Prototype`);
+});
+
+
+// Create copies of intrinsic objects whose static methods require the
+// constructor to be passed as the receiver.
+[
+  // Refs: https://tc39.es/ecma-262/#sec-promise.all
+  'Promise',
+].forEach((name) => {
+  // eslint-disable-next-line no-restricted-globals
+  const original = globalThis[name];
+  primordials[name] = original;
+  copyPropsRenamedBound(original, primordials, name);
+  copyPrototype(original.prototype, primordials, `${name}Prototype`);
+});
+
+// Create copies of abstract intrinsic objects that are not directly exposed
+// on the global object, and whose static methods require a valid subclass
+// constructor to be passed as the receiver.
+[
+  // Refs: https://tc39.es/ecma262/#sec-%typedarray%-intrinsic-object
+  { name: 'TypedArray', original: Reflect.getPrototypeOf(Uint8Array) },
+].forEach(({ name, original }) => {
+  primordials[name] = original;
+  copyPrototype(original, primordials, name);
+  copyPrototype(original.prototype, primordials, `${name}Prototype`);
+});
+
+// Create copies of abstract intrinsic prototypes that are not directly exposed
+// on the global object and which do not have corresponding constructors.
+[
+  {
+    name: 'ArrayIteratorPrototype',
+    original: Reflect.getPrototypeOf(Array.prototype[Symbol.iterator]()),
+  },
+  {
+    name: 'AsyncFunctionPrototype',
+    original: Reflect.getPrototypeOf(async function() {}),
+  },
+  {
+    name: 'AsyncGeneratorFunctionPrototype',
+    original: Reflect.getPrototypeOf(async function*() {}),
+  },
+  {
+    name: 'AsyncIteratorPrototype',
+    original: Reflect.getPrototypeOf(Reflect.getPrototypeOf(async function*() {}).prototype),
+  },
+  {
+    name: 'GeneratorFunctionPrototype',
+    original: Reflect.getPrototypeOf(function*() {}),
+  },
+  {
+    name: 'IteratorHelperPrototype',
+    original: Reflect.getPrototypeOf(primordials.IteratorPrototypeDrop({ __proto__: null }, null)),
+  },
+  {
+    name: 'MapIteratorPrototype',
+    original: Reflect.getPrototypeOf(new primordials.Map()[Symbol.iterator]()),
+  },
+  {
+    name: 'RegExpStringIteratorPrototype',
+    original: Reflect.getPrototypeOf(primordials.RegExp.prototype[Symbol.matchAll]()),
+  },
+  {
+    name: 'SetIteratorPrototype',
+    original: Reflect.getPrototypeOf(new primordials.Set()[Symbol.iterator]()),
+  },
+  {
+    name: 'StringIteratorPrototype',
+    original: Reflect.getPrototypeOf(String.prototype[Symbol.iterator]()),
+  },
+  {
+    name: 'WrapForValidIteratorPrototype',
+    original: Reflect.getPrototypeOf(primordials.IteratorFrom({ __proto__: null })),
+  },
+].forEach(({ name, original }) => {
+  primordials[name] = original;
+  copyPrototype(original, primordials, name);
+});
+
+/* eslint-enable node-core/prefer-primordials */
+
+const {
+  Array: ArrayConstructor,
+  ArrayPrototypeForEach,
+  ArrayPrototypeMap,
+  ArrayPrototypePushApply,
+  ArrayPrototypeSlice,
+  FinalizationRegistry,
+  FunctionPrototypeCall,
+  Map,
+  ObjectDefineProperties,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  ObjectSetPrototypeOf,
+  Promise,
+  PromisePrototypeThen,
+  PromiseResolve,
+  ReflectApply,
+  ReflectConstruct,
+  ReflectGet,
+  ReflectSet,
+  RegExp,
+  RegExpPrototype,
+  RegExpPrototypeExec,
+  RegExpPrototypeGetDotAll,
+  RegExpPrototypeGetFlags,
+  RegExpPrototypeGetGlobal,
+  RegExpPrototypeGetHasIndices,
+  RegExpPrototypeGetIgnoreCase,
+  RegExpPrototypeGetMultiline,
+  RegExpPrototypeGetSource,
+  RegExpPrototypeGetSticky,
+  RegExpPrototypeGetUnicode,
+  Set,
+  SymbolIterator,
+  SymbolMatch,
+  SymbolMatchAll,
+  SymbolReplace,
+  SymbolSearch,
+  SymbolSpecies,
+  SymbolSplit,
+  WeakMap,
+  WeakRef,
+  WeakSet,
+} = primordials;
+
+
+/**
+ * Creates a class that can be safely iterated over.
+ *
+ * Because these functions are used by `makeSafe`, which is exposed on the
+ * `primordials` object, it's important to use const references to the
+ * primordials that they use.
+ * @template {Iterable} T
+ * @template {*} TReturn
+ * @template {*} TNext
+ * @param {(self: T) => IterableIterator<T>} factory
+ * @param {(...args: [] | [TNext]) => IteratorResult<T, TReturn>} next
+ * @returns {Iterator<T, TReturn, TNext>}
+ */
+const createSafeIterator = (factory, next) => {
+  class SafeIterator {
+    constructor(iterable) {
+      this._iterator = factory(iterable);
+    }
+    next() {
+      return next(this._iterator);
+    }
+    [SymbolIterator]() {
+      return this;
+    }
+  }
+  ObjectSetPrototypeOf(SafeIterator.prototype, null);
+  ObjectFreeze(SafeIterator.prototype);
+  ObjectFreeze(SafeIterator);
+  return SafeIterator;
+};
+
+primordials.SafeArrayIterator = createSafeIterator(
+  primordials.ArrayPrototypeSymbolIterator,
+  primordials.ArrayIteratorPrototypeNext,
+);
+primordials.SafeStringIterator = createSafeIterator(
+  primordials.StringPrototypeSymbolIterator,
+  primordials.StringIteratorPrototypeNext,
+);
+
+const copyProps = (src, dest) => {
+  ArrayPrototypeForEach(ReflectOwnKeys(src), (key) => {
+    if (!ReflectGetOwnPropertyDescriptor(dest, key)) {
+      ReflectDefineProperty(
+        dest,
+        key,
+        { __proto__: null, ...ReflectGetOwnPropertyDescriptor(src, key) });
+    }
+  });
+};
+
+/**
+ * @type {typeof primordials.makeSafe}
+ */
+const makeSafe = (unsafe, safe, next) => {
+  if (next) {
+    const dummy = new unsafe();
+    ArrayPrototypeForEach(ReflectOwnKeys(unsafe.prototype), (key) => {
+      if (!ReflectGetOwnPropertyDescriptor(safe.prototype, key)) {
+        const desc = ReflectGetOwnPropertyDescriptor(unsafe.prototype, key);
+        if (
+          typeof desc.value === 'function' &&
+          desc.value.length === 0 &&
+          FunctionPrototypeCall(desc.value, dummy)?.next === next
+        ) {
+          const createIterator = uncurryThis(desc.value);
+          const SafeIterator = createSafeIterator(createIterator, next);
+          desc.value = function() {
+            return new SafeIterator(this);
+          };
+        }
+        ReflectDefineProperty(safe.prototype, key, { __proto__: null, ...desc });
+      }
+    });
+  } else {
+    copyProps(unsafe.prototype, safe.prototype);
+  }
+  copyProps(unsafe, safe);
+
+  ObjectSetPrototypeOf(safe.prototype, null);
+  ObjectFreeze(safe.prototype);
+  ObjectFreeze(safe);
+  return safe;
+};
+primordials.makeSafe = makeSafe;
+
+// Subclass the constructors because we need to use their prototype
+// methods later.
+primordials.SafeMap = makeSafe(
+  Map,
+  class SafeMap extends Map {},
+  primordials.MapIteratorPrototypeNext,
+);
+primordials.SafeWeakMap = makeSafe(
+  WeakMap,
+  class SafeWeakMap extends WeakMap {},
+);
+
+primordials.SafeSet = makeSafe(
+  Set,
+  class SafeSet extends Set {},
+  primordials.SetIteratorPrototypeNext,
+);
+primordials.SafeWeakSet = makeSafe(
+  WeakSet,
+  class SafeWeakSet extends WeakSet {},
+);
+
+primordials.SafeFinalizationRegistry = makeSafe(
+  FinalizationRegistry,
+  class SafeFinalizationRegistry extends FinalizationRegistry {},
+);
+primordials.SafeWeakRef = makeSafe(
+  WeakRef,
+  class SafeWeakRef extends WeakRef {},
+);
+
+const SafePromise = makeSafe(
+  Promise,
+  class SafePromise extends Promise {},
+);
+
+/**
+ * Attaches a callback that is invoked when the Promise is settled (fulfilled or
+ * rejected). The resolved value cannot be modified from the callback.
+ * Prefer using async functions when possible.
+ * @param {Promise<any>} thisPromise
+ * @param {(() => void) | undefined | null} onFinally The callback to execute
+ *   when the Promise is settled (fulfilled or rejected).
+ * @returns {Promise} A Promise for the completion of the callback.
+ */
+primordials.SafePromisePrototypeFinally = (thisPromise, onFinally) =>
+  // Wrapping on a new Promise is necessary to not expose the SafePromise
+  // prototype to user-land.
+  new Promise((a, b) =>
+    new SafePromise((a, b) => PromisePrototypeThen(thisPromise, a, b))
+      .finally(onFinally)
+      .then(a, b),
+  );
+
+const arrayToSafePromiseIterable = (promises, mapFn) =>
+  new primordials.SafeArrayIterator(
+    ArrayPrototypeMap(
+      promises,
+      (promise, i) =>
+        new SafePromise((a, b) => PromisePrototypeThen(mapFn == null ? promise : mapFn(promise, i), a, b)),
+    ),
+  );
+
+/**
+ * @template T,U
+ * @param {Array<T | PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<Awaited<U>[]>}
+ */
+primordials.SafePromiseAll = (promises, mapFn) =>
+  // Wrapping on a new Promise is necessary to not expose the SafePromise
+  // prototype to user-land.
+  new Promise((a, b) =>
+    SafePromise.all(arrayToSafePromiseIterable(promises, mapFn)).then(a, b),
+  );
+
+/**
+ * Should only be used for internal functions, this would produce similar
+ * results as `Promise.all` but without prototype pollution, and the return
+ * value is not a genuine Array but an array-like object.
+ * @template T,U
+ * @param {ArrayLike<T | PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<ArrayLike<Awaited<U>>>}
+ */
+primordials.SafePromiseAllReturnArrayLike = (promises, mapFn) =>
+  new Promise((resolve, reject) => {
+    const { length } = promises;
+
+    const returnVal = ArrayConstructor(length);
+    ObjectSetPrototypeOf(returnVal, null);
+    if (length === 0) resolve(returnVal);
+
+    let pendingPromises = length;
+    for (let i = 0; i < length; i++) {
+      const promise = mapFn != null ? mapFn(promises[i], i) : promises[i];
+      PromisePrototypeThen(PromiseResolve(promise), (result) => {
+        returnVal[i] = result;
+        if (--pendingPromises === 0) resolve(returnVal);
+      }, reject);
+    }
+  });
+
+/**
+ * Should only be used when we only care about waiting for all the promises to
+ * resolve, not what value they resolve to.
+ * @template T,U
+ * @param {ArrayLike<T | PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<void>}
+ */
+primordials.SafePromiseAllReturnVoid = (promises, mapFn) =>
+  new Promise((resolve, reject) => {
+    let pendingPromises = promises.length;
+    if (pendingPromises === 0) resolve();
+    const onFulfilled = () => {
+      if (--pendingPromises === 0) {
+        resolve();
+      }
+    };
+    for (let i = 0; i < promises.length; i++) {
+      const promise = mapFn != null ? mapFn(promises[i], i) : promises[i];
+      PromisePrototypeThen(PromiseResolve(promise), onFulfilled, reject);
+    }
+  });
+
+/**
+ * @template T,U
+ * @param {Array<T|PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<PromiseSettledResult<any>[]>}
+ */
+primordials.SafePromiseAllSettled = (promises, mapFn) =>
+  // Wrapping on a new Promise is necessary to not expose the SafePromise
+  // prototype to user-land.
+  new Promise((a, b) =>
+    SafePromise.allSettled(arrayToSafePromiseIterable(promises, mapFn)).then(a, b),
+  );
+
+/**
+ * Should only be used when we only care about waiting for all the promises to
+ * settle, not what value they resolve or reject to.
+ * @template T,U
+ * @param {ArrayLike<T|PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<void>}
+ */
+primordials.SafePromiseAllSettledReturnVoid = (promises, mapFn) => new Promise((resolve) => {
+  let pendingPromises = promises.length;
+  if (pendingPromises === 0) resolve();
+  const onSettle = () => {
+    if (--pendingPromises === 0) resolve();
+  };
+  for (let i = 0; i < promises.length; i++) {
+    const promise = mapFn != null ? mapFn(promises[i], i) : promises[i];
+    PromisePrototypeThen(PromiseResolve(promise), onSettle, onSettle);
+  }
+});
+
+/**
+ * @template T,U
+ * @param {Array<T|PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<Awaited<U>>}
+ */
+primordials.SafePromiseAny = (promises, mapFn) =>
+  // Wrapping on a new Promise is necessary to not expose the SafePromise
+  // prototype to user-land.
+  new Promise((a, b) =>
+    SafePromise.any(arrayToSafePromiseIterable(promises, mapFn)).then(a, b),
+  );
+
+/**
+ * @template T,U
+ * @param {Array<T|PromiseLike<T>>} promises
+ * @param {(v: T|PromiseLike<T>, k: number) => U|PromiseLike<U>} [mapFn]
+ * @returns {Promise<Awaited<U>>}
+ */
+primordials.SafePromiseRace = (promises, mapFn) =>
+  // Wrapping on a new Promise is necessary to not expose the SafePromise
+  // prototype to user-land.
+  new Promise((a, b) =>
+    SafePromise.race(arrayToSafePromiseIterable(promises, mapFn)).then(a, b),
+  );
+
+
+const {
+  exec: OriginalRegExpPrototypeExec,
+  [SymbolMatch]: OriginalRegExpPrototypeSymbolMatch,
+  [SymbolMatchAll]: OriginalRegExpPrototypeSymbolMatchAll,
+  [SymbolReplace]: OriginalRegExpPrototypeSymbolReplace,
+  [SymbolSearch]: OriginalRegExpPrototypeSymbolSearch,
+  [SymbolSplit]: OriginalRegExpPrototypeSymbolSplit,
+} = RegExpPrototype;
+
+class RegExpLikeForStringSplitting {
+  #regex;
+  constructor() {
+    this.#regex = ReflectConstruct(RegExp, arguments);
+  }
+
+  get lastIndex() {
+    return ReflectGet(this.#regex, 'lastIndex');
+  }
+  set lastIndex(value) {
+    ReflectSet(this.#regex, 'lastIndex', value);
+  }
+
+  exec() {
+    return ReflectApply(OriginalRegExpPrototypeExec, this.#regex, arguments);
+  }
+}
+ObjectSetPrototypeOf(RegExpLikeForStringSplitting.prototype, null);
+
+/**
+ * @param {RegExp} pattern
+ * @returns {RegExp}
+ */
+primordials.hardenRegExp = function hardenRegExp(pattern) {
+  ObjectDefineProperties(pattern, {
+    [SymbolMatch]: {
+      __proto__: null,
+      configurable: true,
+      value: OriginalRegExpPrototypeSymbolMatch,
+    },
+    [SymbolMatchAll]: {
+      __proto__: null,
+      configurable: true,
+      value: OriginalRegExpPrototypeSymbolMatchAll,
+    },
+    [SymbolReplace]: {
+      __proto__: null,
+      configurable: true,
+      value: OriginalRegExpPrototypeSymbolReplace,
+    },
+    [SymbolSearch]: {
+      __proto__: null,
+      configurable: true,
+      value: OriginalRegExpPrototypeSymbolSearch,
+    },
+    [SymbolSplit]: {
+      __proto__: null,
+      configurable: true,
+      value: OriginalRegExpPrototypeSymbolSplit,
+    },
+    constructor: {
+      __proto__: null,
+      configurable: true,
+      value: {
+        [SymbolSpecies]: RegExpLikeForStringSplitting,
+      },
+    },
+    dotAll: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetDotAll(pattern),
+    },
+    exec: {
+      __proto__: null,
+      configurable: true,
+      value: OriginalRegExpPrototypeExec,
+    },
+    global: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetGlobal(pattern),
+    },
+    hasIndices: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetHasIndices(pattern),
+    },
+    ignoreCase: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetIgnoreCase(pattern),
+    },
+    multiline: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetMultiline(pattern),
+    },
+    source: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetSource(pattern),
+    },
+    sticky: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetSticky(pattern),
+    },
+    unicode: {
+      __proto__: null,
+      configurable: true,
+      value: RegExpPrototypeGetUnicode(pattern),
+    },
+  });
+  ObjectDefineProperty(pattern, 'flags', {
+    __proto__: null,
+    configurable: true,
+    value: RegExpPrototypeGetFlags(pattern),
+  });
+  return pattern;
+};
+
+
+/**
+ * @param {string} str
+ * @param {RegExp} regexp
+ * @returns {number}
+ */
+primordials.SafeStringPrototypeSearch = (str, regexp) => {
+  regexp.lastIndex = 0;
+  const match = RegExpPrototypeExec(regexp, str);
+  return match ? match.index : -1;
+};
+
+/**
+ * Variadic functions with lots of arguments will cause stack overflow errors.
+ * Use this function when `items` can be arbitrarily large, this function splits
+ * it into chunks of size 2**16 making stack overflow less likely.
+ * @param {Array<unknown>} arr
+ * @param {Parameters<typeof Array.prototype.push>} items
+ * @returns {ReturnType<typeof Array.prototype.push>}
+ */
+primordials.SafeArrayPrototypePushApply = (arr, items) => {
+  let end = 0x10000;
+  if (end < items.length) {
+    let start = 0;
+    do {
+      ArrayPrototypePushApply(arr, ArrayPrototypeSlice(items, start, start = end));
+      end += 0x10000;
+    } while (end < items.length);
+    items = ArrayPrototypeSlice(items, start);
+  }
+  return ArrayPrototypePushApply(arr, items);
+};
+
+ObjectSetPrototypeOf(primordials, null);
+ObjectFreeze(primordials);
+        'use strict';
+const {
+  Symbol,
+  SymbolDispose,
+} = primordials;
+
+const {
+  codes: {
+    ERR_ILLEGAL_CONSTRUCTOR,
+    ERR_INVALID_THIS,
+  },
+} = require('internal/errors');
+
+const {
+  createELDHistogram,
+} = internalBinding('performance');
+
+const {
+  validateBoolean,
+  validateInteger,
+  validateObject,
+} = require('internal/validators');
+
+const {
+  Histogram,
+  kHandle,
+  kSkipThrow,
+} = require('internal/histogram');
+
+const {
+  kEmptyObject,
+} = require('internal/util');
+
+const {
+  markTransferMode,
+} = require('internal/worker/js_transferable');
+
+const kEnabled = Symbol('kEnabled');
+
+class ELDHistogram extends Histogram {
+  constructor(skipThrowSymbol = undefined) {
+    if (skipThrowSymbol !== kSkipThrow) {
+      throw new ERR_ILLEGAL_CONSTRUCTOR();
+    }
+    super(skipThrowSymbol);
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  enable() {
+    if (this[kEnabled] === undefined)
+      throw new ERR_INVALID_THIS('ELDHistogram');
+    if (this[kEnabled]) return false;
+    this[kEnabled] = true;
+    this[kHandle].start();
+    return true;
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  disable() {
+    if (this[kEnabled] === undefined)
+      throw new ERR_INVALID_THIS('ELDHistogram');
+    if (!this[kEnabled]) return false;
+    this[kEnabled] = false;
+    this[kHandle].stop();
+    return true;
+  }
+
+  [SymbolDispose]() {
+    this.disable();
+  }
+}
+
+/**
+ * @param {{
+ *   samplePerIteration : boolean,
+ *   resolution : number
+ * }} [options]
+ * @returns {ELDHistogram}
+ */
+function monitorEventLoopDelay(options = kEmptyObject) {
+  validateObject(options, 'options');
+
+  const { samplePerIteration = false, resolution = 10 } = options;
+  validateBoolean(samplePerIteration, 'options.samplePerIteration');
+  validateInteger(resolution, 'options.resolution', 1);
+
+  const histogram = new ELDHistogram(kSkipThrow);
+  markTransferMode(histogram, true, false);
+  histogram[kEnabled] = false;
+  histogram[kHandle] = createELDHistogram(resolution, samplePerIteration);
+  return histogram;
+}
+
+module.exports = monitorEventLoopDelay;
+              'use strict';
+
+const {
+  constants: {
+    NODE_PERFORMANCE_MILESTONE_LOOP_START,
+  },
+  loopIdleTime,
+  milestones,
+} = internalBinding('performance');
+
+function eventLoopUtilization(util1, util2) {
+  // Get the original milestone timestamps that calculated from the beginning
+  // of the process.
+  return internalEventLoopUtilization(
+    milestones[NODE_PERFORMANCE_MILESTONE_LOOP_START] / 1e6,
+    loopIdleTime(),
+    util1,
+    util2,
+  );
+}
+
+function internalEventLoopUtilization(loopStart, loopIdleTime, util1, util2) {
+  if (loopStart <= 0) {
+    return { idle: 0, active: 0, utilization: 0 };
+  }
+
+  if (util2) {
+    const idle = util1.idle - util2.idle;
+    const active = util1.active - util2.active;
+    return { idle, active, utilization: active / (idle + active) };
+  }
+
+  // Using process.hrtime() to get the time from the beginning of the process,
+  // and offset it by the loopStart time (which is also calculated from the
+  // beginning of the process).
+  const now = process.hrtime();
+  const active = now[0] * 1e3 + now[1] / 1e6 - loopStart - loopIdleTime;
+
+  if (!util1) {
+    return {
+      idle: loopIdleTime,
+      active,
+      utilization: active / (loopIdleTime + active),
+    };
+  }
+
+  const idleDelta = loopIdleTime - util1.idle;
+  const activeDelta = active - util1.active;
+  const utilization = activeDelta / (idleDelta + activeDelta);
+  return {
+    idle: idleDelta,
+    active: activeDelta,
+    utilization,
+  };
+}
+
+module.exports = {
+  internalEventLoopUtilization,
+  eventLoopUtilization,
+};
+             'use strict';
+
+const {
+  ObjectDefineProperties,
+  ObjectSetPrototypeOf,
+} = primordials;
+
+const { PerformanceEntry } = require('internal/perf/performance_entry');
+
+const {
+  now,
+  getMilestoneTimestamp,
+} = require('internal/perf/utils');
+
+const {
+  customInspectSymbol: kInspect,
+} = require('internal/util');
+
+const { inspect } = require('util');
+
+const {
+  constants: {
+    NODE_PERFORMANCE_MILESTONE_NODE_START,
+    NODE_PERFORMANCE_MILESTONE_V8_START,
+    NODE_PERFORMANCE_MILESTONE_LOOP_START,
+    NODE_PERFORMANCE_MILESTONE_LOOP_EXIT,
+    NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE,
+    NODE_PERFORMANCE_MILESTONE_ENVIRONMENT,
+  },
+  loopIdleTime,
+  uvMetricsInfo,
+  uvMetricsBuffer,
+} = internalBinding('performance');
+
+class PerformanceNodeTiming {
+  constructor() {
+    ObjectDefineProperties(this, {
+      name: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        value: 'node',
+      },
+
+      entryType: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        value: 'node',
+      },
+
+      startTime: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        value: 0,
+      },
+
+      duration: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get: now,
+      },
+
+      nodeStart: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getMilestoneTimestamp(NODE_PERFORMANCE_MILESTONE_NODE_START);
+        },
+      },
+
+      v8Start: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getMilestoneTimestamp(NODE_PERFORMANCE_MILESTONE_V8_START);
+        },
+      },
+
+      environment: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getMilestoneTimestamp(NODE_PERFORMANCE_MILESTONE_ENVIRONMENT);
+        },
+      },
+
+      loopStart: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getMilestoneTimestamp(NODE_PERFORMANCE_MILESTONE_LOOP_START);
+        },
+      },
+
+      loopExit: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getMilestoneTimestamp(NODE_PERFORMANCE_MILESTONE_LOOP_EXIT);
+        },
+      },
+
+      bootstrapComplete: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get() {
+          return getMilestoneTimestamp(
+            NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE);
+        },
+      },
+
+      idleTime: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get: loopIdleTime,
+      },
+
+      uvMetricsInfo: {
+        __proto__: null,
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          uvMetricsInfo();
+          return {
+            loopCount: uvMetricsBuffer[0],
+            events: uvMetricsBuffer[1],
+            eventsWaiting: uvMetricsBuffer[2],
+          };
+        },
+      },
+    });
+  }
+
+  [kInspect](depth, options) {
+    if (depth < 0) return this;
+
+    const opts = {
+      ...options,
+      depth: options.depth == null ? null : options.depth - 1,
+    };
+
+    return `PerformanceNodeTiming ${inspect(this.toJSON(), opts)}`;
+  }
+
+  toJSON() {
+    return {
+      name: 'node',
+      entryType: 'node',
+      startTime: this.startTime,
+      duration: this.duration,
+      nodeStart: this.nodeStart,
+      v8Start: this.v8Start,
+      bootstrapComplete: this.bootstrapComplete,
+      environment: this.environment,
+      loopStart: this.loopStart,
+      loopExit: this.loopExit,
+      idleTime: this.idleTime,
+    };
+  }
+}
+
+ObjectSetPrototypeOf(
+  PerformanceNodeTiming.prototype,
+  PerformanceEntry.prototype);
+
+module.exports = new PerformanceNodeTiming();
+   'use strict';
+
+const {
+  ArrayFrom,
+  ArrayIsArray,
+  ArrayPrototypeFilter,
+  ArrayPrototypeIncludes,
+  ArrayPrototypePush,
+  ArrayPrototypeSlice,
+  ArrayPrototypeSort,
+  Error,
+  MathMax,
+  MathMin,
+  ObjectDefineProperties,
+  ObjectFreeze,
+  ObjectKeys,
+  SafeArrayPrototypePushApply,
+  SafeMap,
+  SafeSet,
+  Symbol,
+  SymbolToStringTag,
+} = primordials;
+
+const {
+  constants: {
+    NODE_PERFORMANCE_ENTRY_TYPE_GC,
+    NODE_PERFORMANCE_ENTRY_TYPE_HTTP2,
+    NODE_PERFORMANCE_ENTRY_TYPE_HTTP,
+    NODE_PERFORMANCE_ENTRY_TYPE_NET,
+    NODE_PERFORMANCE_ENTRY_TYPE_DNS,
+    NODE_PERFORMANCE_ENTRY_TYPE_QUIC,
+  },
+  installGarbageCollectionTracking,
+  observerCounts,
+  removeGarbageCollectionTracking,
+  setupObservers,
+} = internalBinding('performance');
+
+const {
+  isPerformanceEntry,
+  createPerformanceNodeEntry,
+} = require('internal/perf/performance_entry');
+
+const {
+  codes: {
+    ERR_ILLEGAL_CONSTRUCTOR,
+    ERR_INVALID_ARG_TYPE,
+    ERR_INVALID_ARG_VALUE,
+    ERR_MISSING_ARGS,
+  },
+} = require('internal/errors');
+
+const {
+  validateFunction,
+  validateObject,
+  validateThisInternalField,
+} = require('internal/validators');
+
+const {
+  customInspectSymbol: kInspect,
+  deprecate,
+  lazyDOMException,
+  kEmptyObject,
+  kEnumerableProperty,
+} = require('internal/util');
+
+const {
+  setImmediate,
+} = require('timers');
+
+const { inspect } = require('util');
+
+const { now } = require('internal/perf/utils');
+
+const kBuffer = Symbol('kBuffer');
+const kDispatch = Symbol('kDispatch');
+const kMaybeBuffer = Symbol('kMaybeBuffer');
+const kDeprecatedFields = Symbol('kDeprecatedFields');
+
+const kDeprecationMessage =
+  'Custom PerformanceEntry accessors are deprecated. ' +
+  'Please use the detail property.';
+
+const kTypeSingle = 0;
+const kTypeMultiple = 1;
+
+let gcTrackingInstalled = false;
+
+const kSupportedEntryTypes = ObjectFreeze([
+  'dns',
+  'function',
+  'gc',
+  'http',
+  'http2',
+  'mark',
+  'measure',
+  'net',
+  'quic',
+  'resource',
+]);
+
+// Performance timeline entry Buffers
+let markEntryBuffer = [];
+let measureEntryBuffer = [];
+let resourceTimingBuffer = [];
+let resourceTimingSecondaryBuffer = [];
+const kPerformanceEntryBufferWarnSize = 1e6;
+// https://www.w3.org/TR/timing-entrytypes-registry/#registry
+// Default buffer limit for resource timing entries.
+let resourceTimingBufferSizeLimit = 250;
+let dispatchBufferFull;
+let resourceTimingBufferFullPending = false;
+
+const kClearPerformanceEntryBuffers = ObjectFreeze({
+  'mark': 'performance.clearMarks',
+  'measure': 'performance.clearMeasures',
+});
+const kWarnedEntryTypes = new SafeMap();
+
+const kObservers = new SafeSet();
+const kPending = new SafeSet();
+let isPending = false;
+
+function queuePending() {
+  if (isPending) return;
+  isPending = true;
+  setImmediate(() => {
+    isPending = false;
+    const pendings = ArrayFrom(kPending.values());
+    kPending.clear();
+    for (const pending of pendings)
+      pending[kDispatch]();
+  });
+}
+
+function getObserverType(type) {
+  switch (type) {
+    case 'gc': return NODE_PERFORMANCE_ENTRY_TYPE_GC;
+    case 'http2': return NODE_PERFORMANCE_ENTRY_TYPE_HTTP2;
+    case 'http': return NODE_PERFORMANCE_ENTRY_TYPE_HTTP;
+    case 'net': return NODE_PERFORMANCE_ENTRY_TYPE_NET;
+    case 'dns': return NODE_PERFORMANCE_ENTRY_TYPE_DNS;
+    case 'quic': return NODE_PERFORMANCE_ENTRY_TYPE_QUIC;
+  }
+}
+
+function maybeDecrementObserverCounts(entryTypes) {
+  for (const type of entryTypes) {
+    const observerType = getObserverType(type);
+
+    if (observerType !== undefined) {
+      observerCounts[observerType]--;
+
+      if (observerType === NODE_PERFORMANCE_ENTRY_TYPE_GC &&
+          observerCounts[observerType] === 0) {
+        removeGarbageCollectionTracking();
+        gcTrackingInstalled = false;
+      }
+    }
+  }
+}
+
+function maybeIncrementObserverCount(type) {
+  const observerType = getObserverType(type);
+
+  if (observerType !== undefined) {
+    observerCounts[observerType]++;
+    if (!gcTrackingInstalled &&
+        observerType === NODE_PERFORMANCE_ENTRY_TYPE_GC) {
+      installGarbageCollectionTracking();
+      gcTrackingInstalled = true;
+    }
+  }
+}
+
+const kSkipThrow = Symbol('kSkipThrow');
+const performanceObserverSorter = (first, second) => {
+  return first.startTime - second.startTime;
+};
+
+class PerformanceObserverEntryList {
+  constructor(skipThrowSymbol = undefined, entries = []) {
+    if (skipThrowSymbol !== kSkipThrow) {
+      throw new ERR_ILLEGAL_CONSTRUCTOR();
+    }
+
+    this[kBuffer] = ArrayPrototypeSort(entries, performanceObserverSorter);
+  }
+
+  getEntries() {
+    validateThisInternalField(this, kBuffer, 'PerformanceObserverEntryList');
+    return ArrayPrototypeSlice(this[kBuffer]);
+  }
+
+  getEntriesByType(type) {
+    validateThisInternalField(this, kBuffer, 'PerformanceObserverEntryList');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('type');
+    }
+    type = `${type}`;
+    return ArrayPrototypeFilter(
+      this[kBuffer],
+      (entry) => entry.entryType === type);
+  }
+
+  getEntriesByName(name, type = undefined) {
+    validateThisInternalField(this, kBuffer, 'PerformanceObserverEntryList');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('name');
+    }
+    name = `${name}`;
+    if (type != null /** not nullish */) {
+      return ArrayPrototypeFilter(
+        this[kBuffer],
+        (entry) => entry.name === name && entry.entryType === type);
+    }
+    return ArrayPrototypeFilter(
+      this[kBuffer],
+      (entry) => entry.name === name);
+  }
+
+  [kInspect](depth, options) {
+    if (depth < 0) return this;
+
+    const opts = {
+      ...options,
+      depth: options.depth == null ? null : options.depth - 1,
+    };
+
+    return `PerformanceObserverEntryList ${inspect(this[kBuffer], opts)}`;
+  }
+}
+ObjectDefineProperties(PerformanceObserverEntryList.prototype, {
+  getEntries: kEnumerableProperty,
+  getEntriesByType: kEnumerableProperty,
+  getEntriesByName: kEnumerableProperty,
+  [SymbolToStringTag]: {
+    __proto__: null,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+    value: 'PerformanceObserverEntryList',
+  },
+});
+
+class PerformanceObserver {
+  #buffer = [];
+  #entryTypes = new SafeSet();
+  #type;
+  #callback;
+
+  constructor(callback) {
+    validateFunction(callback, 'callback');
+    this.#callback = callback;
+  }
+
+  observe(options = kEmptyObject) {
+    validateObject(options, 'options');
+    const {
+      entryTypes,
+      type,
+      buffered,
+    } = { ...options };
+    if (entryTypes === undefined && type === undefined)
+      throw new ERR_MISSING_ARGS('options.entryTypes', 'options.type');
+    if (entryTypes != null && type != null)
+      throw new ERR_INVALID_ARG_VALUE('options.entryTypes',
+                                      entryTypes,
+                                      'options.entryTypes can not set with ' +
+                                      'options.type together');
+
+    switch (this.#type) {
+      case undefined:
+        if 

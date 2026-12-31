@@ -1,0 +1,4376 @@
+(entryTypes !== undefined) this.#type = kTypeMultiple;
+        if (type !== undefined) this.#type = kTypeSingle;
+        break;
+      case kTypeSingle:
+        if (entryTypes !== undefined)
+          throw lazyDOMException(
+            'PerformanceObserver can not change to multiple observations',
+            'InvalidModificationError');
+        break;
+      case kTypeMultiple:
+        if (type !== undefined)
+          throw lazyDOMException(
+            'PerformanceObserver can not change to single observation',
+            'InvalidModificationError');
+        break;
+    }
+
+    if (this.#type === kTypeMultiple) {
+      if (!ArrayIsArray(entryTypes)) {
+        throw new ERR_INVALID_ARG_TYPE(
+          'options.entryTypes',
+          'string[]',
+          entryTypes);
+      }
+      maybeDecrementObserverCounts(this.#entryTypes);
+      this.#entryTypes.clear();
+      for (let n = 0; n < entryTypes.length; n++) {
+        if (ArrayPrototypeIncludes(kSupportedEntryTypes, entryTypes[n])) {
+          this.#entryTypes.add(entryTypes[n]);
+          maybeIncrementObserverCount(entryTypes[n]);
+        }
+      }
+    } else {
+      if (!ArrayPrototypeIncludes(kSupportedEntryTypes, type))
+        return;
+      this.#entryTypes.add(type);
+      maybeIncrementObserverCount(type);
+      if (buffered) {
+        const entries = filterBufferMapByNameAndType(undefined, type);
+        SafeArrayPrototypePushApply(this.#buffer, entries);
+        kPending.add(this);
+        if (kPending.size)
+          queuePending();
+      }
+    }
+
+    if (this.#entryTypes.size)
+      kObservers.add(this);
+    else
+      this.disconnect();
+  }
+
+  disconnect() {
+    maybeDecrementObserverCounts(this.#entryTypes);
+    kObservers.delete(this);
+    kPending.delete(this);
+    this.#buffer = [];
+    this.#entryTypes.clear();
+    this.#type = undefined;
+  }
+
+  takeRecords() {
+    const list = this.#buffer;
+    this.#buffer = [];
+    return list;
+  }
+
+  static get supportedEntryTypes() {
+    return kSupportedEntryTypes;
+  }
+
+  [kMaybeBuffer](entry) {
+    if (!this.#entryTypes.has(entry.entryType))
+      return;
+    ArrayPrototypePush(this.#buffer, entry);
+    kPending.add(this);
+    if (kPending.size)
+      queuePending();
+  }
+
+  [kDispatch]() {
+    const entryList = new PerformanceObserverEntryList(kSkipThrow, this.takeRecords());
+
+    this.#callback(entryList, this);
+  }
+
+  [kInspect](depth, options) {
+    if (depth < 0) return this;
+
+    const opts = {
+      ...options,
+      depth: options.depth == null ? null : options.depth - 1,
+    };
+
+    return `PerformanceObserver ${inspect({
+      connected: kObservers.has(this),
+      pending: kPending.has(this),
+      entryTypes: ArrayFrom(this.#entryTypes),
+      buffer: this.#buffer,
+    }, opts)}`;
+  }
+}
+ObjectDefineProperties(PerformanceObserver.prototype, {
+  observe: kEnumerableProperty,
+  disconnect: kEnumerableProperty,
+  takeRecords: kEnumerableProperty,
+  [SymbolToStringTag]: {
+    __proto__: null,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+    value: 'PerformanceObserver',
+  },
+});
+
+/**
+ * https://www.w3.org/TR/performance-timeline/#dfn-queue-a-performanceentry
+ *
+ * Add the performance entry to the interested performance observer's queue.
+ */
+function enqueue(entry) {
+  if (!isPerformanceEntry(entry))
+    throw new ERR_INVALID_ARG_TYPE('entry', 'PerformanceEntry', entry);
+
+  for (const obs of kObservers) {
+    obs[kMaybeBuffer](entry);
+  }
+}
+
+/**
+ * Add the user timing entry to the global buffer.
+ */
+function bufferUserTiming(entry) {
+  const entryType = entry.entryType;
+  let buffer;
+  if (entryType === 'mark') {
+    buffer = markEntryBuffer;
+  } else if (entryType === 'measure') {
+    buffer = measureEntryBuffer;
+  } else {
+    return;
+  }
+
+  ArrayPrototypePush(buffer, entry);
+  const count = buffer.length;
+
+  if (count > kPerformanceEntryBufferWarnSize &&
+    !kWarnedEntryTypes.has(entryType)) {
+    kWarnedEntryTypes.set(entryType, true);
+    // No error code for this since it is a Warning
+    // eslint-disable-next-line no-restricted-syntax
+    const w = new Error('Possible perf_hooks memory leak detected. ' +
+                        `${count} ${entryType} entries added to the global ` +
+                        'performance entry buffer. Use ' +
+                        `${kClearPerformanceEntryBuffers[entryType]} to ` +
+                        'clear the buffer.');
+    w.name = 'MaxPerformanceEntryBufferExceededWarning';
+    w.entryType = entryType;
+    w.count = count;
+    process.emitWarning(w);
+  }
+}
+
+/**
+ * Add the resource timing entry to the global buffer if the buffer size is not
+ * exceeding the buffer limit, or dispatch a buffer full event on the global
+ * performance object.
+ *
+ * See also https://www.w3.org/TR/resource-timing-2/#dfn-add-a-performanceresourcetiming-entry
+ */
+function bufferResourceTiming(entry) {
+  if (resourceTimingBuffer.length < resourceTimingBufferSizeLimit && !resourceTimingBufferFullPending) {
+    ArrayPrototypePush(resourceTimingBuffer, entry);
+    return;
+  }
+
+  if (!resourceTimingBufferFullPending) {
+    resourceTimingBufferFullPending = true;
+    setImmediate(() => {
+      while (resourceTimingSecondaryBuffer.length > 0) {
+        const excessNumberBefore = resourceTimingSecondaryBuffer.length;
+        dispatchBufferFull('resourcetimingbufferfull');
+
+        // Calculate the number of items to be pushed to the global buffer.
+        const numbersToPreserve = MathMax(
+          MathMin(resourceTimingBufferSizeLimit - resourceTimingBuffer.length, resourceTimingSecondaryBuffer.length),
+          0,
+        );
+        const excessNumberAfter = resourceTimingSecondaryBuffer.length - numbersToPreserve;
+        for (let idx = 0; idx < numbersToPreserve; idx++) {
+          ArrayPrototypePush(resourceTimingBuffer, resourceTimingSecondaryBuffer[idx]);
+        }
+
+        if (excessNumberBefore <= excessNumberAfter) {
+          resourceTimingSecondaryBuffer = [];
+        }
+      }
+      resourceTimingBufferFullPending = false;
+    });
+  }
+
+  ArrayPrototypePush(resourceTimingSecondaryBuffer, entry);
+}
+
+// https://w3c.github.io/resource-timing/#dom-performance-setresourcetimingbuffersize
+function setResourceTimingBufferSize(maxSize) {
+  // If the maxSize parameter is less than resource timing buffer current
+  // size, no PerformanceResourceTiming objects are to be removed from the
+  // performance entry buffer.
+  resourceTimingBufferSizeLimit = maxSize;
+}
+
+function setDispatchBufferFull(fn) {
+  dispatchBufferFull = fn;
+}
+
+function clearEntriesFromBuffer(type, name) {
+  if (type !== 'mark' && type !== 'measure' && type !== 'resource') {
+    return;
+  }
+
+  if (type === 'mark') {
+    markEntryBuffer = name === undefined ?
+      [] : ArrayPrototypeFilter(markEntryBuffer, (entry) => entry.name !== name);
+  } else if (type === 'measure') {
+    measureEntryBuffer = name === undefined ?
+      [] : ArrayPrototypeFilter(measureEntryBuffer, (entry) => entry.name !== name);
+  } else {
+    resourceTimingBuffer = name === undefined ?
+      [] : ArrayPrototypeFilter(resourceTimingBuffer, (entry) => entry.name !== name);
+  }
+}
+
+function filterBufferMapByNameAndType(name, type) {
+  let bufferList;
+  if (type === 'mark') {
+    bufferList = markEntryBuffer;
+  } else if (type === 'measure') {
+    bufferList = measureEntryBuffer;
+  } else if (type === 'resource') {
+    bufferList = resourceTimingBuffer;
+  } else if (type !== undefined) {
+    // Unrecognized type;
+    return [];
+  } else {
+    bufferList = [];
+    SafeArrayPrototypePushApply(bufferList, markEntryBuffer);
+    SafeArrayPrototypePushApply(bufferList, measureEntryBuffer);
+    SafeArrayPrototypePushApply(bufferList, resourceTimingBuffer);
+  }
+  if (name !== undefined) {
+    bufferList = ArrayPrototypeFilter(bufferList, (buffer) => buffer.name === name);
+  } else if (type !== undefined) {
+    bufferList = ArrayPrototypeSlice(bufferList);
+  }
+
+  return ArrayPrototypeSort(bufferList, performanceObserverSorter);
+}
+
+function observerCallback(name, type, startTime, duration, details) {
+  const entry =
+    createPerformanceNodeEntry(
+      name,
+      type,
+      startTime,
+      duration,
+      details);
+
+  if (details !== undefined) {
+    // GC, HTTP2, and HTTP PerformanceEntry used additional
+    // properties directly off the entry. Those have been
+    // moved into the details property. The existing accessors
+    // are still included but are deprecated.
+    entry[kDeprecatedFields] = new SafeMap();
+
+    const detailKeys = ObjectKeys(details);
+    const props = {};
+    for (let n = 0; n < detailKeys.length; n++) {
+      const key = detailKeys[n];
+      entry[kDeprecatedFields].set(key, details[key]);
+      props[key] = {
+        configurable: true,
+        enumerable: true,
+        get: deprecate(() => {
+          return entry[kDeprecatedFields].get(key);
+        }, kDeprecationMessage, 'DEP0152'),
+        set: deprecate((value) => {
+          entry[kDeprecatedFields].set(key, value);
+        }, kDeprecationMessage, 'DEP0152'),
+      };
+    }
+    ObjectDefineProperties(entry, props);
+  }
+
+  enqueue(entry);
+}
+
+setupObservers(observerCallback);
+
+function hasObserver(type) {
+  const observerType = getObserverType(type);
+  return observerCounts[observerType] > 0;
+}
+
+
+function startPerf(target, key, context = {}) {
+  target[key] = {
+    ...context,
+    startTime: now(),
+  };
+}
+
+function stopPerf(target, key, context = {}) {
+  const ctx = target[key];
+  if (!ctx) {
+    return;
+  }
+  const startTime = ctx.startTime;
+  const entry = createPerformanceNodeEntry(
+    ctx.name,
+    ctx.type,
+    startTime,
+    now() - startTime,
+    { ...ctx.detail, ...context.detail },
+  );
+  enqueue(entry);
+}
+
+module.exports = {
+  PerformanceObserver,
+  PerformanceObserverEntryList,
+  enqueue,
+  hasObserver,
+  clearEntriesFromBuffer,
+  filterBufferMapByNameAndType,
+  startPerf,
+  stopPerf,
+
+  bufferUserTiming,
+  bufferResourceTiming,
+  setResourceTimingBufferSize,
+  setDispatchBufferFull,
+};
+        'use strict';
+
+const {
+  ObjectDefineProperties,
+  ReflectConstruct,
+  Symbol,
+  SymbolToStringTag,
+} = primordials;
+
+const {
+  codes: {
+    ERR_ILLEGAL_CONSTRUCTOR,
+    ERR_MISSING_ARGS,
+  },
+} = require('internal/errors');
+
+const {
+  EventTarget,
+  Event,
+  kTrustEvent,
+  initEventTarget,
+  defineEventHandler,
+} = require('internal/event_target');
+
+const { now, getTimeOriginTimestamp } = require('internal/perf/utils');
+
+const { markResourceTiming } = require('internal/perf/resource_timing');
+
+const {
+  mark,
+  measure,
+  clearMarkTimings,
+} = require('internal/perf/usertiming');
+const {
+  clearEntriesFromBuffer,
+  filterBufferMapByNameAndType,
+  setResourceTimingBufferSize,
+  setDispatchBufferFull,
+} = require('internal/perf/observe');
+
+const { eventLoopUtilization } = require('internal/perf/event_loop_utilization');
+const nodeTiming = require('internal/perf/nodetiming');
+const timerify = require('internal/perf/timerify');
+const { customInspectSymbol: kInspect, kEnumerableProperty, kEmptyObject } = require('internal/util');
+const { inspect } = require('util');
+const { validateThisInternalField } = require('internal/validators');
+const { converters } = require('internal/webidl');
+
+const kPerformanceBrand = Symbol('performance');
+
+class Performance extends EventTarget {
+  constructor() {
+    throw new ERR_ILLEGAL_CONSTRUCTOR();
+  }
+
+  [kInspect](depth, options) {
+    if (depth < 0) return this;
+
+    const opts = {
+      ...options,
+      depth: options.depth == null ? null : options.depth - 1,
+    };
+
+    return `Performance ${inspect({
+      nodeTiming: this.nodeTiming,
+      timeOrigin: this.timeOrigin,
+    }, opts)}`;
+  }
+
+  clearMarks(name = undefined) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (name !== undefined) {
+      name = `${name}`;
+    }
+    clearMarkTimings(name);
+    clearEntriesFromBuffer('mark', name);
+  }
+
+  clearMeasures(name = undefined) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (name !== undefined) {
+      name = `${name}`;
+    }
+    clearEntriesFromBuffer('measure', name);
+  }
+
+  clearResourceTimings(name = undefined) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (name !== undefined) {
+      name = `${name}`;
+    }
+    clearEntriesFromBuffer('resource', name);
+  }
+
+  getEntries() {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    return filterBufferMapByNameAndType();
+  }
+
+  getEntriesByName(name, type = undefined) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('name');
+    }
+    name = `${name}`;
+    if (type !== undefined) {
+      type = `${type}`;
+    }
+    return filterBufferMapByNameAndType(name, type);
+  }
+
+  getEntriesByType(type) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('type');
+    }
+    type = `${type}`;
+    return filterBufferMapByNameAndType(undefined, type);
+  }
+
+  mark(name, options = kEmptyObject) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('name');
+    }
+    return mark(name, options);
+  }
+
+  measure(name, startOrMeasureOptions = kEmptyObject, endMark = undefined) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('name');
+    }
+    return measure(name, startOrMeasureOptions, endMark);
+  }
+
+  now() {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    return now();
+  }
+
+  setResourceTimingBufferSize(maxSize) {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('maxSize');
+    }
+    maxSize = converters['unsigned long'](
+      maxSize,
+      { __proto__: null, context: 'maxSize' },
+    );
+    return setResourceTimingBufferSize(maxSize);
+  }
+
+  get timeOrigin() {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    return getTimeOriginTimestamp();
+  }
+
+  toJSON() {
+    validateThisInternalField(this, kPerformanceBrand, 'Performance');
+    return {
+      nodeTiming: this.nodeTiming,
+      timeOrigin: this.timeOrigin,
+      eventLoopUtilization: this.eventLoopUtilization(),
+    };
+  }
+}
+
+ObjectDefineProperties(Performance.prototype, {
+  clearMarks: kEnumerableProperty,
+  clearMeasures: kEnumerableProperty,
+  clearResourceTimings: kEnumerableProperty,
+  getEntries: kEnumerableProperty,
+  getEntriesByName: kEnumerableProperty,
+  getEntriesByType: kEnumerableProperty,
+  mark: kEnumerableProperty,
+  measure: kEnumerableProperty,
+  now: kEnumerableProperty,
+  timeOrigin: kEnumerableProperty,
+  toJSON: kEnumerableProperty,
+  setResourceTimingBufferSize: kEnumerableProperty,
+  [SymbolToStringTag]: {
+    __proto__: null,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+    value: 'Performance',
+  },
+
+  // Node.js specific extensions.
+  eventLoopUtilization: {
+    __proto__: null,
+    configurable: true,
+    // Node.js specific extensions.
+    enumerable: false,
+    writable: true,
+    value: eventLoopUtilization,
+  },
+  nodeTiming: {
+    __proto__: null,
+    configurable: true,
+    // Node.js specific extensions.
+    enumerable: false,
+    writable: true,
+    value: nodeTiming,
+  },
+  // In the browser, this function is not public.  However, it must be used inside fetch
+  // which is a Node.js dependency, not a internal module
+  markResourceTiming: {
+    __proto__: null,
+    configurable: true,
+    // Node.js specific extensions.
+    enumerable: false,
+    writable: true,
+    value: markResourceTiming,
+  },
+  timerify: {
+    __proto__: null,
+    configurable: true,
+    // Node.js specific extensions.
+    enumerable: false,
+    writable: true,
+    value: timerify,
+  },
+});
+defineEventHandler(Performance.prototype, 'resourcetimingbufferfull');
+
+function createPerformance() {
+  return ReflectConstruct(function Performance() {
+    initEventTarget(this);
+    this[kPerformanceBrand] = true;
+  }, [], Performance);
+}
+
+const performance = createPerformance();
+
+function dispatchBufferFull(type) {
+  const event = new Event(type, {
+    [kTrustEvent]: true,
+  });
+  performance.dispatchEvent(event);
+}
+setDispatchBufferFull(dispatchBufferFull);
+
+module.exports = {
+  Performance,
+  performance,
+};
+        'use strict';
+
+const {
+  ObjectDefineProperties,
+  Symbol,
+} = primordials;
+
+const {
+  codes: {
+    ERR_ILLEGAL_CONSTRUCTOR,
+  },
+} = require('internal/errors');
+
+const {
+  customInspectSymbol: kInspect,
+  kEnumerableProperty,
+} = require('internal/util');
+const { validateThisInternalField } = require('internal/validators');
+
+const { inspect } = require('util');
+
+const kName = Symbol('PerformanceEntry.Name');
+const kEntryType = Symbol('PerformanceEntry.EntryType');
+const kStartTime = Symbol('PerformanceEntry.StartTime');
+const kDuration = Symbol('PerformanceEntry.Duration');
+const kDetail = Symbol('NodePerformanceEntry.Detail');
+const kSkipThrow = Symbol('kSkipThrow');
+
+function isPerformanceEntry(obj) {
+  return obj?.[kName] !== undefined;
+}
+
+class PerformanceEntry {
+  constructor(
+    skipThrowSymbol = undefined,
+    name = undefined,
+    type = undefined,
+    start = undefined,
+    duration = undefined,
+  ) {
+    if (skipThrowSymbol !== kSkipThrow) {
+      throw new ERR_ILLEGAL_CONSTRUCTOR();
+    }
+
+    this[kName] = name;
+    this[kEntryType] = type;
+    this[kStartTime] = start;
+    this[kDuration] = duration;
+  }
+
+  get name() {
+    validateThisInternalField(this, kName, 'PerformanceEntry');
+    return this[kName];
+  }
+
+  get entryType() {
+    validateThisInternalField(this, kEntryType, 'PerformanceEntry');
+    return this[kEntryType];
+  }
+
+  get startTime() {
+    validateThisInternalField(this, kStartTime, 'PerformanceEntry');
+    return this[kStartTime];
+  }
+
+  get duration() {
+    validateThisInternalField(this, kDuration, 'PerformanceEntry');
+    return this[kDuration];
+  }
+
+  [kInspect](depth, options) {
+    if (depth < 0) return this;
+
+    const opts = {
+      ...options,
+      depth: options.depth == null ? null : options.depth - 1,
+    };
+
+    return `${this.constructor.name} ${inspect(this.toJSON(), opts)}`;
+  }
+
+  toJSON() {
+    validateThisInternalField(this, kName, 'PerformanceEntry');
+    return {
+      name: this[kName],
+      entryType: this[kEntryType],
+      startTime: this[kStartTime],
+      duration: this[kDuration],
+    };
+  }
+}
+ObjectDefineProperties(PerformanceEntry.prototype, {
+  name: kEnumerableProperty,
+  entryType: kEnumerableProperty,
+  startTime: kEnumerableProperty,
+  duration: kEnumerableProperty,
+  toJSON: kEnumerableProperty,
+});
+
+function createPerformanceEntry(name, type, start, duration) {
+  return new PerformanceEntry(kSkipThrow, name, type, start, duration);
+}
+
+/**
+ * Node.js specific extension to PerformanceEntry.
+ */
+class PerformanceNodeEntry extends PerformanceEntry {
+  get detail() {
+    validateThisInternalField(this, kDetail, 'NodePerformanceEntry');
+    return this[kDetail];
+  }
+
+  toJSON() {
+    validateThisInternalField(this, kName, 'PerformanceEntry');
+    return {
+      name: this[kName],
+      entryType: this[kEntryType],
+      startTime: this[kStartTime],
+      duration: this[kDuration],
+      detail: this[kDetail],
+    };
+  }
+}
+
+function createPerformanceNodeEntry(name, type, start, duration, detail) {
+  const entry = new PerformanceNodeEntry(kSkipThrow, name, type, start, duration);
+
+  entry[kDetail] = detail;
+
+  return entry;
+}
+
+module.exports = {
+  createPerformanceEntry,
+  PerformanceEntry,
+  isPerformanceEntry,
+  PerformanceNodeEntry,
+  createPerformanceNodeEntry,
+  kSkipThrow,
+};
+            'use strict';
+// https://developer.mozilla.org/en-US/docs/Web/API/PerformanceResourceTiming
+
+const {
+  ObjectDefineProperties,
+  Symbol,
+  SymbolToStringTag,
+} = primordials;
+const {
+  codes: {
+    ERR_ILLEGAL_CONSTRUCTOR,
+  },
+} = require('internal/errors');
+const { PerformanceEntry, kSkipThrow } = require('internal/perf/performance_entry');
+const assert = require('internal/assert');
+const { enqueue, bufferResourceTiming } = require('internal/perf/observe');
+const { validateThisInternalField } = require('internal/validators');
+const { kEnumerableProperty } = require('internal/util');
+
+const kBodyInfo = Symbol('kBodyInfo');
+const kCacheMode = Symbol('kCacheMode');
+const kRequestedUrl = Symbol('kRequestedUrl');
+const kTimingInfo = Symbol('kTimingInfo');
+const kInitiatorType = Symbol('kInitiatorType');
+const kDeliveryType = Symbol('kDeliveryType');
+const kResponseStatus = Symbol('kResponseStatus');
+
+class PerformanceResourceTiming extends PerformanceEntry {
+  constructor(skipThrowSymbol = undefined, name = undefined, type = undefined) {
+    if (skipThrowSymbol !== kSkipThrow) {
+      throw new ERR_ILLEGAL_CONSTRUCTOR();
+    }
+
+    super(skipThrowSymbol, name, type);
+  }
+
+  get name() {
+    validateThisInternalField(this, kRequestedUrl, 'PerformanceResourceTiming');
+    return this[kRequestedUrl];
+  }
+
+  get startTime() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].startTime;
+  }
+
+  get duration() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].endTime - this[kTimingInfo].startTime;
+  }
+
+  get initiatorType() {
+    validateThisInternalField(this, kInitiatorType, 'PerformanceResourceTiming');
+    return this[kInitiatorType];
+  }
+
+  get workerStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalServiceWorkerStartTime;
+  }
+
+  get redirectStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].redirectStartTime;
+  }
+
+  get redirectEnd() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].redirectEndTime;
+  }
+
+  get fetchStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].postRedirectStartTime;
+  }
+
+  get domainLookupStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalConnectionTimingInfo?.domainLookupStartTime;
+  }
+
+  get domainLookupEnd() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalConnectionTimingInfo?.domainLookupEndTime;
+  }
+
+  get connectStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalConnectionTimingInfo?.connectionStartTime;
+  }
+
+  get connectEnd() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalConnectionTimingInfo?.connectionEndTime;
+  }
+
+  get secureConnectionStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo]
+      .finalConnectionTimingInfo?.secureConnectionStartTime;
+  }
+
+  get nextHopProtocol() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo]
+      .finalConnectionTimingInfo?.ALPNNegotiatedProtocol;
+  }
+
+  get requestStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalNetworkRequestStartTime;
+  }
+
+  get finalResponseHeadersStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].finalNetworkResponseStartTime;
+  }
+
+  get firstInterimResponseStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].firstInterimNetworkResponseStartTime ?? 0;
+  }
+
+  get responseStart() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].firstInterimNetworkResponseStartTime ||
+      this[kTimingInfo].finalNetworkResponseStartTime;
+  }
+
+  get responseEnd() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].endTime;
+  }
+
+  get encodedBodySize() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].encodedBodySize;
+  }
+
+  get decodedBodySize() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].decodedBodySize;
+  }
+
+  get transferSize() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    if (this[kCacheMode] === 'local') return 0;
+    if (this[kCacheMode] === 'validated') return 300;
+
+    return this[kTimingInfo].encodedBodySize + 300;
+  }
+
+  get deliveryType() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kDeliveryType];
+  }
+
+  get responseStatus() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kResponseStatus];
+  }
+
+  get renderBlockingStatus() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kTimingInfo].renderBlocking === true ?
+      'blocking' : 'non-blocking';
+  }
+
+  get contentType() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kBodyInfo]?.contentType ?? '';
+  }
+
+  get contentEncoding() {
+    validateThisInternalField(this, kTimingInfo, 'PerformanceResourceTiming');
+    return this[kBodyInfo]?.contentEncoding ?? '';
+  }
+
+  toJSON() {
+    validateThisInternalField(this, kInitiatorType, 'PerformanceResourceTiming');
+    return {
+      name: this.name,
+      entryType: this.entryType,
+      startTime: this.startTime,
+      duration: this.duration,
+      initiatorType: this[kInitiatorType],
+      nextHopProtocol: this.nextHopProtocol,
+      workerStart: this.workerStart,
+      redirectStart: this.redirectStart,
+      redirectEnd: this.redirectEnd,
+      fetchStart: this.fetchStart,
+      domainLookupStart: this.domainLookupStart,
+      domainLookupEnd: this.domainLookupEnd,
+      connectStart: this.connectStart,
+      connectEnd: this.connectEnd,
+      secureConnectionStart: this.secureConnectionStart,
+      requestStart: this.requestStart,
+      finalResponseHeadersStart: this.finalResponseHeadersStart,
+      firstInterimResponseStart: this.firstInterimResponseStart,
+      responseStart: this.responseStart,
+      responseEnd: this.responseEnd,
+      transferSize: this.transferSize,
+      encodedBodySize: this.encodedBodySize,
+      decodedBodySize: this.decodedBodySize,
+      deliveryType: this.deliveryType,
+      responseStatus: this.responseStatus,
+      renderBlockingStatus: this.renderBlockingStatus,
+      contentType: this.contentType,
+      contentEncoding: this.contentEncoding,
+    };
+  }
+}
+
+ObjectDefineProperties(PerformanceResourceTiming.prototype, {
+  initiatorType: kEnumerableProperty,
+  nextHopProtocol: kEnumerableProperty,
+  workerStart: kEnumerableProperty,
+  redirectStart: kEnumerableProperty,
+  redirectEnd: kEnumerableProperty,
+  fetchStart: kEnumerableProperty,
+  domainLookupStart: kEnumerableProperty,
+  domainLookupEnd: kEnumerableProperty,
+  connectStart: kEnumerableProperty,
+  connectEnd: kEnumerableProperty,
+  secureConnectionStart: kEnumerableProperty,
+  requestStart: kEnumerableProperty,
+  finalResponseHeadersStart: kEnumerableProperty,
+  firstInterimResponseStart: kEnumerableProperty,
+  responseStart: kEnumerableProperty,
+  responseEnd: kEnumerableProperty,
+  transferSize: kEnumerableProperty,
+  encodedBodySize: kEnumerableProperty,
+  decodedBodySize: kEnumerableProperty,
+  deliveryType: kEnumerableProperty,
+  responseStatus: kEnumerableProperty,
+  renderBlockingStatus: kEnumerableProperty,
+  contentType: kEnumerableProperty,
+  contentEncoding: kEnumerableProperty,
+  toJSON: kEnumerableProperty,
+  [SymbolToStringTag]: {
+    __proto__: null,
+    configurable: true,
+    value: 'PerformanceResourceTiming',
+  },
+});
+
+function createPerformanceResourceTiming(
+  requestedUrl,
+  initiatorType,
+  timingInfo,
+  cacheMode = '',
+  bodyInfo,
+  responseStatus,
+  deliveryType,
+) {
+  const resourceTiming = new PerformanceResourceTiming(kSkipThrow, requestedUrl, 'resource');
+
+  resourceTiming[kInitiatorType] = initiatorType;
+  resourceTiming[kRequestedUrl] = requestedUrl;
+  // https://fetch.spec.whatwg.org/#fetch-timing-info
+  // This class is using timingInfo assuming it's already validated.
+  // The spec doesn't say to validate it in the class construction.
+  resourceTiming[kTimingInfo] = timingInfo;
+  resourceTiming[kCacheMode] = cacheMode;
+  resourceTiming[kBodyInfo] = bodyInfo;
+  resourceTiming[kDeliveryType] = deliveryType;
+  resourceTiming[kResponseStatus] = responseStatus;
+
+  return resourceTiming;
+}
+
+// https://w3c.github.io/resource-timing/#dfn-mark-resource-timing
+function markResourceTiming(
+  timingInfo,
+  requestedUrl,
+  initiatorType,
+  global,
+  cacheMode,
+  bodyInfo,
+  responseStatus,
+  deliveryType = '',
+) {
+  // https://w3c.github.io/resource-timing/#dfn-setup-the-resource-timing-entry
+  assert(
+    cacheMode === '' || cacheMode === 'local',
+    'cache must be an empty string or \'local\'',
+  );
+  const resource = createPerformanceResourceTiming(
+    requestedUrl,
+    initiatorType,
+    timingInfo,
+    cacheMode,
+    bodyInfo,
+    responseStatus,
+    deliveryType,
+  );
+
+  enqueue(resource);
+  bufferResourceTiming(resource);
+  return resource;
+}
+
+module.exports = {
+  PerformanceResourceTiming,
+  markResourceTiming,
+};
+             'use strict';
+
+const {
+  FunctionPrototypeBind,
+  MathCeil,
+  ObjectDefineProperties,
+  ReflectApply,
+  ReflectConstruct,
+} = primordials;
+
+const { createPerformanceNodeEntry } = require('internal/perf/performance_entry');
+const { now } = require('internal/perf/utils');
+
+const {
+  validateFunction,
+  validateObject,
+} = require('internal/validators');
+
+const {
+  isHistogram,
+} = require('internal/histogram');
+
+const {
+  codes: {
+    ERR_INVALID_ARG_TYPE,
+  },
+} = require('internal/errors');
+
+const {
+  enqueue,
+} = require('internal/perf/observe');
+
+const {
+  kEmptyObject,
+} = require('internal/util');
+
+function processComplete(name, start, args, histogram) {
+  const duration = now() - start;
+  if (histogram !== undefined)
+    histogram.record(MathCeil(duration * 1e6));
+  const entry =
+    createPerformanceNodeEntry(
+      name,
+      'function',
+      start,
+      duration,
+      args);
+
+  for (let n = 0; n < args.length; n++)
+    entry[n] = args[n];
+
+  enqueue(entry);
+}
+
+function timerify(fn, options = kEmptyObject) {
+  validateFunction(fn, 'fn');
+
+  validateObject(options, 'options');
+  const {
+    histogram,
+  } = options;
+
+  if (histogram !== undefined &&
+      (!isHistogram(histogram) || typeof histogram.record !== 'function')) {
+    throw new ERR_INVALID_ARG_TYPE(
+      'options.histogram',
+      'RecordableHistogram',
+      histogram);
+  }
+
+  function timerified(...args) {
+    const isConstructorCall = new.target !== undefined;
+    const start = now();
+    const result = isConstructorCall ?
+      ReflectConstruct(fn, args, fn) :
+      ReflectApply(fn, this, args);
+    if (!isConstructorCall && typeof result?.finally === 'function') {
+      return result.finally(
+        FunctionPrototypeBind(
+          processComplete,
+          result,
+          fn.name,
+          start,
+          args,
+          histogram));
+    }
+    processComplete(fn.name, start, args, histogram);
+    return result;
+  }
+
+  ObjectDefineProperties(timerified, {
+    length: {
+      __proto__: null,
+      configurable: false,
+      enumerable: true,
+      value: fn.length,
+    },
+    name: {
+      __proto__: null,
+      configurable: false,
+      enumerable: true,
+      value: `timerified ${fn.name}`,
+    },
+  });
+
+  return timerified;
+}
+
+module.exports = timerify;
+           'use strict';
+
+const {
+  ObjectDefineProperties,
+  SafeArrayIterator,
+  SafeMap,
+  SafeSet,
+  Symbol,
+  SymbolToStringTag,
+} = primordials;
+
+const { PerformanceEntry, kSkipThrow } = require('internal/perf/performance_entry');
+const { now } = require('internal/perf/utils');
+const { enqueue, bufferUserTiming } = require('internal/perf/observe');
+const nodeTiming = require('internal/perf/nodetiming');
+
+const {
+  validateNumber,
+  validateObject,
+  validateString,
+  validateThisInternalField,
+} = require('internal/validators');
+
+const {
+  codes: {
+    ERR_ILLEGAL_CONSTRUCTOR,
+    ERR_INVALID_ARG_VALUE,
+    ERR_MISSING_ARGS,
+    ERR_PERFORMANCE_INVALID_TIMESTAMP,
+    ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS,
+  },
+} = require('internal/errors');
+
+const { structuredClone } = require('internal/worker/js_transferable');
+const {
+  lazyDOMException,
+  kEnumerableProperty,
+} = require('internal/util');
+
+const kDetail = Symbol('kDetail');
+
+const markTimings = new SafeMap();
+
+const nodeTimingReadOnlyAttributes = new SafeSet(new SafeArrayIterator([
+  'nodeStart',
+  'v8Start',
+  'environment',
+  'loopStart',
+  'loopExit',
+  'bootstrapComplete',
+]));
+
+function getMark(name) {
+  if (name === undefined) return;
+  if (typeof name === 'number') {
+    if (name < 0)
+      throw new ERR_PERFORMANCE_INVALID_TIMESTAMP(name);
+    return name;
+  }
+  name = `${name}`;
+  if (nodeTimingReadOnlyAttributes.has(name))
+    return nodeTiming[name];
+  const ts = markTimings.get(name);
+  if (ts === undefined)
+    throw lazyDOMException(`The "${name}" performance mark has not been set`, 'SyntaxError');
+  return ts;
+}
+
+class PerformanceMark extends PerformanceEntry {
+  constructor(name, options = undefined) {
+    if (arguments.length === 0) {
+      throw new ERR_MISSING_ARGS('name');
+    }
+    name = `${name}`;
+    if (nodeTimingReadOnlyAttributes.has(name))
+      throw new ERR_INVALID_ARG_VALUE('name', name);
+    if (options != null) {
+      validateObject(options, 'options');
+    }
+    const startTime = options?.startTime ?? now();
+    validateNumber(startTime, 'startTime');
+    if (startTime < 0)
+      throw new ERR_PERFORMANCE_INVALID_TIMESTAMP(startTime);
+    markTimings.set(name, startTime);
+
+    let detail = options?.detail;
+    detail = detail != null ?
+      structuredClone(detail) :
+      null;
+
+    super(kSkipThrow, name, 'mark', startTime, 0);
+    this[kDetail] = detail;
+  }
+
+  get detail() {
+    validateThisInternalField(this, kDetail, 'PerformanceMark');
+    return this[kDetail];
+  }
+
+  toJSON() {
+    return {
+      name: this.name,
+      entryType: this.entryType,
+      startTime: this.startTime,
+      duration: this.duration,
+      detail: this[kDetail],
+    };
+  }
+}
+
+ObjectDefineProperties(PerformanceMark.prototype, {
+  detail: kEnumerableProperty,
+  [SymbolToStringTag]: {
+    __proto__: null,
+    configurable: true,
+    value: 'PerformanceMark',
+  },
+});
+
+class PerformanceMeasure extends PerformanceEntry {
+  constructor(
+    skipThrowSymbol = undefined,
+    name = undefined,
+    type = undefined,
+    start = undefined,
+    duration = undefined,
+  ) {
+    if (skipThrowSymbol !== kSkipThrow) {
+      throw new ERR_ILLEGAL_CONSTRUCTOR();
+    }
+
+    super(skipThrowSymbol, name, type, start, duration);
+  }
+
+  get detail() {
+    validateThisInternalField(this, kDetail, 'PerformanceMeasure');
+    return this[kDetail];
+  }
+
+  toJSON() {
+    return {
+      name: this.name,
+      entryType: this.entryType,
+      startTime: this.startTime,
+      duration: this.duration,
+      detail: this[kDetail],
+    };
+  }
+}
+ObjectDefineProperties(PerformanceMeasure.prototype, {
+  detail: kEnumerableProperty,
+  [SymbolToStringTag]: {
+    __proto__: null,
+    configurable: true,
+    value: 'PerformanceMeasure',
+  },
+});
+
+function createPerformanceMeasure(name, start, duration, detail) {
+  const measure = new PerformanceMeasure(kSkipThrow, name, 'measure', start, duration);
+
+  measure[kDetail] = detail;
+
+  return measure;
+}
+
+function mark(name, options) {
+  const mark = new PerformanceMark(name, options);
+  enqueue(mark);
+  bufferUserTiming(mark);
+  return mark;
+}
+
+function calculateStartDuration(startOrMeasureOptions, endMark) {
+  startOrMeasureOptions ??= 0;
+  let start;
+  let end;
+  let duration;
+  let optionsValid = false;
+  if (typeof startOrMeasureOptions === 'object') {
+    ({ start, end, duration } = startOrMeasureOptions);
+    optionsValid = start !== undefined || end !== undefined;
+  }
+  if (optionsValid) {
+    if (endMark !== undefined) {
+      throw new ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS(
+        'endMark must not be specified');
+    }
+
+    if (start === undefined && end === undefined) {
+      throw new ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS(
+        'One of options.start or options.end is required');
+    }
+    if (start !== undefined && end !== undefined && duration !== undefined) {
+      throw new ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS(
+        'Must not have options.start, options.end, and ' +
+        'options.duration specified');
+    }
+  }
+
+  if (endMark !== undefined) {
+    end = getMark(endMark);
+  } else if (optionsValid && end !== undefined) {
+    end = getMark(end);
+  } else if (optionsValid && start !== undefined && duration !== undefined) {
+    end = getMark(start) + getMark(duration);
+  } else {
+    end = now();
+  }
+
+  if (typeof startOrMeasureOptions === 'string') {
+    start = getMark(startOrMeasureOptions);
+  } else if (optionsValid && start !== undefined) {
+    start = getMark(start);
+  } else if (optionsValid && duration !== undefined && end !== undefined) {
+    start = end - getMark(duration);
+  } else {
+    start = 0;
+  }
+
+  duration = end - start;
+  return { start, duration };
+}
+
+function measure(name, startOrMeasureOptions, endMark) {
+  validateString(name, 'name');
+  const {
+    start,
+    duration,
+  } = calculateStartDuration(startOrMeasureOptions, endMark);
+  let detail = startOrMeasureOptions?.detail;
+  detail = detail != null ? structuredClone(detail) : null;
+  const measure = createPerformanceMeasure(name, start, duration, detail);
+  enqueue(measure);
+  bufferUserTiming(measure);
+  return measure;
+}
+
+function clearMarkTimings(name) {
+  if (name !== undefined) {
+    name = `${name}`;
+    if (nodeTimingReadOnlyAttributes.has(name))
+      throw new ERR_INVALID_ARG_VALUE('name', name);
+    markTimings.delete(name);
+    return;
+  }
+  markTimings.clear();
+}
+
+module.exports = {
+  PerformanceMark,
+  PerformanceMeasure,
+  clearMarkTimings,
+  mark,
+  measure,
+};
+        'use strict';
+
+const {
+  constants: {
+    NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN,
+    NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP,
+  },
+  milestones,
+  now,
+} = internalBinding('performance');
+
+function getTimeOrigin() {
+  // Do not cache this to prevent it from being serialized into the
+  // snapshot.
+  return milestones[NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN] / 1e6;
+}
+
+// Returns the milestone relative to the process start time in milliseconds.
+function getMilestoneTimestamp(milestoneIdx) {
+  const ns = milestones[milestoneIdx];
+  if (ns === -1)
+    return ns;
+  return ns / 1e6 - getTimeOrigin();
+}
+
+function getTimeOriginTimestamp() {
+  return milestones[NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP] / 1e3;
+}
+
+module.exports = {
+  now,
+  getMilestoneTimestamp,
+  getTimeOriginTimestamp,
+};
+    'use strict';
+
+// The PriorityQueue is a basic implementation of a binary heap that accepts
+// a custom sorting function via its constructor. This function is passed
+// the two nodes to compare, similar to the native Array#sort. Crucially
+// this enables priority queues that are based on a comparison of more than
+// just a single criteria.
+
+module.exports = class PriorityQueue {
+  #compare = (a, b) => a - b;
+  #heap = [undefined, undefined];
+  #setPosition;
+  #size = 0;
+
+  constructor(comparator, setPosition) {
+    if (comparator !== undefined)
+      this.#compare = comparator;
+    if (setPosition !== undefined)
+      this.#setPosition = setPosition;
+  }
+
+  insert(value) {
+    const heap = this.#heap;
+    const pos = ++this.#size;
+    heap[pos] = value;
+
+    this.percolateUp(pos);
+  }
+
+  peek() {
+    return this.#heap[1];
+  }
+
+  peekBottom() {
+    return this.#heap[this.#size];
+  }
+
+  percolateDown(pos) {
+    const compare = this.#compare;
+    const setPosition = this.#setPosition;
+    const hasSetPosition = setPosition !== undefined;
+    const heap = this.#heap;
+    const size = this.#size;
+    const hsize = size >> 1;
+    const item = heap[pos];
+
+    while (pos <= hsize) {
+      let child = pos << 1;
+      const nextChild = child + 1;
+      let childItem = heap[child];
+
+      if (nextChild <= size && compare(heap[nextChild], childItem) < 0) {
+        child = nextChild;
+        childItem = heap[nextChild];
+      }
+
+      if (compare(item, childItem) <= 0) break;
+
+      if (hasSetPosition)
+        setPosition(childItem, pos);
+
+      heap[pos] = childItem;
+      pos = child;
+    }
+
+    heap[pos] = item;
+    if (hasSetPosition)
+      setPosition(item, pos);
+  }
+
+  percolateUp(pos) {
+    const heap = this.#heap;
+    const compare = this.#compare;
+    const setPosition = this.#setPosition;
+    const hasSetPosition = setPosition !== undefined;
+    const item = heap[pos];
+
+    while (pos > 1) {
+      const parent = pos >> 1;
+      const parentItem = heap[parent];
+      if (compare(parentItem, item) <= 0)
+        break;
+      heap[pos] = parentItem;
+      if (hasSetPosition)
+        setPosition(parentItem, pos);
+      pos = parent;
+    }
+
+    heap[pos] = item;
+    if (hasSetPosition)
+      setPosition(item, pos);
+  }
+
+  removeAt(pos) {
+    const heap = this.#heap;
+    let size = this.#size;
+    heap[pos] = heap[size];
+    heap[size] = undefined;
+    size = --this.#size;
+
+    if (size > 0 && pos <= size) {
+      if (pos > 1 && this.#compare(heap[pos >> 1], heap[pos]) > 0)
+        this.percolateUp(pos);
+      else
+        this.percolateDown(pos);
+    }
+  }
+
+  shift() {
+    const heap = this.#heap;
+    const value = heap[1];
+    if (value === undefined)
+      return;
+
+    this.removeAt(1);
+
+    return value;
+  }
+};
+      'use strict';
+
+const {
+  RegExpPrototypeExec,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
+  Symbol,
+  globalThis,
+} = primordials;
+
+const path = require('path');
+
+const {
+  codes: {
+    ERR_EVAL_ESM_CANNOT_PRINT,
+    ERR_INVALID_ARG_TYPE,
+    ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET,
+  },
+} = require('internal/errors');
+const { pathToFileURL } = require('internal/url');
+const { exitCodes: { kGenericUserError } } = internalBinding('errors');
+const {
+  kSourcePhase,
+  kEvaluationPhase,
+} = internalBinding('module_wrap');
+const { stripTypeScriptModuleTypes } = require('internal/modules/typescript');
+
+const {
+  executionAsyncId,
+  clearDefaultTriggerAsyncId,
+  clearAsyncIdStack,
+  hasAsyncIdStack,
+  afterHooksExist,
+  emitAfter,
+  popAsyncContext,
+} = require('internal/async_hooks');
+const { containsModuleSyntax } = internalBinding('contextify');
+const { getOptionValue } = require('internal/options');
+const {
+  makeContextifyScript, runScriptInThisContext,
+} = require('internal/vm');
+// shouldAbortOnUncaughtToggle is a typed array for faster
+// communication with JS.
+const { shouldAbortOnUncaughtToggle } = internalBinding('util');
+
+const kEvalTag = '[eval]';
+
+function tryGetCwd() {
+  try {
+    return process.cwd();
+  } catch {
+    // getcwd(3) can fail if the current working directory has been deleted.
+    // Fall back to the directory name of the (absolute) executable path.
+    // It's not really correct but what are the alternatives?
+    return path.dirname(process.execPath);
+  }
+}
+
+let evalIndex = 0;
+function getEvalModuleUrl() {
+  return `${pathToFileURL(process.cwd())}/[eval${++evalIndex}]`;
+}
+
+/**
+ * Evaluate an ESM entry point and return the promise that gets fulfilled after
+ * it finishes evaluation.
+ * @param {string} source Source code the ESM
+ * @param {boolean} print Whether the result should be printed.
+ * @returns {Promise}
+ */
+function evalModuleEntryPoint(source, print) {
+  if (print) {
+    throw new ERR_EVAL_ESM_CANNOT_PRINT();
+  }
+  RegExpPrototypeExec(/^/, ''); // Necessary to reset RegExp statics before user code runs.
+  return require('internal/modules/run_main').runEntryPointWithESMLoader(
+    (loader) => loader.eval(source, getEvalModuleUrl(), true),
+  );
+}
+
+function evalScript(name, body, breakFirstLine, print, shouldLoadESM = false) {
+  const origModule = globalThis.module;  // Set e.g. when called from the REPL.
+  const module = createModule(name);
+  const baseUrl = pathToFileURL(module.filename).href;
+
+  if (shouldUseModuleEntryPoint(name, body)) {
+    return getOptionValue('--strip-types') ?
+      evalTypeScriptModuleEntryPoint(body, print) :
+      evalModuleEntryPoint(body, print);
+  }
+
+  const evalFunction = () => runScriptInContext(name,
+                                                body,
+                                                breakFirstLine,
+                                                print,
+                                                module,
+                                                baseUrl,
+                                                undefined,
+                                                origModule);
+
+  if (shouldLoadESM) {
+    return require('internal/modules/run_main').runEntryPointWithESMLoader(evalFunction);
+  }
+  evalFunction();
+}
+
+const exceptionHandlerState = {
+  captureFn: null,
+  reportFlag: false,
+};
+
+function setUncaughtExceptionCaptureCallback(fn) {
+  if (fn === null) {
+    exceptionHandlerState.captureFn = fn;
+    shouldAbortOnUncaughtToggle[0] = 1;
+    process.report.reportOnUncaughtException = exceptionHandlerState.reportFlag;
+    return;
+  }
+  if (typeof fn !== 'function') {
+    throw new ERR_INVALID_ARG_TYPE('fn', ['Function', 'null'], fn);
+  }
+  if (exceptionHandlerState.captureFn !== null) {
+    throw new ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET();
+  }
+  exceptionHandlerState.captureFn = fn;
+  shouldAbortOnUncaughtToggle[0] = 0;
+  exceptionHandlerState.reportFlag =
+    process.report.reportOnUncaughtException === true;
+  process.report.reportOnUncaughtException = false;
+}
+
+function hasUncaughtExceptionCaptureCallback() {
+  return exceptionHandlerState.captureFn !== null;
+}
+
+function noop() {}
+
+// XXX(joyeecheung): for some reason this cannot be defined at the top-level
+// and exported to be written to process._fatalException, it has to be
+// returned as an *anonymous function* wrapped inside a factory function,
+// otherwise it breaks the test-timers.setInterval async hooks test -
+// this may indicate that node::errors::TriggerUncaughtException() should
+// fix up the callback scope before calling into process._fatalException,
+// or this function should take extra care of the async hooks before it
+// schedules a setImmediate.
+function createOnGlobalUncaughtException() {
+  // The C++ land node::errors::TriggerUncaughtException() will
+  // exit the process if it returns false, and continue execution if it
+  // returns true (which indicates that the exception is handled by the user).
+  return (er, fromPromise) => {
+    // It's possible that defaultTriggerAsyncId was set for a constructor
+    // call that threw and was never cleared. So clear it now.
+    clearDefaultTriggerAsyncId();
+
+    const type = fromPromise ? 'unhandledRejection' : 'uncaughtException';
+    process.emit('uncaughtExceptionMonitor', er, type);
+    if (exceptionHandlerState.captureFn !== null) {
+      exceptionHandlerState.captureFn(er);
+    } else if (!process.emit('uncaughtException', er, type)) {
+      // If someone handled it, then great. Otherwise, die in C++ land
+      // since that means that we'll exit the process, emit the 'exit' event.
+      try {
+        if (!process._exiting) {
+          process._exiting = true;
+          process.exitCode = kGenericUserError;
+          process.emit('exit', kGenericUserError);
+        }
+      } catch {
+        // Nothing to be done about it at this point.
+      }
+      return false;
+    }
+
+    // If we handled an error, then make sure any ticks get processed
+    // by ensuring that the next Immediate cycle isn't empty.
+    require('timers').setImmediate(noop);
+
+    // Emit the after() hooks now that the exception has been handled.
+    if (afterHooksExist()) {
+      do {
+        const asyncId = executionAsyncId();
+        if (asyncId === 0)
+          popAsyncContext(0);
+        else
+          emitAfter(asyncId);
+      } while (hasAsyncIdStack());
+    }
+    // And completely empty the id stack, including anything that may be
+    // cached on the native side.
+    clearAsyncIdStack();
+
+    return true;
+  };
+}
+
+function readStdin(callback) {
+  process.stdin.setEncoding('utf8');
+
+  let code = '';
+  process.stdin.on('data', (d) => {
+    code += d;
+  });
+
+  process.stdin.on('end', () => {
+    callback(code);
+  });
+}
+
+/**
+ * Adds the TS message to the error stack.
+ *
+ * At the 3rd line of the stack, the message is added.
+ * @param {string} originalStack The stack to decorate
+ * @param {string} newMessage the message to add to the error stack
+ * @returns {void}
+ */
+function decorateCJSErrorWithTSMessage(originalStack, newMessage) {
+  let index;
+  for (let i = 0; i < 3; i++) {
+    index = StringPrototypeIndexOf(originalStack, '\n', index + 1);
+  }
+  return StringPrototypeSlice(originalStack, 0, index) +
+         '\n' + newMessage +
+         StringPrototypeSlice(originalStack, index);
+}
+
+/**
+ *
+ * Wrapper of evalScript
+ *
+ * This function wraps the evaluation of the source code in a try-catch block.
+ * If the source code fails to be evaluated, it will retry evaluating the source code
+ * with the TypeScript parser.
+ *
+ * If the source code fails to be evaluated with the TypeScript parser,
+ * it will rethrow the original error, adding the TypeScript error message to the stack.
+ *
+ * This way we don't change the behavior of the code, but we provide a better error message
+ * in case of a typescript error.
+ * @param {string} name The name of the file
+ * @param {string} source The source code to evaluate
+ * @param {boolean} breakFirstLine Whether to break on the first line
+ * @param {boolean} print If the result should be printed
+ * @param {boolean} shouldLoadESM If the code should be loaded as an ESM module
+ * @returns {void}
+ */
+function evalTypeScript(name, source, breakFirstLine, print, shouldLoadESM = false) {
+  const origModule = globalThis.module;  // Set e.g. when called from the REPL.
+  const module = createModule(name);
+  const baseUrl = pathToFileURL(module.filename).href;
+
+  if (shouldUseModuleEntryPoint(name, source)) {
+    return evalTypeScriptModuleEntryPoint(source, print);
+  }
+
+  let compiledScript;
+  // This variable can be modified if the source code is stripped.
+  let sourceToRun = source;
+  try {
+    compiledScript = compileScript(name, source, baseUrl);
+  } catch (originalError) {
+    try {
+      sourceToRun = stripTypeScriptModuleTypes(source, kEvalTag);
+      // Retry the CJS/ESM syntax detection after stripping the types.
+      if (shouldUseModuleEntryPoint(name, sourceToRun)) {
+        return evalTypeScriptModuleEntryPoint(source, print);
+      }
+      // If the ContextifiedScript was successfully created, execute it.
+      // outside the try-catch block to avoid catching runtime errors.
+      compiledScript = compileScript(name, sourceToRun, baseUrl);
+    } catch (tsError) {
+      // If it's invalid or unsupported TypeScript syntax, rethrow the original error
+      // with the TypeScript error message added to the stack.
+      if (tsError.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX' || tsError.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+        originalError.stack = decorateCJSErrorWithTSMessage(originalError.stack, tsError.message);
+        throw originalError;
+      }
+
+      throw tsError;
+    }
+  }
+
+  const evalFunction = () => runScriptInContext(name,
+                                                sourceToRun,
+                                                breakFirstLine,
+                                                print,
+                                                module,
+                                                baseUrl,
+                                                compiledScript,
+                                                origModule);
+
+  if (shouldLoadESM) {
+    return require('internal/modules/run_main').runEntryPointWithESMLoader(evalFunction);
+  }
+  evalFunction();
+}
+
+/**
+ * Wrapper of evalModuleEntryPoint
+ *
+ * This function wraps the compilation of the source code in a try-catch block.
+ * If the source code fails to be compiled, it will retry transpiling the source code
+ * with the TypeScript parser.
+ * @param {string} source The source code to evaluate
+ * @param {boolean} print If the result should be printed
+ * @returns {Promise} The module evaluation promise
+ */
+function evalTypeScriptModuleEntryPoint(source, print) {
+  if (print) {
+    throw new ERR_EVAL_ESM_CANNOT_PRINT();
+  }
+
+  RegExpPrototypeExec(/^/, ''); // Necessary to reset RegExp statics before user code runs.
+
+  return require('internal/modules/run_main').runEntryPointWithESMLoader(
+    async (loader) => {
+      const url = getEvalModuleUrl();
+      let moduleWrap;
+      try {
+        // Compile the module to check for syntax errors.
+        moduleWrap = loader.createModuleWrap(source, url);
+      } catch (originalError) {
+        try {
+          const strippedSource = stripTypeScriptModuleTypes(source, kEvalTag);
+          // If the moduleWrap was successfully created, execute the module job.
+          // outside the try-catch block to avoid catching runtime errors.
+          moduleWrap = loader.createModuleWrap(strippedSource, url);
+        } catch (tsError) {
+          // If it's invalid or unsupported TypeScript syntax, rethrow the original error
+          // with the TypeScript error message added to the stack.
+          if (tsError.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX' ||
+            tsError.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+            originalError.stack = `${tsError.message}\n\n${originalError.stack}`;
+            throw originalError;
+          }
+
+          throw tsError;
+        }
+      }
+      // If the moduleWrap was successfully created either with by just compiling
+      // or after transpilation, execute the module job.
+      return loader.executeModuleJob(url, moduleWrap, true);
+    },
+  );
+};
+
+/**
+ *
+ * Function used to shortcut when `--input-type=module-typescript` is set.
+ * @param {string} source
+ * @param {boolean} print
+ */
+function parseAndEvalModuleTypeScript(source, print) {
+  // We know its a TypeScript module, we can safely emit the experimental warning.
+  const strippedSource = stripTypeScriptModuleTypes(source, kEvalTag);
+  evalModuleEntryPoint(strippedSource, print);
+}
+
+/**
+ * Function used to shortcut when `--input-type=commonjs-typescript` is set
+ * @param {string} name The name of the file
+ * @param {string} source The source code to evaluate
+ * @param {boolean} breakFirstLine Whether to break on the first line
+ * @param {boolean} print If the result should be printed
+ * @param {boolean} shouldLoadESM If the code should be loaded as an ESM module
+ * @returns {void}
+ */
+function parseAndEvalCommonjsTypeScript(name, source, breakFirstLine, print, shouldLoadESM = false) {
+  // We know its a TypeScript module, we can safely emit the experimental warning.
+  const strippedSource = stripTypeScriptModuleTypes(source, kEvalTag);
+  evalScript(name, strippedSource, breakFirstLine, print, shouldLoadESM);
+}
+
+/**
+ *
+ * @param {string} name - The filename of the script.
+ * @param {string} body - The code of the script.
+ * @param {string} baseUrl Path of the parent importing the module.
+ * @returns {ContextifyScript} The created contextify script.
+ */
+function compileScript(name, body, baseUrl) {
+  const hostDefinedOptionId = Symbol(name);
+  async function importModuleDynamically(specifier, _, importAttributes, phase) {
+    const cascadedLoader = require('internal/modules/esm/loader').getOrInitializeCascadedLoader();
+    return cascadedLoader.import(specifier, baseUrl, importAttributes,
+                                 phase === 'source' ? kSourcePhase : kEvaluationPhase);
+  }
+  return makeContextifyScript(
+    body,                    // code
+    name,                    // filename,
+    0,                       // lineOffset
+    0,                       // columnOffset,
+    undefined,               // cachedData
+    false,                   // produceCachedData
+    undefined,               // parsingContext
+    hostDefinedOptionId,     // hostDefinedOptionId
+    importModuleDynamically, // importModuleDynamically
+  );
+}
+
+/**
+ * @param {string} name - The filename of the script.
+ * @param {string} body - The code of the script.
+ * @returns {boolean} Whether the module entry point should be evaluated as a module.
+ */
+function shouldUseModuleEntryPoint(name, body) {
+  return getOptionValue('--experimental-detect-module') &&
+    getOptionValue('--input-type') === '' &&
+    containsModuleSyntax(body, name, null, 'no CJS variables');
+}
+
+/**
+ *
+ * @param {string} name - The filename of the script.
+ * @returns {import('internal/modules/esm/loader').CJSModule} The created module.
+ */
+function createModule(name) {
+  const CJSModule = require('internal/modules/cjs/loader').Module;
+  const cwd = tryGetCwd();
+  const module = new CJSModule(name);
+  module.filename = path.join(cwd, name);
+  module.paths = CJSModule._nodeModulePaths(cwd);
+  return module;
+}
+
+/**
+ *
+ * @param {string} name - The filename of the script.
+ * @param {string} body - The code of the script.
+ * @param {boolean} breakFirstLine Whether to break on the first line
+ * @param {boolean} print If the result should be printed
+ * @param {import('internal/modules/esm/loader').CJSModule} module The module
+ * @param {string} baseUrl Path of the parent importing the module.
+ * @param {object} compiledScript The compiled script.
+ * @param {any} origModule The original module.
+ * @returns {void}
+ */
+function runScriptInContext(name, body, breakFirstLine, print, module, baseUrl, compiledScript, origModule) {
+  // Create wrapper for cache entry
+  const script = `
+      globalThis.module = module;
+      globalThis.exports = exports;
+      globalThis.__dirname = __dirname;
+      globalThis.require = require;
+      return (main) => main();
+    `;
+  globalThis.__filename = name;
+  RegExpPrototypeExec(/^/, ''); // Necessary to reset RegExp statics before user code runs.
+  const result = module._compile(script, `${name}-wrapper`)(() => {
+    // If the script was already compiled, use it.
+    return runScriptInThisContext(
+      compiledScript ?? compileScript(name, body, baseUrl),
+      true, !!breakFirstLine);
+  });
+  if (print) {
+    const { log } = require('internal/console/global');
+
+    const printResult = () => log(result);
+
+    process.on('exit', printResult);
+    process.once('beforeExit', () => {
+      printResult();
+      process.off('exit', printResult);
+    });
+  }
+  if (origModule !== undefined)
+    globalThis.module = origModule;
+}
+
+module.exports = {
+  parseAndEvalCommonjsTypeScript,
+  parseAndEvalModuleTypeScript,
+  readStdin,
+  tryGetCwd,
+  evalModuleEntryPoint,
+  evalTypeScript,
+  evalScript,
+  onGlobalUncaughtException: createOnGlobalUncaughtException(),
+  setUncaughtExceptionCaptureCallback,
+  hasUncaughtExceptionCaptureCallback,
+};
+               'use strict';
+// This file is a modified version of the on-exit-leak-free module on npm.
+
+const {
+  SafeFinalizationRegistry,
+  SafeSet,
+  SafeWeakRef,
+} = primordials;
+const { validateObject, kValidateObjectAllowFunction } = require('internal/validators');
+const { emitExperimentalWarning } = require('internal/util');
+
+function createFinalization() {
+  /**
+   * @type {SafeFinalizationRegistry}
+   */
+  let registry = null;
+
+  const refs = {
+    __proto__: null,
+    exit: new SafeSet(),
+    beforeExit: new SafeSet(),
+  };
+
+  const functions = {
+    __proto__: null,
+    exit: onExit,
+    beforeExit: onBeforeExit,
+  };
+
+  function install(event) {
+    if (refs[event].size > 0) {
+      return;
+    }
+
+    process.on(event, functions[event]);
+  }
+
+  function uninstall(event) {
+    if (refs[event].size > 0) {
+      return;
+    }
+
+    process.removeListener(event, functions[event]);
+
+    if (refs.exit.size === 0 && refs.beforeExit.size === 0) {
+      registry = null;
+    }
+  }
+
+  function onExit() {
+    callRefsToFree('exit');
+  }
+
+  function onBeforeExit() {
+    callRefsToFree('beforeExit');
+  }
+
+  function callRefsToFree(event) {
+    for (const ref of refs[event]) {
+      const obj = ref.deref();
+      const fn = ref.fn;
+
+      // This should always happen, however GC is
+      // indeterministic so it might not happen.
+      /* istanbul ignore else */
+      if (obj !== undefined) {
+        fn(obj, event);
+      }
+    }
+    refs[event].clear();
+  }
+
+  function clear(ref) {
+    for (const event of ['exit', 'beforeExit']) {
+      if (refs[event].delete(ref)) {
+        uninstall(event);
+      }
+    }
+  }
+
+  function _register(event, obj, fn) {
+    install(event);
+
+    const ref = new SafeWeakRef(obj);
+    ref.fn = fn;
+
+    registry ||= new SafeFinalizationRegistry(clear);
+    registry.register(obj, ref);
+
+    refs[event].add(ref);
+  }
+
+  /**
+   * Execute the given function when the process exits,
+   * and clean things up when the object is gc.
+   * @param {any} obj
+   * @param {Function} fn
+   */
+  function register(obj, fn) {
+    emitExperimentalWarning('process.finalization.register');
+    validateObject(obj, 'obj', kValidateObjectAllowFunction);
+
+    _register('exit', obj, fn);
+  }
+
+  /**
+   * Execute the given function before the process exits,
+   * and clean things up when the object is gc.
+   * @param {any} obj
+   * @param {Function} fn
+   */
+  function registerBeforeExit(obj, fn) {
+    emitExperimentalWarning('process.finalization.registerBeforeExit');
+    validateObject(obj, 'obj', kValidateObjectAllowFunction);
+
+    _register('beforeExit', obj, fn);
+  }
+
+  /**
+   * Unregister the given object from the onExit or onBeforeExit event.
+   * @param {object} obj
+   */
+  function unregister(obj) {
+    emitExperimentalWarning('process.finalization.unregister');
+    if (!registry) {
+      return;
+    }
+    registry.unregister(obj);
+    for (const event of ['exit', 'beforeExit']) {
+      for (const ref of refs[event]) {
+        const _obj = ref.deref();
+        if (!_obj || _obj === obj) {
+          refs[event].delete(ref);
+        }
+      }
+      uninstall(event);
+    }
+  }
+
+  return {
+    register,
+    registerBeforeExit,
+    unregister,
+  };
+}
+
+module.exports = {
+  createFinalization,
+};
+      'use strict';
+
+// This files contains process bootstrappers that can be
+// run when setting up each thread, including the main
+// thread and the worker threads.
+
+const {
+  ArrayPrototypeEvery,
+  ArrayPrototypeForEach,
+  ArrayPrototypeIncludes,
+  ArrayPrototypeMap,
+  ArrayPrototypePush,
+  ArrayPrototypeSplice,
+  BigUint64Array,
+  Float64Array,
+  FunctionPrototypeCall,
+  NumberMAX_SAFE_INTEGER,
+  ObjectDefineProperty,
+  ObjectEntries,
+  ObjectFreeze,
+  ReflectApply,
+  RegExpPrototypeExec,
+  SafeArrayIterator,
+  Set,
+  SetPrototypeEntries,
+  SetPrototypeValues,
+  StringPrototypeEndsWith,
+  StringPrototypeIncludes,
+  StringPrototypeReplace,
+  StringPrototypeSlice,
+  Symbol,
+  SymbolFor,
+  SymbolIterator,
+} = primordials;
+
+const {
+  ErrnoException,
+  codes: {
+    ERR_FEATURE_UNAVAILABLE_ON_PLATFORM,
+    ERR_INVALID_ARG_TYPE,
+    ERR_INVALID_ARG_VALUE,
+    ERR_OPERATION_FAILED,
+    ERR_OUT_OF_RANGE,
+    ERR_UNKNOWN_SIGNAL,
+    ERR_WORKER_UNSUPPORTED_OPERATION,
+  },
+} = require('internal/errors');
+const { emitExperimentalWarning } = require('internal/util');
+const format = require('internal/util/inspect').format;
+const {
+  validateArray,
+  validateNumber,
+  validateObject,
+  validateString,
+} = require('internal/validators');
+
+const dc = require('diagnostics_channel');
+const execveDiagnosticChannel = dc.channel('process.execve');
+
+const constants = internalBinding('constants').os.signals;
+
+let getValidatedPath; // We need to lazy load it because of the circular dependency.
+
+const kInternal = Symbol('internal properties');
+
+const { exitCodes: { kNoFailure } } = internalBinding('errors');
+
+const binding = internalBinding('process_methods');
+
+// The 3 entries filled in by the original process.hrtime contains
+// the upper/lower 32 bits of the second part of the value,
+// and the remaining nanoseconds of the value.
+const hrValues = binding.hrtimeBuffer;
+// Use a BigUint64Array because this is actually a bit
+// faster than simply returning a BigInt from C++ in V8 7.1.
+const hrBigintValues = new BigUint64Array(binding.hrtimeBuffer.buffer, 0, 1);
+
+function hrtime(time) {
+  binding.hrtime();
+
+  if (time !== undefined) {
+    validateArray(time, 'time');
+    if (time.length !== 2) {
+      throw new ERR_OUT_OF_RANGE('time', 2, time.length);
+    }
+
+    const sec = (hrValues[0] * 0x100000000 + hrValues[1]) - time[0];
+    const nsec = hrValues[2] - time[1];
+    const needsBorrow = nsec < 0;
+    return [needsBorrow ? sec - 1 : sec, needsBorrow ? nsec + 1e9 : nsec];
+  }
+
+  return [
+    hrValues[0] * 0x100000000 + hrValues[1],
+    hrValues[2],
+  ];
+}
+
+function hrtimeBigInt() {
+  binding.hrtimeBigInt();
+  return hrBigintValues[0];
+}
+
+function nop() {}
+
+// The execution of this function itself should not cause any side effects.
+function wrapProcessMethods(binding) {
+  const {
+    cpuUsage: _cpuUsage,
+    threadCpuUsage: _threadCpuUsage,
+    memoryUsage: _memoryUsage,
+    rss,
+    resourceUsage: _resourceUsage,
+    loadEnvFile: _loadEnvFile,
+    execve: _execve,
+  } = binding;
+
+  function _rawDebug(...args) {
+    binding._rawDebug(ReflectApply(format, null, args));
+  }
+
+  // Create the argument array that will be passed to the native function.
+  const cpuValues = new Float64Array(2);
+
+  // Replace the native function with the JS version that calls the native
+  // function.
+  function cpuUsage(prevValue) {
+    // If a previous value was passed in, ensure it has the correct shape.
+    if (prevValue) {
+      if (!previousValueIsValid(prevValue.user)) {
+        validateObject(prevValue, 'prevValue');
+
+        validateNumber(prevValue.user, 'prevValue.user');
+        throw new ERR_INVALID_ARG_VALUE.RangeError('prevValue.user',
+                                                   prevValue.user);
+      }
+
+      if (!previousValueIsValid(prevValue.system)) {
+        validateNumber(prevValue.system, 'prevValue.system');
+        throw new ERR_INVALID_ARG_VALUE.RangeError('prevValue.system',
+                                                   prevValue.system);
+      }
+    }
+
+    // Call the native function to get the current values.
+    _cpuUsage(cpuValues);
+
+    // If a previous value was passed in, return diff of current from previous.
+    if (prevValue) {
+      return {
+        user: cpuValues[0] - prevValue.user,
+        system: cpuValues[1] - prevValue.system,
+      };
+    }
+
+    // If no previous value passed in, return current value.
+    return {
+      user: cpuValues[0],
+      system: cpuValues[1],
+    };
+  }
+
+  const threadCpuValues = new Float64Array(2);
+
+  // Replace the native function with the JS version that calls the native
+  // function.
+  function threadCpuUsage(prevValue) {
+    // If a previous value was passed in, ensure it has the correct shape.
+    if (prevValue) {
+      if (!previousValueIsValid(prevValue.user)) {
+        validateObject(prevValue, 'prevValue');
+
+        validateNumber(prevValue.user, 'prevValue.user');
+        throw new ERR_INVALID_ARG_VALUE.RangeError('prevValue.user',
+                                                   prevValue.user);
+      }
+
+      if (!previousValueIsValid(prevValue.system)) {
+        validateNumber(prevValue.system, 'prevValue.system');
+        throw new ERR_INVALID_ARG_VALUE.RangeError('prevValue.system',
+                                                   prevValue.system);
+      }
+    }
+
+    if (process.platform === 'sunos') {
+      throw new ERR_OPERATION_FAILED('threadCpuUsage is not available on SunOS');
+    }
+
+    // Call the native function to get the current values.
+    _threadCpuUsage(threadCpuValues);
+
+    // If a previous value was passed in, return diff of current from previous.
+    if (prevValue) {
+      return {
+        user: threadCpuValues[0] - prevValue.user,
+        system: threadCpuValues[1] - prevValue.system,
+      };
+    }
+
+    // If no previous value passed in, return current value.
+    return {
+      user: threadCpuValues[0],
+      system: threadCpuValues[1],
+    };
+  }
+
+  // Ensure that a previously passed in value is valid. Currently, the native
+  // implementation always returns numbers <= Number.MAX_SAFE_INTEGER.
+  function previousValueIsValid(num) {
+    return typeof num === 'number' &&
+        num <= NumberMAX_SAFE_INTEGER &&
+        num >= 0;
+  }
+
+  const memValues = new Float64Array(5);
+  function memoryUsage() {
+    _memoryUsage(memValues);
+    return {
+      rss: memValues[0],
+      heapTotal: memValues[1],
+      heapUsed: memValues[2],
+      external: memValues[3],
+      arrayBuffers: memValues[4],
+    };
+  }
+
+  memoryUsage.rss = rss;
+
+  function exit(code) {
+    if (arguments.length !== 0) {
+      process.exitCode = code;
+    }
+
+    if (!process._exiting) {
+      process._exiting = true;
+      process.emit('exit', process.exitCode || kNoFailure);
+    }
+    // FIXME(joyeecheung): This is an undocumented API that gets monkey-patched
+    // in the user land. Either document it, or deprecate it in favor of a
+    // better public alternative.
+    process.reallyExit(process.exitCode || kNoFailure);
+
+    // If this is a worker, v8::Isolate::TerminateExecution() is called above.
+    // That function spoofs the stack pointer to cause the stack guard
+    // check to throw the termination exception. Because v8 performs
+    // stack guard check upon every function call, we give it a chance.
+    //
+    // Without this, user code after `process.exit()` would take effect.
+    // test/parallel/test-worker-voluntarily-exit-followed-by-addition.js
+    // test/parallel/test-worker-voluntarily-exit-followed-by-throw.js
+    nop();
+  }
+
+  function kill(pid, sig) {
+    let err;
+
+    // eslint-disable-next-line eqeqeq
+    if (pid != (pid | 0)) {
+      throw new ERR_INVALID_ARG_TYPE('pid', 'number', pid);
+    }
+
+    // Preserve null signal
+    if (sig === (sig | 0)) {
+      // XXX(joyeecheung): we have to use process._kill here because
+      // it's monkey-patched by tests.
+      err = process._kill(pid, sig);
+    } else {
+      sig ||= 'SIGTERM';
+      if (constants[sig]) {
+        err = process._kill(pid, constants[sig]);
+      } else {
+        throw new ERR_UNKNOWN_SIGNAL(sig);
+      }
+    }
+
+    if (err)
+      throw new ErrnoException(err, 'kill');
+
+    return true;
+  }
+
+  function execve(execPath, args = [], env = process.env) {
+    emitExperimentalWarning('process.execve');
+
+    const { isMainThread } = require('internal/worker');
+
+    if (!isMainThread) {
+      throw new ERR_WORKER_UNSUPPORTED_OPERATION('Calling process.execve');
+    } else if (process.platform === 'win32' || process.platform === 'os400') {
+      throw new ERR_FEATURE_UNAVAILABLE_ON_PLATFORM('process.execve');
+    }
+
+    validateString(execPath, 'execPath');
+    validateArray(args, 'args');
+
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (typeof arg !== 'string' || StringPrototypeIncludes(arg, '\u0000')) {
+        throw new ERR_INVALID_ARG_VALUE(`args[${i}]`, arg, 'must be a string without null bytes');
+      }
+    }
+
+    const envArray = [];
+    validateObject(env, 'env');
+
+    for (const { 0: key, 1: value } of ObjectEntries(env)) {
+      if (
+        typeof key !== 'string' ||
+        typeof value !== 'string' ||
+        StringPrototypeIncludes(key, '\u0000') ||
+        StringPrototypeIncludes(value, '\u0000')
+      ) {
+        throw new ERR_INVALID_ARG_VALUE(
+          'env', env, 'must be an object with string keys and values without null bytes',
+        );
+      } else {
+        ArrayPrototypePush(envArray, `${key}=${value}`);
+      }
+    }
+
+    if (execveDiagnosticChannel.hasSubscribers) {
+      execveDiagnosticChannel.publish({ execPath, args, env: envArray });
+    }
+
+    // Perform the system call
+    _execve(execPath, args, envArray);
+  }
+
+  const resourceValues = new Float64Array(16);
+  function resourceUsage() {
+    _resourceUsage(resourceValues);
+    return {
+      userCPUTime: resourceValues[0],
+      systemCPUTime: resourceValues[1],
+      maxRSS: resourceValues[2],
+      sharedMemorySize: resourceValues[3],
+      unsharedDataSize: resourceValues[4],
+      unsharedStackSize: resourceValues[5],
+      minorPageFault: resourceValues[6],
+      majorPageFault: resourceValues[7],
+      swappedOut: resourceValues[8],
+      fsRead: resourceValues[9],
+      fsWrite: resourceValues[10],
+      ipcSent: resourceValues[11],
+      ipcReceived: resourceValues[12],
+      signalsCount: resourceValues[13],
+      voluntaryContextSwitches: resourceValues[14],
+      involuntaryContextSwitches: resourceValues[15],
+    };
+  }
+
+  /**
+   * Loads the `.env` file to process.env.
+   * @param {string | URL | Buffer | undefined} path
+   */
+  function loadEnvFile(path = undefined) { // Provide optional value so that `loadEnvFile.length` returns 0
+    if (path != null) {
+      getValidatedPath ??= require('internal/fs/utils').getValidatedPath;
+      path = getValidatedPath(path);
+      _loadEnvFile(path);
+    } else {
+      _loadEnvFile();
+    }
+  }
+
+  return {
+    _rawDebug,
+    cpuUsage,
+    threadCpuUsage,
+    resourceUsage,
+    memoryUsage,
+    kill,
+    exit,
+    execve,
+    loadEnvFile,
+  };
+}
+
+const replaceUnderscoresRegex = /_/g;
+const leadingDashesRegex = /^--?/;
+const trailingValuesRegex = /=.*$/;
+
+// This builds the initial process.allowedNodeEnvironmentFlags
+// from data in the config binding.
+function buildAllowedFlags() {
+  const {
+    envSettings: { kAllowedInEnvvar },
+    types: { kBoolean },
+  } = internalBinding('options');
+  const { getCLIOptionsInfo } = require('internal/options');
+  const { options, aliases } = getCLIOptionsInfo();
+
+  const allowedNodeEnvironmentFlags = [];
+  for (const { 0: name, 1: info } of options) {
+    // Bracketed options are internal parser targets. They can be allowed in
+    // NODE_OPTIONS so aliases expand to them, but are not public flags.
+    if (name[0] === '[') continue;
+    if (info.envVarSettings === kAllowedInEnvvar) {
+      ArrayPrototypePush(allowedNodeEnvironmentFlags, name);
+      if (info.type === kBoolean) {
+        const negatedName = `--no-${name.slice(2)}`;
+        ArrayPrototypePush(allowedNodeEnvironmentFlags, negatedName);
+      }
+    }
+  }
+
+  function isAccepted(to) {
+    if (!to.length || to[0] !== '-' || to === '--') return true;
+    const recursiveExpansion = aliases.get(to);
+    if (recursiveExpansion) {
+      if (recursiveExpansion[0] === to)
+        ArrayPrototypeSplice(recursiveExpansion, 0, 1);
+      return ArrayPrototypeEvery(recursiveExpansion, isAccepted);
+    }
+    return options.get(to).envVarSettings === kAllowedInEnvvar;
+  }
+  for (const { 0: from, 1: expansion } of aliases) {
+    if (ArrayPrototypeEvery(expansion, isAccepted)) {
+      let canonical = from;
+      if (StringPrototypeEndsWith(canonical, '='))
+        canonical = StringPrototypeSlice(canonical, 0, canonical.length - 1);
+      if (StringPrototypeEndsWith(canonical, ' <arg>'))
+        canonical = StringPrototypeSlice(canonical, 0, canonical.length - 4);
+      ArrayPrototypePush(allowedNodeEnvironmentFlags, canonical);
+    }
+  }
+
+  const trimLeadingDashes =
+    (flag) => StringPrototypeReplace(flag, leadingDashesRegex, '');
+
+  // Save these for comparison against flags provided to
+  // process.allowedNodeEnvironmentFlags.has() which lack leading dashes.
+  const nodeFlags = ArrayPrototypeMap(allowedNodeEnvironmentFlags,
+                                      trimLeadingDashes);
+
+  class NodeEnvironmentFlagsSet extends Set {
+    constructor(array) {
+      super();
+      this[kInternal] = { array };
+    }
+
+    add() {
+      // No-op, `Set` API compatible
+      return this;
+    }
+
+    delete() {
+      // No-op, `Set` API compatible
+      return false;
+    }
+
+    clear() {
+      // No-op, `Set` API compatible
+    }
+
+    has(key) {
+      // This will return `true` based on various possible
+      // permutations of a flag, including present/missing leading
+      // dash(es) and/or underscores-for-dashes.
+      // Strips any values after `=`, inclusive.
+      // TODO(addaleax): It might be more flexible to run the option parser
+      // on a dummy option set and see whether it rejects the argument or
+      // not.
+      if (typeof key === 'string') {
+        key = StringPrototypeReplace(key, replaceUnderscoresRegex, '-');
+        if (RegExpPrototypeExec(leadingDashesRegex, key) !== null) {
+          key = StringPrototypeReplace(key, trailingValuesRegex, '');
+          return ArrayPrototypeIncludes(this[kInternal].array, key);
+        }
+        return ArrayPrototypeIncludes(nodeFlags, key);
+      }
+      return false;
+    }
+
+    entries() {
+      this[kInternal].set ??=
+        new Set(new SafeArrayIterator(this[kInternal].array));
+      return SetPrototypeEntries(this[kInternal].set);
+    }
+
+    forEach(callback, thisArg = undefined) {
+      ArrayPrototypeForEach(
+        this[kInternal].array,
+        (v) => FunctionPrototypeCall(callback, thisArg, v, v, this),
+      );
+    }
+
+    get size() {
+      return this[kInternal].array.length;
+    }
+
+    values() {
+      this[kInternal].set ??=
+        new Set(new SafeArrayIterator(this[kInternal].array));
+      return SetPrototypeValues(this[kInternal].set);
+    }
+  }
+  const flagSetValues = NodeEnvironmentFlagsSet.prototype.values;
+  ObjectDefineProperty(NodeEnvironmentFlagsSet.prototype, SymbolIterator, {
+    __proto__: null,
+    value: flagSetValues,
+  });
+  ObjectDefineProperty(NodeEnvironmentFlagsSet.prototype, 'keys', {
+    __proto__: null,
+    value: flagSetValues,
+  });
+
+  ObjectFreeze(NodeEnvironmentFlagsSet.prototype.constructor);
+  ObjectFreeze(NodeEnvironmentFlagsSet.prototype);
+
+  return ObjectFreeze(new NodeEnvironmentFlagsSet(
+    allowedNodeEnvironmentFlags,
+  ));
+}
+
+// Lazy load internal/trace_events_async_hooks only if the async_hooks
+// trace event category is enabled.
+let traceEventsAsyncHook;
+// Dynamically enable/disable the traceEventsAsyncHook
+function toggleTraceCategoryState(asyncHooksEnabled) {
+  if (asyncHooksEnabled) {
+    traceEventsAsyncHook ||= require('internal/trace_events_async_hooks').createHook();
+    traceEventsAsyncHook.enable();
+  } else if (traceEventsAsyncHook) {
+    traceEventsAsyncHook.disable();
+  }
+}
+
+const { arch, platform, version } = process;
+
+let refSymbol;
+function ref(maybeRefable) {
+  if (maybeRefable == null) return;
+  const fn = maybeRefable[refSymbol ??= SymbolFor('nodejs.ref')] || maybeRefable.ref;
+  if (typeof fn === 'function') FunctionPrototypeCall(fn, maybeRefable);
+}
+
+let unrefSymbol;
+function unref(maybeRefable) {
+  if (maybeRefable == null) return;
+  const fn = maybeRefable[unrefSymbol ??= SymbolFor('nodejs.unref')] || maybeRefable.unref;
+  if (typeof fn === 'function') FunctionPrototypeCall(fn, maybeRefable);
+}
+
+module.exports = {
+  toggleTraceCategoryState,
+  buildAllowedFlags,
+  wrapProcessMethods,
+  hrtime,
+  hrtimeBigInt,
+  arch,
+  platform,
+  version,
+  ref,
+  unref,
+};
+         'use strict';
+
+const {
+  ObjectFreeze,
+} = primordials;
+
+const permission = internalBinding('permission');
+const { validateString, validateBuffer } = require('internal/validators');
+const { Buffer } = require('buffer');
+const { isBuffer } = Buffer;
+
+let _permission;
+
+module.exports = ObjectFreeze({
+  __proto__: null,
+  isEnabled() {
+    if (_permission === undefined) {
+      const { getOptionValue } = require('internal/options');
+      _permission = getOptionValue('--permission');
+    }
+    return _permission;
+  },
+  has(scope, reference) {
+    validateString(scope, 'scope');
+    if (reference != null) {
+      // TODO: add support for WHATWG URLs and Uint8Arrays.
+      if (isBuffer(reference)) {
+        validateBuffer(reference, 'reference');
+      } else {
+        validateString(reference, 'reference');
+      }
+    }
+
+    return permission.has(scope, reference);
+  },
+  drop(scope, reference) {
+    validateString(scope, 'scope');
+    if (reference != null) {
+      if (isBuffer(reference)) {
+        validateBuffer(reference, 'reference');
+      } else {
+        validateString(reference, 'reference');
+      }
+    }
+
+    permission.drop(scope, reference);
+  },
+  availableFlags() {
+    return [
+      '--allow-fs-read',
+      '--allow-fs-write',
+      '--allow-addons',
+      '--allow-child-process',
+      '--allow-inspector',
+      '--allow-wasi',
+      '--allow-worker',
+      '--allow-openssl-store',
+    ];
+  },
+});
+        'use strict';
+
+const {
+  ArrayPrototypeForEach,
+  Date,
+  DatePrototypeGetDate,
+  DatePrototypeGetFullYear,
+  DatePrototypeGetHours,
+  DatePrototypeGetMinutes,
+  DatePrototypeGetMonth,
+  DatePrototypeGetSeconds,
+  NumberParseInt,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  String,
+  globalThis,
+} = primordials;
+
+const {
+  getOptionValue,
+  refreshOptions,
+  getEmbedderOptions,
+} = require('internal/options');
+const {
+  exposeLazyInterfaces,
+  defineReplaceableLazyAttribute,
+  setupCoverageHooks,
+  emitExperimentalWarning,
+  deprecate,
+} = require('internal/util');
+
+const {
+  ERR_MISSING_OPTION,
+  ERR_ACCESS_DENIED,
+} = require('internal/errors').codes;
+const assert = require('internal/assert');
+const {
+  namespace: {
+    addSerializeCallback,
+    isBuildingSnapshot,
+  },
+  runDeserializeCallbacks,
+} = require('internal/v8/startup_snapshot');
+
+function prepareMainThreadExecution(expandArgv1 = false, initializeModules = true) {
+  return prepareExecution({
+    expandArgv1,
+    initializeModules,
+    isMainThread: true,
+    shouldSpawnLoaderHookWorker: initializeModules,
+    shouldPreloadModules: initializeModules,
+  });
+}
+
+function prepareTestRunnerMainExecution(loadUserModules = true) {
+  return prepareExecution({
+    expandArgv1: false,
+    initializeModules: true,
+    isMainThread: true,
+    shouldSpawnLoaderHookWorker: loadUserModules,
+    shouldPreloadModules: loadUserModules,
+  });
+}
+
+function prepareWorkerThreadExecution() {
+  prepareExecution({
+    expandArgv1: false,
+    isMainThread: false,
+    // Module loader initialization in workers are delayed until the worker thread
+    // is ready for execution.
+    initializeModules: false,
+    shouldSpawnLoaderHookWorker: false,
+    shouldPreloadModules: false,
+  });
+}
+
+function prepareShadowRealmExecution() {
+  // Patch the process object with legacy properties and normalizations.
+  // Do not expand argv1 as it is not available in ShadowRealm.
+  patchProcessObject(false);
+  setupDebugEnv();
+
+  // Disable custom loaders in ShadowRealm.
+  initializeModuleLoaders({ shouldSpawnLoaderHookWorker: false, shouldPreloadModules: false });
+  const {
+    privateSymbols: {
+      host_defined_option_symbol,
+    },
+  } = internalBinding('util');
+  const {
+    vm_dynamic_import_default_internal,
+  } = internalBinding('symbols');
+
+  // For ShadowRealm.prototype.importValue(), the referrer name is
+  // always null, so the native ImportModuleDynamically() callback would
+  // always fallback to look up the host-defined option from the
+  // global object using host_defined_option_symbol. Using
+  // vm_dynamic_import_default_internal as the host-defined option
+  // instructs the JS-land importModuleDynamicallyCallback() to
+  // proxy the request to defaultImportModuleDynamically().
+  globalThis[host_defined_option_symbol] =
+    vm_dynamic_import_default_internal;
+}
+
+function prepareExecution(options) {
+  const { expandArgv1, initializeModules, isMainThread, shouldSpawnLoaderHookWorker, shouldPreloadModules } = options;
+
+  refreshRuntimeOptions();
+
+  // Patch the process object and get the resolved main entry point.
+  const mainEntry = patchProcessObject(expandArgv1);
+  setupTraceCategoryState();
+  setupInspectorHooks();
+  setupNetworkInspection();
+  setupNavigator();
+  setupWarningHandler();
+  setupSQLite();
+  setupStreamIter();
+  setupQuic();
+  setupWebStorage();
+  setupWebsocket();
+  setupEventsource();
+  setupCodeCoverage();
+  setupDebugEnv();
+  // Process initial diagnostic reporting configuration, if present.
+  initializeReport();
+
+  setupDiagnosticsChannel(isMainThread);
+
+  // Load permission system API
+  initializePermission();
+
+  initializeSourceMapsHandlers();
+  initializeDeprecations();
+
+  initializeConfigFileSupport();
+
+  require('internal/dns/utils').initializeDns();
+
+  if (isMainThread) {
+    assert(internalBinding('worker').isMainThread);
+    // Worker threads will get the manifest in the message handler.
+
+    // Print stack trace on `SIGINT` if option `--trace-sigint` presents.
+    setupStacktracePrinterOnSigint();
+    initializeReportSignalHandlers();  // Main-thread-only.
+    initializeHeapSnapshotSignalHandlers();
+    // If the process is spawned with env NODE_CHANNEL_FD, it's probably
+    // spawned by our child_process module, then initialize IPC.
+    // This attaches some internal event listeners and creates:
+    // process.send(), process.channel, process.connected,
+    // process.disconnect().
+    setupChildProcessIpcChannel();
+    // If this is a worker in cluster mode, start up the communication
+    // channel. This needs to be done before any user code gets executed
+    // (including preload modules).
+    initializeClusterIPC();
+
+    // TODO(joyeecheung): do this for worker threads as well.
+    runDeserializeCallbacks();
+  } else {
+    assert(!internalBinding('worker').isMainThread);
+    // The setup should be called in LOAD_SCRIPT message handler.
+    assert(!initializeModules);
+  }
+
+  const { initializeExtensionFormatMap } = require('internal/modules/esm/get_format');
+  initializeExtensionFormatMap();
+
+  setupVmModules();
+  if (initializeModules) {
+    initializeModuleLoaders({ shouldSpawnLoaderHookWorker, shouldPreloadModules });
+  }
+
+  // This has to be done after the user module loader is initialized,
+  // in case undici is externalized.
+  setupHttpProxy();
+
+  return mainEntry;
+}
+
+function setupVmModules() {
+  // Patch the vm module when --experimental-vm-modules is on.
+  // Please update the comments in vm.js when this block changes.
+  // TODO(joyeecheung): move this to vm.js?
+  if (getOptionValue('--experimental-vm-modules')) {
+    const {
+      Module, SourceTextModule, SyntheticModule,
+    } = require('internal/vm/module');
+    const vm = require('vm');
+    vm.Module = Module;
+    vm.SourceTextModule = SourceTextModule;
+    vm.SyntheticModule = SyntheticModule;
+  }
+}
+
+function setupHttpProxy() {
+  // This normalized from both --use-env-proxy and NODE_USE_ENV_PROXY settings.
+  if (!getOptionValue('--use-env-proxy')) {
+    return;
+  }
+  if (!process.env.HTTP_PROXY && !process.env.HTTPS_PROXY &&
+      !process.env.http_proxy && !process.env.https_proxy) {
+    return;
+  }
+
+  const { setGlobalDispatcher, EnvHttpProxyAgent } = require('internal/deps/undici/undici');
+  const envHttpProxyAgent = new EnvHttpProxyAgent();
+  setGlobalDispatcher(envHttpProxyAgent);
+  // For fetch, we need to set the global dispatcher from here.
+  // For http/https agents, we'll configure the global agent when they are
+  // actually created, in lib/_http_agent.js and lib/https.js.
+  // TODO(joyeecheung): This is currently guarded with NODE_USE_ENV_PROXY and --use-env-proxy.
+  // Investigate whether it's possible to enable it by default without stepping on other
+  // existing libraries that sets the global dispatcher or monkey patches the global agent.
+}
+
+function initializeModuleLoaders(options) {
+  const { shouldSpawnLoaderHookWorker, shouldPreloadModules } = options;
+  // Initialize certain special module.Module properties and the CJS conditions.
+  const { initializeCJS } = require('internal/modules/cjs/loader');
+  initializeCJS();
+  // Initialize the ESM loader and a few module callbacks.
+  // If shouldSpawnLoaderHookWorker is true, later when the ESM loader is instantiated on-demand,
+  // it will spawn a loader worker thread to handle async custom loader hooks.
+  const { initializeESM } = require('internal/modules/esm/utils');
+  initializeESM(shouldSpawnLoaderHookWorker);
+
+  const {
+    hasStartedUserCJSExecution,
+    hasStartedUserESMExecution,
+  } = require('internal/modules/helpers');
+  // At this point, no user module has been executed yet.
+  assert(!hasStartedUserCJSExecution());
+  assert(!hasStartedUserESMExecution());
+
+  if (getEmbedderOptions().hasEmbedderPreload) {
+    runEmbedderPreload();
+  }
+  // Do not enable preload modules if custom loaders are disabled.
+  // For example, loader workers are responsible for doing this themselves.
+  // And preload modules are not supported in ShadowRealm as well.
+  if (shouldPreloadModules) {
+    loadPreloadModules();
+  }
+  // Need to be done after --require setup.
+  initializeFrozenIntrinsics();
+}
+
+function refreshRuntimeOptions() {
+  refreshOptions();
+}
+
+/**
+ * Patch the process object with legacy properties and normalizations.
+ * Replace `process.argv[0]` with `process.execPath`, preserving the original `argv[0]` value as `process.argv0`.
+ * Replace `process.argv[1]` with the resolved absolute file path of the entry point, if found.
+ * @param {boolean} expandArgv1 - Whether to replace `process.argv[1]` with the resolved absolute file path of
+ *   the main entry point.
+ * @returns {string}
+ */
+function patchProcessObject(expandArgv1) {
+  const binding = internalBinding('process_methods');
+  binding.patchProcessObject(process);
+
+  // Since we replace process.argv[0] below, preserve the original value in case the user needs it.
+  ObjectDefineProperty(process, 'argv0', {
+    __proto__: null,
+    enumerable: true,
+    // Only set it to true during snapshot building.
+    configurable: isBuildingSnapshot(),
+    value: process.argv[0],
+  });
+
+  process.exitCode = undefined;
+  process._exiting = false;
+  process.argv[0] = process.execPath;
+
+  /** @type {string} */
+  let mainEntry;
+  // If requested, update process.argv[1] to replace whatever the user provided with the resolved absolute file path of
+  // the entry point.
+  if (expandArgv1 && process.argv[1] && process.argv[1][0] !== '-') {
+    // Expand process.argv[1] into a full path.
+    const path = require('path');
+    try {
+      mainEntry = path.resolve(process.argv[1]);
+      process.argv[1] = mainEntry;
+    } catch {
+      // Continue regardless of error.
+    }
+  }
+
+  // We need to initialize the global console here again with process.stdout
+  // and friends for snapshot deserialization.
+  const globalConsole = require('internal/console/global');
+  const { initializeGlobalConsole } = require('internal/console/constructor');
+  initializeGlobalConsole(globalConsole);
+
+  // TODO(joyeecheung): most of these should be deprecated and removed,
+  // except some that we need to be able to mutate during run time.
+  addReadOnlyProcessAlias('_eval', '--eval');
+  addReadOnlyProcessAlias('_print_eval', '--print');
+  addReadOnlyProcessAlias('_syntax_check_only', '--check');
+  addReadOnlyProcessAlias('_forceRepl', '--interactive');
+  addReadOnlyProcessAlias('_preload_modules', '--require');
+  addReadOnlyProcessAlias('noDeprecation', '--no-deprecation');
+  addReadOnlyProcessAlias('noProcessWarnings', '--no-warnings');
+  addReadOnlyProcessAlias('traceProcessWarnings', '--trace-warnings');
+  addReadOnlyProcessAlias('throwDeprecation', '--throw-deprecation');
+  addReadOnlyProcessAlias('profProcess', '--prof-process');
+  addReadOnlyProcessAlias('traceDeprecation', '--trace-deprecation');
+  addReadOnlyProcessAlias('_breakFirstLine', '--inspect-brk', false);
+  addReadOnlyProcessAlias('_breakNodeFirstLine', '--inspect-brk-node', false);
+
+  return mainEntry;
+}
+
+function addReadOnlyProcessAlias(name, option, enumerable = true) {
+  const value = getOptionValue(option);
+  if (value) {
+    ObjectDefineProperty(process, name, {
+      __proto__: null,
+      writable: false,
+      configurable: true,
+      enumerable,
+      value,
+    });
+  }
+}
+
+function setupWarningHandler() {
+  const {
+    onWarning,
+    resetForSerialization,
+  } = require('internal/process/warning');
+  if (getOptionValue('--warnings') &&
+    process.env.NODE_NO_WARNINGS !== '1') {
+    process.on('warning', onWarning);
+
+    // The code above would add the listener back during deserialization,
+    // if applicable.
+    if (isBuildingSnapshot()) {
+      addSerializeCallback(() => {
+        process.removeListener('warning', onWarning);
+        resetForSerialization();
+      });
+    }
+  }
+}
+
+// https://websockets.spec.whatwg.org/
+function setupWebsocket() {
+  if (getOptionValue('--no-experimental-websocket')) {
+    delete globalThis.WebSocket;
+    delete globalThis.CloseEvent;
+  }
+}
+
+// https://html.spec.whatwg.org/multipage/server-sent-events.html
+function setupEventsource() {
+  if (!getOptionValue('--experimental-eventsource')) {
+    delete globalThis.EventSource;
+  }
+}
+
+// TODO(aduh95): move this to internal/bootstrap/web/* when the CLI flag is
+//               removed.
+function setupNavigator() {
+  if (getEmbedderOptions().noBrowserGlobals ||
+      getOptionValue('--no-experimental-global-navigator')) {
+    return;
+  }
+
+  // https://html.spec.whatwg.org/multipage/system-state.html#the-navigator-object
+  exposeLazyInterfaces(globalThis, 'internal/navigator', ['Navigator']);
+  defineReplaceableLazyAttribute(globalThis, 'internal/navigator', ['navigator'], false);
+}
+
+function setupSQLite() {
+  if (getOptionValue('--no-experimental-sqlite')) {
+    return;
+  }
+
+  const { BuiltinModule } = require('internal/bootstrap/realm');
+  BuiltinModule.allowRequireByUsers('sqlite');
+}
+
+function initializeConfigFileSupport() {
+  if (getOptionValue('--experimental-config-file')) {
+    emitExperimentalWarning('--experimental-config-file');
+  }
+}
+
+function setupStreamIter() {
+  if (!getOptionValue('--experimental-stream-iter')) {
+    return;
+  }
+
+  const { BuiltinModule } = require('internal/bootstrap/realm');
+  BuiltinModule.allowRequireByUsers('stream/iter');
+  BuiltinModule.allowRequireByUsers('zlib/iter');
+}
+
+function setupQuic() {
+  if (!getOptionValue('--experimental-quic')) {
+    return;
+  }
+
+  const { BuiltinModule } = require('internal/bootstrap/realm');
+  BuiltinModule.allowRequireByUsers('quic');
+}
+
+function setupWebStorage() {
+  if (getEmbedderOptions().noBrowserGlobals ||
+      !getOptionValue('--experimental-webstorage')) {
+    return;
+  }
+
+  // https://html.spec.whatwg.org/multipage/webstorage.html#webstorage
+  exposeLazyInterfaces(globalThis, 'internal/webstorage', ['Storage']);
+  defineReplaceableLazyAttribute(globalThis, 'internal/webstorage', [
+    'localStorage', 'sessionStorage',
+  ]);
+}
+
+function setupCodeCoverage() {
+  // Resolve the coverage directory to an absolute path, and
+  // overwrite process.env so that the original path gets passed
+  // to child processes even when they switch cwd. Don't do anything if the
+  // --experimental-test-coverage flag is present, as the test runner will
+  // handle coverage.
+  if (process.env.NODE_V8_COVERAGE &&
+      !getOptionValue('--experimental-test-coverage')) {
+    process.env.NODE_V8_COVERAGE =
+      setupCoverageHooks(process.env.NODE_V8_COVERAGE);
+  }
+}
+
+function setupStacktracePrinterOnSigint() {
+  if (!getOptionValue('--trace-sigint')) {
+    return;
+  }
+  require('internal/util/trace_sigint').setTraceSigInt(true);
+}
+
+function initializeReport() {
+  ObjectDefineProperty(process, 'report', {
+    __proto__: null,
+    enumerable: true,
+    configurable: true,
+    get() {
+      const { report } = require('internal/process/report');
+      return report;
+    },
+  });
+}
+
+function setupDebugEnv() {
+  require('internal/util/debuglog').initializeDebugEnv(process.env.NODE_DEBUG);
+  if (getOptionValue('--expose-internals')) {
+    require('internal/bootstrap/realm').BuiltinModule.exposeInternals();
+  }
+}
+
+// This has to be called after initializeReport() is called
+function initializeReportSignalHandlers() {
+  if (getOptionValue('--report-on-signal')) {
+    const { addSignalHandler } = require('internal/process/report');
+    addSignalHandler();
+  }
+}
+
+function initializeHeapSnapshotSignalHandlers() {
+  const signal = getOptionValue('--heapsnapshot-signal');
+  const diagnosticDir = getOptionValue('--diagnostic-dir');
+
+  if (!signal)
+    return;
+
+  require('internal/validators').validateSignalName(signal);
+  const { writeHeapSnapshot } = require('v8');
+
+  function doWriteHeapSnapshot() {
+    const heapSnapshotFilename = getHeapSnapshotFilename(diagnosticDir);
+    writeHeapSnapshot(heapSnapshotFilename);
+  }
+  process.on(signal, doWriteHeapSnapshot);
+
+  // The code above would add the listener back during deserialization,
+  // if applicable.
+  if (isBuildingSnapshot()) {
+    addSerializeCallback(() => {
+      process.removeListener(signal, doWriteHeapSnapshot);
+    });
+  }
+}
+
+function setupTraceCategoryState() {
+  const { isTraceCategoryEnabled } = internalBinding('trace_events');
+  const { toggleTraceCategoryState } = require('internal/process/per_thread');
+  toggleTraceCategoryState(isTraceCategoryEnabled('node.async_hooks'));
+}
+
+function setupInspectorHooks() {
+  // If Debugger.setAsyncCallStackDepth is sent during bootstrap,
+  // we cannot immediately call into JS to enable the hooks, which could
+  // interrupt the JS execution of bootstrap. So instead we save the
+  // notification in the inspector agent if it's sent in the middle of
+  // bootstrap, and process the notification later here.
+  if (internalBinding('config').hasInspector) {
+    const {
+      enable,
+      disable,
+    } = require('internal/inspector_async_hook');
+    internalBinding('inspector').registerAsyncHook(enable, disable);
+  }
+}
+
+function setupNetworkInspection() {
+  if (internalBinding('config').hasInspector && getOptionValue('--experimental-network-inspection')) {
+    const {
+      enable,
+      disable,
+    } = require('internal/inspector_network_tracking');
+    internalBinding('inspector').setupNetworkTracking(enable, disable);
+  }
+}
+
+// In general deprecations are initialized wherever the APIs are implemented,
+// this is used to deprecate APIs implemented in C++ where the deprecation
+// utilities are not easily accessible.
+function initializeDeprecations() {
+  const pendingDeprecation = getOptionValue('--pending-deprecation');
+
+  // DEP0103: access to `process.binding('util').isX` type checkers
+  // TODO(addaleax): Turn into a full runtime deprecation.
+  const utilBinding = internalBinding('util');
+  const types = require('internal/util/types');
+  for (const name of [
+    'isArrayBuffer',
+    'isArrayBufferView',
+    'isAsyncFunction',
+    'isDataView',
+    'isDate',
+    'isExternal',
+    'isMap',
+    'isMapIterator',
+    'isNativeError',
+    'isPromise',
+    'isRegExp',
+    'isSet',
+    'isSetIterator',
+    'isTypedArray',
+    'isUint8Array',
+    'isAnyArrayBuffer',
+  ]) {
+    utilBinding[name] = pendingDeprecation ?
+      deprecate(types[name],
+                'Accessing native typechecking bindings of Node ' +
+                'directly is deprecated. ' +
+                `Please use \`util.types.${name}\` instead.`,
+                'DEP0103') :
+      types[name];
+  }
+
+  // TODO(joyeecheung): this is a legacy property exposed to process.
+  // Now that we use the config binding to carry this information, remove
+  // it from the process. We may consider exposing it properly in
+  // process.features.
+  const { noBrowserGlobals } = internalBinding('config');
+  if (noBrowserGlobals) {
+    ObjectDefineProperty(process, '_noBrowserGlobals', {
+      __proto__: null,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+      value: noBrowserGlobals,
+    });
+  }
+
+  if (pendingDeprecation) {
+    process.binding = deprecate(process.binding,
+                                'process.binding() is deprecated. ' +
+                                'Please use public APIs instead.', 'DEP0111');
+
+    process._tickCallback = deprecate(process._tickCallback,
+                                      'process._tickCallback() is deprecated',
+                                      'DEP0134');
+  }
+}
+
+function setupChildProcessIpcChannel() {
+  if (process.env.NODE_CHANNEL_FD) {
+    const fd = NumberParseInt(process.env.NODE_CHANNEL_FD, 10);
+    assert(fd >= 0);
+
+    // Make sure it's not accidentally inherited by child processes.
+    delete process.env.NODE_CHANNEL_FD;
+
+    const serializationMode =
+      process.env.NODE_CHANNEL_SERIALIZATION_MODE || 'json';
+    delete process.env.NODE_CHANNEL_SERIALIZATION_MODE;
+
+    require('child_process')._forkChild(fd, serializationMode);
+    assert(process.send);
+  }
+}
+
+function initializeClusterIPC() {
+  if (process.argv[1] && process.env.NODE_UNIQUE_ID) {
+    const cluster = require('cluster');
+    cluster._setupWorker();
+    // Make sure it's not accidentally inherited by child processes.
+    delete process.env.NODE_UNIQUE_ID;
+  }
+}
+
+function setupDiagnosticsChannel(isMainThread) {
+  // Re-link native channels after snapshot deserialization since
+  // JS references are cleared during serialization.
+  // Keep this callback in sync with the initial registration in
+  // lib/diagnostics_channel.js.
+  const dc = require('diagnostics_channel');
+  const dc_binding = internalBinding('diagnostics_channel');
+  dc_binding.linkNativeChannel((name, index) => {
+    const channel = dc.channel(name);
+    channel._index = index;
+    dc_binding.subscribers[index] =
+      (channel._subscribers?.length || 0) +
+      (channel._stores?.size || 0);
+    return channel;
+  });
+  if (isMainThread &&
+      process.versions.openssl !== undefined &&
+      getOptionValue('--enable-fips-indicator-events')) {
+    internalBinding('crypto').setupFipsIndicatorChannel();
+  }
+}
+
+function initializePermission() {
+  const permission = getOptionValue('--permission') || getOptionValue('--permission-audit');
+  if (permission) {
+    process.binding = function binding(_module) {
+      throw new ERR_ACCESS_DENIED('process.binding');
+    };
+    // Guarantee path module isn't monkey-patched to bypass permission model
+    ObjectFreeze(require('path'));
+    const { has, drop } = require('internal/process/permission');
+    const warnFlags = [
+      { flag: '--allow-addons', enabled: true, code: 'PERM0001' },
+      { flag: '--allow-child-process', enabled: true, code: 'PERM0002' },
+      { flag: '--allow-inspector', enabled: true, code: 'PERM0004' },
+      { flag: '--allow-wasi', enabled: true, code: 'PERM0005' },
+      { flag: '--allow-worker', enabled: true, code: 'PERM0006' },
+      { flag: '--allow-openssl-store', enabled: true, code: 'PERM0007' },
+    ];
+    for (const { flag, enabled, code } of warnFlags) {
+      if (enabled && getOptionValue(flag)) {
+        process.emitWarning(
+          `The flag ${flag} must be used with extreme caution. ` +
+        'It could invalidate the permission model.', 'SecurityWarning', code);
+      }
+    }
+    const warnCommaFlags = [
+      '--allow-fs-read',
+      '--allow-fs-write',
+    ];
+    for (const flag of warnCommaFlags) {
+      const value = getOptionValue(flag);
+      if (value.length === 1 && value[0].includes(',')) {
+        process.emitWarning(
+          `The ${flag} CLI flag has changed. ` +
+        'Passing a comma-separated list of paths is no longer valid. ' +
+        'Documentation can be found at ' +
+        'https://nodejs.org/api/permissions.html#file-system-permissions',
+          'Warning',
+        );
+      }
+    }
+
+    ObjectDefineProperty(process, 'permission', {
+      __proto__: null,
+      enumerable: true,
+      configurable: false,
+      value: {
+        has,
+        drop,
+      },
+    });
+  } else {
+    const { availableFlags } = require('internal/process/permission');
+    ArrayPrototypeForEach(availableFlags(), (flag) => {
+      const value = getOptionValue(flag);
+      if (value.length) {
+        throw new ERR_MISSING_OPTION('--permission');
+      }
+    });
+  }
+}
+
+function initializeSourceMapsHandlers() {
+  const {
+    setSourceMapsSupport,
+  } = require('internal/source_map/source_map_cache');
+  const enabled = getOptionValue('--enable-source-maps');
+  setSourceMapsSupport(enabled, {
+    __proto__: null,
+    // TODO(legendecas): In order to smoothly improve the source map support,
+    // skip source maps in node_modules and generated code with
+    // `--enable-source-maps` in a semver major version.
+    nodeModules: enabled,
+    generatedCode: enabled,
+  });
+}
+
+function initializeFrozenIntrinsics() {
+  if (getOptionValue('--frozen-intrinsics')) {
+    emitExperimentalWarning('Frozen intristics');
+    require('internal/freeze_intrinsics')();
+  }
+}
+
+function runEmbedderPreload() {
+  internalBinding('mksnapshot').runEmbedderPreload(process, require);
+}
+
+function loadPreloadModules() {
+  // For user code, we preload modules if `-r` is passed
+  const preloadModules = getOptionValue('--require');
+  if (preloadModules && preloadModules.length > 0) {
+    const {
+      Module: {
+        _preloadModules,
+      },
+    } = require('internal/modules/cjs/loader');
+    _preloadModules(preloadModules);
+  }
+}
+
+function markBootstrapComplete() {
+  internalBinding('performance').markBootstrapComplete();
+}
+
+// Sequence number for diagnostic filenames
+let sequenceNumOfheapSnapshot = 0;
+
+// To generate the HeapSnapshotFilename while using custom diagnosticDir
+function getHeapSnapshotFilename(diagnosticDir) {
+  if (!diagnosticDir) return undefined;
+
+  const date = new Date();
+
+  const year = DatePrototypeGetFullYear(date);
+  const month = String(DatePrototypeGetMonth(date) + 1).padStart(2, '0');
+  const day = String(DatePrototypeGetDate(date)).padStart(2, '0');
+  const hours = String(DatePrototypeGetHours(date)).padStart(2, '0');
+  const minutes = String(DatePrototypeGetMinutes(date)).padStart(2, '0');
+  const seconds = String(DatePrototypeGetSeconds(date)).padStart(2, '0');
+
+  const dateString = `${year}${month}${day}`;
+  const timeString = `${hours}${minutes}${seconds}`;
+  const pid = process.pid;
+  const threadId = internalBinding('worker').threadId;
+  const fileSequence = (++sequenceNumOfheapSnapshot).toString().padStart(3, '0');
+
+  return `${diagnosticDir}/Heap.${dateString}.${timeString}.${pid}.${threadId}.${fileSequence}.heapsnapshot`;
+}
+
+module.exports = {
+  initializeModuleLoaders,
+  prepareMainThreadExecution,
+  prepareWorkerThreadExecution,
+  prepareShadowRealmExecution,
+  prepareTestRunnerMainExecution,
+  markBootstrapComplete,
+  loadPreloadModules,
+  initializeFrozenIntrinsics,
+};
+               'use strict';
+
+const {
+  Error,
+  ObjectPrototypeHasOwnProperty,
+  SafeMap,
+  SafeWeakMap,
+} = primordials;
+
+const FixedQueue = require('internal/fixed_queue');
+
+const {
+  tickInfo,
+  promiseRejectEvents: {
+    kPromiseRejectWithNoHandler,
+    kPromiseHandlerAddedAfterReject,
+    kPromiseRejectAfterResolved,
+    kPromiseResolveAfterResolved,
+  },
+  setPromiseRejectCallback,
+} = internalBinding('task_queue');
+
+const { deprecate } = require('internal/util');
+
+const {
+  noSideEffectsToString,
+  triggerUncaughtException,
+  exitCodes: { kGenericUserError },
+} = internalBinding('errors');
+
+const {
+  pushAsyncContext,
+  popAsyncContext,
+  symbols: {
+    async_id_symbol: kAsyncIdSymbol,
+    trigger_async_id_symbol: kTriggerAsyncIdSymbol,
+  },
+} = require('internal/async_hooks');
+const { isErrorStackTraceLimitWritable } = require('internal/errors');
+
+const AsyncContextFrame = require('internal/async_context_frame');
+
+// *Must* match Environment::TickInfo::Fields in src/env.h.
+const kHasRejectionToWarn = 1;
+
+// By default true because in cases where process is not a global
+// it is not possible to determine if the user has added a listener
+// to the process object.
+let hasMultipleResolvesListener = true;
+
+if (process.on) {
+  hasMultipleResolvesListener = process.listenerCount('multipleResolves') !== 0;
+
+  process.on('newListener', (eventName) => {
+    if (eventName === 'multipleResolves') {
+      hasMultipleResolvesListener = true;
+    }
+  });
+
+  process.on('removeListener', (eventName) => {
+    if (eventName === 'multipleResolves') {
+      hasMultipleResolvesListener = process.listenerCount('multipleResolves') !== 0;
+    }
+  });
+}
+
+/**
+ * Errors & Warnings
+ */
+
+class UnhandledPromiseRejection extends Error {
+  code = 'ERR_UNHANDLED_REJECTION';
+  name = 'UnhandledPromiseRejection';
+  /**
+   * @param {Error} reason
+   */
+  constructor(reason) {
+    super('This error originated either by throwing inside of an ' +
+    'async function without a catch block, or by rejecting a promise which ' +
+    'was not handled with .catch(). The promise rejected with the reason "' +
+    noSideEffectsToString(reason) + '".');
+  }
+}
+
+class UnhandledPromiseRejectionWarning extends Error {
+  name = 'UnhandledPromiseRejectionWarning';
+  /**
+   * @param {number} uid
+   */
+  constructor(uid) {
+    const message = 'Unhandled promise rejection. This error originated either by ' +
+    'throwing inside of an async function without a catch block, ' +
+    'or by rejecting a promise which was not handled with .catch(). ' +
+    'To terminate the node process on unhandled promise ' +
+    'rejection, use the CLI flag `--unhandled-rejections=strict` (see ' +
+    'https://nodejs.org/api/cli.html#cli_unhandled_rejections_mode). ' +
+    `(rejection id: ${uid})`;
+
+    // UnhandledPromiseRejectionWarning will get the stack trace from the
+    // reason, so we can disable the stack trace limit temporarily for better
+    // performance.
+    if (isErrorStackTraceLimitWritable()) {
+      const stackTraceLimit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 0;
+      super(message);
+      Error.stackTraceLimit = stackTraceLimit;
+    } else {
+      super(message);
+    }
+  }
+}
+
+class PromiseRejectionHandledWarning extends Error {
+  name = 'PromiseRejectionHandledWarning';
+
+  /**
+   * @param {number} uid
+   */
+  constructor(uid) {
+    super(`Promise rejection was handled asynchronously (rejection id: ${uid})`);
+    this.id = uid;
+  }
+}
+
+/**
+ * @typedef PromiseInfo
+ * @property {*} reason the reason for the rejection
+ * @property {number} uid the unique id of the promise
+ * @property {boolean} warned whether the rejection has been warned
+ * @property {object} [domain] the domain the promise was created in
+ */
+
+/**
+ * @type {WeakMap<Promise, PromiseInfo>}
+ */
+const maybeUnhandledPromises = new SafeWeakMap();
+
+/**
+ * Using a Mp causes the promise to be referenced at least for one tick.
+ * @type {Map<Promise, PromiseInfo>}
+ */
+let pendingUnhandledRejections = new SafeMap();
+
+/**
+ * @type {import('internal/fixed_queue')<{promise: Promise, warning: Error}>}
+ */
+const asyncHandledRejections = new FixedQueue();
+
+/**
+ * @type {number}
+ */
+let lastPromiseId = 0;
+
+/**
+ * @param {boolean} value
+ */
+function setHasRejectionToWarn(value) {
+  tickInfo[kHasRejectionToWarn] = value ? 1 : 0;
+}
+
+/**
+ * @returns {boolean}
+ */
+function hasRejectionToWarn() {
+  return tickInfo[kHasRejectionToWarn] === 1;
+}
+
+/**
+ * @param {string|Error} obj
+ * @returns {obj is Error}
+ */
+function isErrorLike(obj) {
+  return typeof obj === 'object' &&
+         obj !== null &&
+         ObjectPrototypeHasOwnProperty(obj, 'stack');
+}
+
+/**
+ * @param {0|1|2|3} type
+ * @param {Promise} promise
+ * @param {Error} reason
+ */
+function promiseRejectHandler(type, promise, reason) {
+  if (unhandledRejectionsMode === undefined) {
+    unhandledRejectionsMode = getUnhandledRejectionsMode();
+  }
+  switch (type) {
+    case kPromiseRejectWithNoHandler: // 0
+      unhandledRejection(promise, reason);
+      break;
+    case kPromiseHandlerAddedAfterReject: // 1
+      handledRejection(promise);
+      break;
+    case kPromiseRejectAfterResolved: // 2
+      if (hasMultipleResolvesListener) {
+        resolveErrorReject(promise, reason);
+      }
+      break;
+    case kPromiseResolveAfterResolved: // 3
+      if (hasMultipleResolvesListener) {
+        resolveErrorResolve(promise, reason);
+      }
+      break;
+  }
+}
+
+const multipleResolvesDeprecate = deprecate(
+  () => {},
+  'The multipleResolves event has been deprecated.',
+  'DEP0160',
+);
+
+/**
+ * @param {Promise} promise
+ * @param {Error} reason
+ */
+function resolveErrorResolve(promise, reason) {
+  // We have to wrap this in a next tick. Otherwise the error could be caught by
+  // the executed promise.
+  process.nextTick(() => {
+    // Emit the multipleResolves event.
+    // This is a deprecated event, so we have to check if it's being listened to.
+    if (process.emit('multipleResolves', 'resolve', promise, reason)) {
+      // If the event is being listened to, emit a deprecation warning.
+      multipleResolvesDeprecate();
+    }
+  });
+}
+
+/**
+ * @param {Promise} promise
+ * @param {Error} reason
+ */
+function resolveErrorReject(promise, reason) {
+  // We have to wrap this in a next tick. Otherwise the error could be caught by
+  // the executed promise.
+  process.nextTick(() => {
+    if (process.emit('multipleResolves', 'reject', promise, reason)) {
+      multipleResolvesDeprecate();
+    }
+  });
+}
+
+/**
+ * @param {Promise} promise
+ * @param {PromiseInfo} promiseInfo
+ * @returns {boolean}
+ */
+const emitUnhandledRejection = (promise, promiseInfo) => {
+  return promiseInfo.domain ?
+    promiseInfo.domain.emit('error', promiseInfo.reason) :
+    process.emit('unhandledRejection', promiseInfo.reason, promise);
+};
+
+/**
+ * @param {Promise} promise
+ * @param {Error} reason
+ */
+function unhandledRejection(promise, reason) {
+  pendingUnhandledRejections.set(promise, {
+    reason,
+    uid: ++lastPromiseId,
+    warned: false,
+    domain: process.domain,
+    contextFrame: AsyncContextFrame.current(),
+  });
+  setHasRejectionToWarn(true);
+}
+
+/**
+ * @param {Promise} promise
+ */
+function handledRejection(promise) {
+  if (pendingUnhandledRejections.has(promise)) {
+    pendingUnhandledRejections.delete(promise);
+    return;
+  }
+  const promiseInfo = maybeUnhandledPromises.get(promise);
+  if (promiseInfo !== undefined) {
+    maybeUnhandledPromises.delete(promise);
+    if (promiseInfo.warned) {
+      // Generate the warning object early to get a good stack trace.
+      const warning = new PromiseRejectionHandledWarning(promiseInfo.uid);
+      asyncHandledRejections.push({ promise, warning });
+      setHasRejectionToWarn(true);
+    }
+  }
+}
+
+const unhandledRejectionErrName = UnhandledPromiseRejectionWarning.name;
+
+/**
+ * @param {PromiseInfo} promiseInfo
+ */
+function emitUnhandledRejectionWarning(promiseInfo) {
+  const warning = new UnhandledPromiseRejectionWarning(promiseInfo.uid);
+  const reason = promiseInfo.reason;
+  try {
+    if (isErrorLike(reason)) {
+      warning.stack = reason.stack;
+      process.emitWarning(reason.stack, unhandledRejectionErrName);
+    } else {
+      process.emitWarning(
+        noSideEffectsToString(reason), unhandledRejectionErrName);
+    }
+  } catch {
+    try {
+      process.emitWarning(
+        noSideEffectsToString(reason), unhandledRejectionErrName);
+    } catch {
+      // Ignore.
+    }
+  }
+
+  process.emitWarning(warning);
+}
+
+/**
+ * @callback UnhandledRejectionsModeHandler
+ * @param {Promise} promise
+ * @param {PromiseInfo} promiseInfo
+ * @param {number} [promiseAsyncId]
+ * @returns {boolean}
+ */
+
+/**
+ * The mode of unhandled rejections.
+ * @type {UnhandledRejectionsModeHandler}
+ */
+let unhandledRejectionsMode;
+
+/**
+ * --unhandled-rejections=strict:
+ * Emit 'uncaughtException'. If it's not handled, print the error to stderr
+ * and exit the process.
+ * Otherwise, emit 'unhandledRejection'. If 'unhandledRejection' is not
+ * handled, emit 'UnhandledPromiseRejectionWarning'.
+ * @type {UnhandledRejectionsModeHandler}
+ */
+function strictUnhandledRejectionsMode(promise, promiseInfo, promiseAsyncId) {
+  const reason = promiseInfo.reason;
+  const err = isErrorLike(reason) ?
+    reason : new UnhandledPromiseRejection(reason);
+  // This destroys the async stack, don't clear it after
+  triggerUncaughtException(err, true /* fromPromise */);
+  if (promiseAsyncId !== undefined) {
+    pushAsyncContext(
+      promise[kAsyncIdSymbol],
+      promise[kTriggerAsyncIdSymbol],
+      promise,
+    );
+  }
+  const handled = emitUnhandledRejection(promise, promiseInfo);
+  if (!handled) emitUnhandledRejectionWarning(promiseInfo);
+  return true;
+}
+
+/**
+ * --unhandled-rejections=none:
+ * Emit 'unhandledRejection', but do not emit any warning.
+ * @type {UnhandledRejectionsModeHandler}
+ */
+function ignoreUnhandledRejectionsMode(promise, promiseInfo) {
+  emitUnhandledRejection(promise, promiseInfo);
+  return true;
+}
+
+/**
+ * --unhandled-rejections=warn:
+ * Emit 'unhandledRejection', then emit 'UnhandledPromiseRejectionWarning'.
+ * @type {UnhandledRejectionsModeHandler}
+ */
+function alwaysWarnUnhandledRejectionsMode(promise, promiseInfo) {
+  emitUnhandledRejection(promise, promiseInfo);
+  emitUnhandledRejectionWarning(promiseInfo);
+  return true;
+}
+
+/**
+ * --unhandled-rejections=throw:
+ * Emit 'unhandledRejection', if it's unhandled, emit
+ * 'uncaughtException'. If it's not handled, print the error to stderr
+ * and exit the process.
+ * @type {UnhandledRejectionsModeHandler}
+ */
+function throwUnhandledRejectionsMode(promise, promiseInfo) {
+  const reason = promiseInfo.reason;
+  const handled = emitUnhandledRejection(promise, promiseInfo);
+  if (!handled) {
+    const err = isErrorLike(reason) ?
+      reason :
+      new UnhandledPromiseRejection(reason);
+    // This destroys the async stack, don't clear it after
+    triggerUncaughtException(err, true /* fromPromise */);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * --unhandled-rejections=warn-with-error-code:
+ * Emit 'unhandledRejection', if it's unhandled, emit
+ * 'UnhandledPromiseRejectionWarning', then set process exit code to 1.
+ * @type {UnhandledRejectionsModeHandler}
+ */
+function warnWithErrorCodeUnhandledRejectionsMode(promise, promiseInfo) {
+  const handled = emitUnhandledRejection(promise, promiseInfo);
+  if (!handled) {
+    emitUnhandledRejectionWarning(promiseInfo);
+    process.exitCode = kGenericUserError;
+  }
+  return true;
+}
+
+/**
+ * @returns {UnhandledRejectionsModeHandler}
+ */
+function getUnhandledRejectionsMode() {
+  const { getOptionValue } = require('internal/options');
+  switch (getOptionValue('--unhandled-rejections')) {
+    case 'none':
+      return ignoreUnhandledRejectionsMode;
+    case 'warn':
+      return alwaysWarnUnhandledRejectionsMode;
+    case 'strict':
+      return strictUnhandledRejectionsMode;
+    case 'throw':
+      return throwUnhandledRejectionsMode;
+    case 'warn-with-error-code':
+      return warnWithErrorCodeUnhandledRejectionsMode;
+    default:
+      return throwUnhandledRejectionsMode;
+  }
+}
+
+// If this method returns true, we've executed user code or triggered
+// a warning to be emitted which requires the microtask and next tick
+// queues to be drained again.
+function processPromiseRejections() {
+  let maybeScheduledTicksOrMicrotasks = !asyncHandledRejections.isEmpty();
+
+  while (!asyncHandledRejections.isEmpty()) {
+    const { promise, warning } = asyncHandledRejections.shift();
+    if (!process.emit('rejectionHandled', promise)) {
+      process.emitWarning(warning);
+    }
+  }
+
+  let needPop = true;
+  let promiseAsyncId;
+
+  const pending = pendingUnhandledRejections;
+  pendingUnhandledRejections = new SafeMap();
+
+  for (const { 0: promise, 1: promiseInfo } of pending.entries()) {
+    maybeUnhandledPromises.set(promise, promiseInfo);
+
+    promiseInfo.warned = true;
+
+    // We need to check if async_hooks are enabled
+    // don't use enabledHooksExist as a Promise could
+    // come from a vm.* context and not have an async id
+    promiseAsyncId = promise[kAsyncIdSymbol];
+    if (promiseAsyncId !== undefined) {
+      pushAsyncContext(
+        promiseAsyncId,
+        promise[kTriggerAsyncIdSymbol],
+        promise,
+      );
+    }
+
+    const { contextFrame } = promiseInfo;
+    const priorContextFrame = AsyncContextFrame.exchange(contextFrame);
+    try {
+      needPop = unhandledRejectionsMode(promise, promiseInfo, promiseAsyncId);
+    } finally {
+      AsyncContextFrame.set(priorContextFrame);
+      needPop &&
+      promiseAsyncId !== undefined &&
+      popAsyncContext(promiseAsyncId);
+    }
+    maybeScheduledTicksOrMicrotasks = true;
+  }
+  return maybeScheduledTicksOrMicrotasks ||
+         pendingUnhandledRejections.size !== 0;
+}
+
+function listenForRejections() {
+  setPromiseRejectCallback(promiseRejectHandler);
+}
+
+module.exports = {
+  hasRejectionToWarn,
+  setHasRejectionToWarn,
+  listenForRejections,
+  processPromiseRejections,
+};
+               'use strict';
+
+const {
+  JSONParse,
+} = primordials;
+
+const {
+  ERR_ACCESS_DENIED,
+  ERR_SYNTHETIC,
+} = require('internal/errors').codes;
+const { getValidatedPath } = require('internal/fs/utils');
+const { sep } = require('path');
+const permission = require('internal/process/permission');
+const {
+  validateBoolean,
+  validateObject,
+  validateSignalName,
+  validateString,
+} = require('internal/validators');
+const nr = internalBinding('report');
+
+const report = {
+  writeReport(file, err) {
+    if (typeof file === 'object' && file !== null) {
+      err = file;
+      file = undefined;
+    } else if (file !== undefined) {
+      validateString(file, 'file');
+      file = getValidatedPath(file);
+    }
+
+    if (permission.isEnabled()) {
+      let resource = file;
+      if (resource !== undefined) {
+        const directory = nr.getDirectory();
+        if (directory !== '')
+          resource = `${directory}${sep}${resource}`;
+      } else {
+        resource = process.cwd();
+      }
+      if (!permission.has('fs.write', resource)) {
+        throw new ERR_ACCESS_DENIED(
+          'Access to this API has been restricted',
+          'FileSystemWrite',
+          resource,
+        );
+      }
+    }
+
+    if (err === undefined) {
+      err = new ERR_SYNTHETIC();
+    } else {
+      validateObject(err, 'err');
+    }
+
+    return nr.writeReport('JavaScript API', 'API', file, err);
+  },
+  getReport(err) {
+    if (err === undefined)
+      err = new ERR_SYNTHETIC();
+    else
+      validateObject(err, 'err');
+
+    return JSONParse(nr.getReport(err));
+  },
+  get directory() {
+    return nr.getDirectory();
+  },
+  set directory(dir) {
+    validateString(dir, 'directory');
+    nr.setDirectory(dir);
+  },
+  get filename() {
+    return nr.getFilename();
+  },
+  set filename(name) {
+    validateString(name, 'filename');
+    nr.setFilename(name);
+  },
+  get compact() {
+    return nr.getCompact();
+  },
+  set compact(b) {
+    validateBoolean(b, 'compact');
+    nr.setCompact(b);
+  },
+  get excludeNetwork() {
+    return nr.getExcludeNetwork();
+  },
+  set excludeNetwork(b) {
+    validateBoolean(b, 'excludeNetwork');
+    nr.setExcludeNetwork(b);
+  },
+  get signal() {
+    return nr.getSignal();
+  },
+  set signal(sig) {
+    validateSignalName(sig, 'signal');
+    removeSignalHandler();
+    addSignalHandler(sig);
+    nr.setSignal(sig);
+  },
+  get reportOnFatalError() {
+    return nr.shouldReportOnFatalError();
+  },
+  set reportOnFatalError(trigger) {
+    validateBoolean(trigger, 'trigger');
+
+    nr.setReportOnFatalError(trigger);
+  },
+  get reportOnSignal() {
+    return nr.shouldReportOnSignal();
+  },
+  set reportOnSignal(trigger) {
+    validateBoolean(trigger, 'trigger');
+
+    nr.setReportOnSignal(trigger);
+    removeSignalHandler();
+    addSignalHandler();
+  },
+  get reportOnUncaughtException() {
+    return nr.shouldReportOnUncaughtException();
+  },
+  set reportOnUncaughtException(trigger) {
+    validateBoolean(trigger, 'trigger');
+
+    nr.setReportOnUncaughtException(trigger);
+  },
+  get excludeEnv() {
+    return nr.getExcludeEnv();
+  },
+  set excludeEnv(b) {
+    validateBoolean(b, 'excludeEnv');
+    nr.setExcludeEnv(b);
+  },
+};
+
+function addSignalHandler(sig) {
+  if (nr.shouldReportOnSignal()) {
+    if (typeof sig !== 'string')
+      sig = nr.getSignal();
+
+    process.on(sig, signalHandler);
+  }
+}
+
+function removeSignalHandler() {
+  const sig = nr.getSignal();
+
+  if (sig)
+    process.removeListener(sig, signalHandler);
+}
+
+function signalHandler(sig) {
+  nr.writeReport(sig, 'Signal', null, '');
+}
+
+module.exports = {
+  addSignalHandler,
+  report,
+};
+           'use strict';
+
+const {
+  FunctionPrototypeBind,
+  SafeMap,
+} = primordials;
+
+const {
+  ErrnoException,
+} = require('internal/errors');
+
+const { signals } = internalBinding('constants').os;
+
+let Signal;
+const signalWraps = new SafeMap();
+
+function isSignal(event) {
+  return typeof event === 'string' && signals[event] !== undefined;
+}
+
+// Detect presence of a listener for the special signal types
+function startListeningIfSignal(type) {
+  if (isSignal(type) && !signalWraps.has(type)) {
+    if (Signal === undefined)
+      Signal = internalBinding('signal_wrap').Signal;
+    const wrap = new Signal();
+
+    wrap.unref();
+
+    wrap.onsignal = FunctionPrototypeBind(process.emit, process, type, type);
+
+    const signum = signals[type];
+    const err = wrap.start(signum);
+    if (err) {
+      wrap.close();
+      throw new ErrnoException(err, 'uv_signal_start');
+    }
+
+    signalWraps.set(type, wrap);
+  }
+}
+
+function stopListeningIfSignal(type) {
+  const wrap = signalWraps.get(type);
+  if (wrap !== undefined && process.listenerCount(type) === 0) {
+    wrap.close();
+    signalWraps.delete(type);
+  }
+}
+
+module.exports = {
+  startListeningIfSignal,
+  stopListeningIfSignal,
+};
+              'use strict';
+
+const {
+  Array,
+  FunctionPrototypeBind,
+  Symbol,
+} = primordials;
+
+const {
+  // For easy access to the nextTick state in the C++ land,
+  // and to avoid unnecessary calls into JS land.
+  tickInfo,
+  // Used to run V8's micro task queue.
+  runMicrotasks,
+  setTickCallback,
+  enqueueMicrotask,
+} = internalBinding('task_queue');
+
+const {
+  setHasRejectionToWarn,
+  hasRejectionToWarn,
+  listenForRejections,
+  processPromiseRejections,
+} = require('internal/process/promises');
+
+const {
+  getDefaultTriggerAsyncId,
+  enabledHooksExist,
+  newAsyncId,
+  initHooksExist,
+  emitInit,
+  emitBefore,
+  emitAfter,
+  emitDestroy,
+  symbols: { async_id_symbol, trigger_async_id_symbol },
+} = require('internal/async_hooks');
+const FixedQueue = require('internal/fixed_queue');
+
+const {
+  validateFunction,
+} = require('internal/validators');
+
+const { AsyncResource } = require('async_hooks');
+
+const AsyncContextFrame = require('internal/async_context_frame');
+
+const async_context_frame = Symbol('kAsyncContextFrame');
+
+// *Must* match Environment::TickInfo::Fields in src/env.h.
+const kHasTickScheduled = 0;
+
+function hasTickScheduled() {
+  return tickInfo[kHasTickScheduled] === 1;
+}
+
+function setHasTickScheduled(value) {
+  tickInfo[kHasTickScheduled] = value ? 1 : 0;
+}
+
+const queue = new FixedQueue();
+
+// Should be in sync with RunNextTicksNative in node_task_queue.cc
+function runNextTicks() {
+  if (!hasTickScheduled() && !hasRejectionToWarn())
+    runMicrotasks();
+  if (!hasTickScheduled() && !hasRejectionToWarn())
+    return;
+
+  processTicksAndRejections();
+}
+
+function processTicksAndRejections() {
+  let tock;
+  do {
+    while ((tock = queue.shift()) !== null) {
+      const priorContextFrame =
+        AsyncContextFrame.exchange(tock[async_context_frame]);
+
+      const asyncId = tock[async_id_symbol];
+      emitBefore(asyncId, tock[trigger_async_id_symbol], tock);
+
+      try {
+        const callback = tock.callback;
+        if 
