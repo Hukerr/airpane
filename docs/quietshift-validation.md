@@ -1,6 +1,6 @@
 # AirPane 1.5.2 候选版的 QuietShift 验收记录
 
-本轮在 Windows x64 完成开发和本地验收。**未发布 AirPane，未写入线上更新分支。** [接入与复测说明](quietshift.md)列出构建命令、发布入口和已有用户的迁移路径。
+本记录对应正式发布前的 Windows x64 本地验收，测试仅使用隔离的应用更新源。正式附件以 [v1.5.2 发布页](https://github.com/Hukerr/airpane/releases/tag/v1.5.2) 为准。[接入与复测说明](quietshift.md)列出构建命令、发布入口和已有用户的迁移路径。
 
 ## 来源与产物
 
